@@ -34,9 +34,12 @@ runtime/
 outputs/
 work/
 workspaces/
+global/outputs/
 
 # Database
 *.db
 *.sqlite
 *.sqlite3
+
+# macOS
 .DS_Store
