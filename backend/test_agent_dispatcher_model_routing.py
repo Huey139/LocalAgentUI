@@ -48,6 +48,59 @@ class AgentDispatcherModelRoutingTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("No model is configured", result["error"])
         runtime.execute.assert_not_awaited()
 
+    async def test_temporary_dispatch_does_not_require_project_task_id(self):
+        agent = AgentDefinition(
+            agent_id="sql_agent", display_name="SQL Agent", role_prompt="role",
+            prompt_path="test", model="qwen3:1.7b", enabled=True,
+        )
+        runtime = unittest.mock.Mock()
+        runtime.execute = AsyncMock(return_value=type("Result", (), {"as_dict": lambda self: {
+            "success": True, "agent_id": "sql_agent", "content": "Found 4 chats."
+        }})())
+        dispatcher = AgentDispatcher(FakeRegistry(agent), runtime)
+
+        result = await dispatcher.dispatch(
+            agent_id="sql_agent", task="Search earlier chats", execution_scope="temporary"
+        )
+
+        self.assertTrue(result["success"])
+        self.assertEqual(result["execution_scope"], "temporary")
+        self.assertIsNone(runtime.execute.await_args.kwargs["task_id"])
+
+    async def test_temporary_dispatch_rejects_formal_task_id(self):
+        agent = AgentDefinition(
+            agent_id="sql_agent", display_name="SQL Agent", role_prompt="role",
+            prompt_path="test", model="qwen3:1.7b", enabled=True,
+        )
+        runtime = unittest.mock.Mock()
+        runtime.execute = AsyncMock()
+        dispatcher = AgentDispatcher(FakeRegistry(agent), runtime)
+
+        result = await dispatcher.dispatch(
+            agent_id="sql_agent", task="Search earlier chats", task_id="task-1", execution_scope="temporary"
+        )
+
+        self.assertFalse(result["success"])
+        self.assertIn("cannot reference a formal Project Task", result["error"])
+        runtime.execute.assert_not_awaited()
+
+    async def test_project_dispatch_requires_existing_task_id(self):
+        agent = AgentDefinition(
+            agent_id="developer", display_name="Developer", role_prompt="role",
+            prompt_path="test", model="coder", enabled=True,
+        )
+        runtime = unittest.mock.Mock()
+        runtime.execute = AsyncMock()
+        dispatcher = AgentDispatcher(FakeRegistry(agent), runtime)
+
+        result = await dispatcher.dispatch(
+            agent_id="developer", task="Execute approved task", execution_scope="project"
+        )
+
+        self.assertFalse(result["success"])
+        self.assertIn("requires an existing Project Task ID", result["error"])
+        runtime.execute.assert_not_awaited()
+
 
 if __name__ == "__main__":
     unittest.main()

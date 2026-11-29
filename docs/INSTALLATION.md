@@ -23,13 +23,14 @@ Download Python from [python.org](https://www.python.org/downloads/). Verify it 
 python3 --version
 ```
 
-The application source uses Python 3.10+ language features. Create an isolated virtual environment from the repository root:
+The application source uses Python 3.10+ language features. This release uses the global Python interpreter selected by `PYTHON_BIN` (default: `python3`) so dependency installation and Backend startup use the same interpreter. Set `PYTHON_BIN` in `.env` if you need an explicit path. For the current macOS installation, an example is `/Library/Frameworks/Python.framework/Versions/3.13/bin/python3`.
+
+From the repository root:
 
 ```bash
-python3 -m venv .venv
-source .venv/bin/activate
-python -m pip install --upgrade pip
-python -m pip install -r backend/requirements.txt
+PYTHON_BIN="${PYTHON_BIN:-python3}"
+"$PYTHON_BIN" --version
+"$PYTHON_BIN" -m pip install -r backend/requirements.txt
 ```
 
 ## 3. Install Node.js
@@ -98,7 +99,7 @@ chmod +x START_LOCAL_AGENT.command
 ./START_LOCAL_AGENT.command
 ```
 
-The script checks for Python, Node.js and npm; creates `.venv` and installs backend requirements if needed; installs frontend packages if `frontend/node_modules` is absent; starts FastAPI on `127.0.0.1:8000` and Vite on `127.0.0.1:5173`; then opens the frontend in the browser. It checks whether Ollama is reachable and prints a warning if it is not.
+The script checks the configured global Python, Node.js and npm; installs backend requirements into that same global Python environment if needed; installs frontend packages if `frontend/node_modules` is absent; starts FastAPI on `127.0.0.1:8000` and Vite on `127.0.0.1:5173`; then opens the frontend in the browser. It checks whether Ollama is reachable and prints a warning if it is not. It does not create a project-specific `.venv`.
 
 Stop the services with:
 
@@ -113,10 +114,9 @@ The stop script does not stop Ollama.
 Terminal 1, backend:
 
 ```bash
-python3 -m venv .venv
-source .venv/bin/activate
-python -m pip install -r backend/requirements.txt
-python -m uvicorn backend.main:app --host 127.0.0.1 --port 8000
+PYTHON_BIN="${PYTHON_BIN:-python3}"
+"$PYTHON_BIN" -m pip install -r backend/requirements.txt
+"$PYTHON_BIN" -m uvicorn backend.main:app --host 127.0.0.1 --port 8000
 ```
 
 Terminal 2, frontend:

@@ -1,4 +1,4 @@
-"""Focused tests for conversation/category deletion endpoints."""
+"""Conversation persistence and category management regression tests."""
 from __future__ import annotations
 
 import asyncio
@@ -9,19 +9,18 @@ from pathlib import Path
 from unittest.mock import patch
 
 from fastapi import HTTPException
-from backend import main
+from backend import main, database
 
 
 class ChatManagementTests(unittest.TestCase):
     def setUp(self):
         self.temp_dir = tempfile.TemporaryDirectory()
         base = Path(self.temp_dir.name)
+        self.original_db_path = database.DB_PATH
+        database.DB_PATH = base / "test.db"
+        database.initialize_database()
         self.chats_file = base / "chats.json"
         self.categories_file = base / "categories.json"
-        self.chats_file.write_text(json.dumps([
-            {"id": "keep-1", "title": "Keep me", "category": "Work", "messages": [{"role": "user", "content": "x"}]},
-            {"id": "delete-1", "title": "Delete me", "category": "Learning", "messages": [{"role": "user", "content": "y"}]},
-        ]), encoding="utf-8")
         self.categories_file.write_text(json.dumps(["Work", "Learning"]), encoding="utf-8")
         self.patchers = [
             patch.object(main, "CHATS_FILE", self.chats_file),
@@ -29,15 +28,20 @@ class ChatManagementTests(unittest.TestCase):
         ]
         for item in self.patchers:
             item.start()
+        main._write_chats([
+            {"id": "keep-1", "title": "Keep me", "category": "Work", "messages": [{"role": "user", "content": "x"}]},
+            {"id": "delete-1", "title": "Delete me", "category": "Learning", "messages": [{"role": "user", "content": "y"}]},
+        ])
 
     def tearDown(self):
         for item in self.patchers:
             item.stop()
+        database.DB_PATH = self.original_db_path
         self.temp_dir.cleanup()
 
     def test_delete_category_preserves_conversations_as_uncategorised(self):
         result = asyncio.run(main.delete_category("Learning"))
-        chats = json.loads(self.chats_file.read_text(encoding="utf-8"))
+        chats = main._read_chats()
         categories = json.loads(self.categories_file.read_text(encoding="utf-8"))
         self.assertEqual(result["moved_conversations"], 1)
         self.assertEqual(categories, ["Work"])
@@ -46,9 +50,12 @@ class ChatManagementTests(unittest.TestCase):
 
     def test_delete_chat_removes_conversation_and_messages(self):
         result = asyncio.run(main.delete_chat("delete-1"))
-        chats = json.loads(self.chats_file.read_text(encoding="utf-8"))
+        chats = main._read_chats()
         self.assertEqual(result["status"], "deleted")
         self.assertEqual([chat["id"] for chat in chats], ["keep-1"])
+        with database.connect() as conn:
+            count = conn.execute("SELECT COUNT(*) FROM sys_chat_messages WHERE chat_id='delete-1'").fetchone()[0]
+        self.assertEqual(count, 0)
 
     def test_delete_missing_chat_returns_404(self):
         with self.assertRaises(HTTPException) as context:
@@ -59,6 +66,33 @@ class ChatManagementTests(unittest.TestCase):
         with self.assertRaises(HTTPException) as context:
             asyncio.run(main.delete_category("未分类"))
         self.assertEqual(context.exception.status_code, 400)
+
+    def test_legacy_json_is_migrated_and_kept_as_backup(self):
+        with database.connect() as conn:
+            conn.execute("DELETE FROM sys_chat_messages")
+            conn.execute("DELETE FROM sys_chats")
+        legacy = [{"id": "legacy-1", "title": "Legacy", "category": "Work",
+                   "messages": [{"role": "user", "content": "first message"},
+                                {"role": "assistant", "content": "reply"}]}]
+        self.chats_file.write_text(json.dumps(legacy), encoding="utf-8")
+        main._migrate_legacy_chats_file()
+        migrated = main._read_chats()
+        self.assertEqual(migrated[0]["id"], "legacy-1")
+        self.assertEqual([m["content"] for m in migrated[0]["messages"]], ["first message", "reply"])
+        self.assertTrue(self.chats_file.with_name("chats.json.legacy.bak").exists())
+
+    def test_messages_are_persisted_per_chat_in_sequence(self):
+        chats = main._read_chats()
+        first = next(chat for chat in chats if chat["id"] == "keep-1")
+        first["messages"].extend([
+            {"role": "assistant", "content": "tool requested", "tool_calls": [{"id": "call-1", "type": "function", "function": {"name": "list_projects", "arguments": "{}"}}]},
+            {"role": "tool", "tool_call_id": "call-1", "name": "list_projects", "content": '{"items": []}'},
+        ])
+        main._write_chats(chats)
+        reloaded = next(chat for chat in main._read_chats() if chat["id"] == "keep-1")
+        self.assertEqual([item["sequence"] for item in reloaded["messages"]], [1, 2, 3])
+        self.assertEqual(reloaded["messages"][1]["tool_calls"][0]["id"], "call-1")
+        self.assertEqual(reloaded["messages"][2]["tool_call_id"], "call-1")
 
 
 if __name__ == "__main__":

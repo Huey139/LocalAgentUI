@@ -96,6 +96,44 @@ class AgentRuntimeCapabilityTests(unittest.TestCase):
         self.assertIn("workspace_write", allowed.names())
         self.assertNotIn("workspace_write", denied.names())
 
+    def test_runtime_execute_builds_environment_with_resolved_effective_tools(self):
+        class FakeResponse:
+            def raise_for_status(self):
+                return None
+            def json(self):
+                return {"choices": [{"message": {"content": "Specialist completed."}}]}
+
+        class FakeClient:
+            def __init__(self, *args, **kwargs):
+                pass
+            async def __aenter__(self):
+                return self
+            async def __aexit__(self, *args):
+                return False
+            async def post(self, *args, **kwargs):
+                return FakeResponse()
+
+        import asyncio
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as temp:
+            workspace = Path(temp) / "workspace"
+            workspace.mkdir()
+            (workspace / ".agent_state").mkdir()
+            project_root = Path(temp) / "project"
+            project_root.mkdir()
+            (workspace / ".agent_state" / "project_permissions.json").write_text(
+                json.dumps({"project_root": str(project_root), "read_enabled": True, "write_enabled": True}),
+                encoding="utf-8",
+            )
+            agent = AgentDefinition("sql_agent", "SQL Agent", "role", "test", model="test-model")
+            with patch.dict(os.environ, {"AGENT_WORKSPACE": str(workspace)}), \
+                 patch("backend.agents.agent_runtime.httpx.AsyncClient", FakeClient):
+                result = asyncio.run(AgentRuntime("http://localhost:11434/v1", "fallback").execute(
+                    agent, "Read chat history", model="test-model"
+                ))
+        self.assertTrue(result.success)
+        self.assertEqual(result.content, "Specialist completed.")
+
 
 if __name__ == "__main__":
     unittest.main()

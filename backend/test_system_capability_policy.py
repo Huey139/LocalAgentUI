@@ -8,7 +8,8 @@ from pathlib import Path
 from unittest.mock import patch
 
 from backend.intent_router import classify_intent
-from backend.main import _management_tool_schemas, _needs_database_tools, _needs_database_modify, _needs_search_tools, _needs_workspace_file_tools
+from backend.main import _management_tool_schemas, _needs_database_tools, _needs_database_modify, _needs_search_tools, _needs_workspace_file_tools, _register_main_default_tools
+from backend.tools.tool_manager import ToolManager
 from backend.agents.agent_registry import AgentDefinition
 from backend.agents.agent_runtime import AgentRuntime
 
@@ -16,7 +17,7 @@ from backend.agents.agent_runtime import AgentRuntime
 class SystemCapabilityPolicyTests(unittest.TestCase):
     def test_management_read_only_schema_excludes_mutations(self):
         names = {item["function"]["name"] for item in _management_tool_schemas(include_mutations=False)}
-        self.assertEqual(names, {"list_projects", "list_available_agents", "list_project_tasks"})
+        self.assertEqual(names, {"list_projects", "list_project_proposals", "list_available_agents", "list_project_tasks"})
 
     def test_management_main_agent_schema_includes_mutations(self):
         names = {item["function"]["name"] for item in _management_tool_schemas(include_mutations=True)}
@@ -71,10 +72,24 @@ class SystemCapabilityPolicyTests(unittest.TestCase):
             self.assertIn("workspace_write", names)
             self.assertNotIn("workspace_delete", names)
 
-    def test_project_and_database_modes_do_not_delegate_automatically(self):
+    def test_tool_query_keeps_specialist_delegation_available(self):
         decision = classify_intent("List project tasks and inspect table schema", project_tools=True, database_tools=True)
         self.assertEqual(decision.mode, "tool_query")
-        self.assertFalse(decision.allow_agent_delegation)
+        self.assertTrue(decision.allow_agent_delegation)
+
+    def test_direct_response_can_still_delegate_if_specialist_is_needed(self):
+        decision = classify_intent("Explain this concept briefly")
+        self.assertEqual(decision.mode, "direct_response")
+        self.assertTrue(decision.allow_agent_delegation)
+
+    def test_main_agent_default_tools_include_read_only_sql_and_chat_history(self):
+        manager = ToolManager()
+        _register_main_default_tools(manager)
+        self.assertIn("sqlite_query", manager.names())
+        self.assertIn("list_recent_chats", manager.names())
+        self.assertIn("search_chat_history", manager.names())
+        self.assertIn("get_chat_history", manager.names())
+        self.assertNotIn("sqlite_modify", manager.names())
 
 
 if __name__ == "__main__":

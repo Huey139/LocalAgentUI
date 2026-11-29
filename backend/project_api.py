@@ -246,7 +246,19 @@ def create_project(payload: ProjectCreate):
         _log(conn, "project.created", project_id, details={"name": payload.name, "lifecycle_status": "formal_project_approved"})
         row = conn.execute("SELECT * FROM sys_projects WHERE id=?", (project_id,)).fetchone()
         project_result = dict(row)
-    initialise_project_prompt(project_id, project_result, {})
+    try:
+        prompt_result = initialise_project_prompt(project_id, project_result, {})
+        project_result["project_prompt"] = {
+            "status": prompt_result.get("status"),
+            "version": prompt_result.get("version"),
+        }
+    except Exception as exc:
+        # The Project row is already committed. Report prompt materialisation as
+        # a secondary initialisation issue instead of obscuring the DB write.
+        project_result["project_prompt"] = {
+            "status": "initialisation_failed",
+            "error": f"{type(exc).__name__}: {exc}",
+        }
     return project_result
 
 @router.get("/projects/{project_id}")

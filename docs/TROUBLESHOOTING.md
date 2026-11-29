@@ -15,7 +15,7 @@ Install Python and a supported Node.js version, then open a new terminal and ret
 ## Backend does not start
 
 - Confirm Python is 3.10 or newer.
-- Activate `.venv` and reinstall dependencies with `python -m pip install -r backend/requirements.txt`.
+- Confirm `PYTHON_BIN` in `.env` points to the intended global interpreter. Reinstall dependencies with `"$PYTHON_BIN" -m pip install -r backend/requirements.txt` (or use `python3` if `PYTHON_BIN` is not set).
 - Check whether port `8000` is already in use.
 - Review `.local-agent-run/backend.log` when using the launch script.
 

@@ -9,6 +9,7 @@ EXPECTED_TABLES = {
     "sys_test_records", "sys_approval_requests", "sys_project_lifecycle", "sys_tools", "sys_tool_versions",
     "sys_agent_tools", "sys_tool_executions", "sys_activity_logs", "sys_schema_migrations", "sys_team_plans",
     "sys_business_contexts", "sys_workspaces", "sys_artifacts", "sys_execution_evidence",
+    "sys_chats", "sys_chat_messages", "sys_chat_summaries", "sys_memory_items",
 }
 
 

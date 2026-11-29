@@ -71,7 +71,9 @@ def classify_intent(
             management_tools=management_tools,
             database_tools=database_tools,
             web_search=web_search,
-            allow_agent_delegation=False,
+            # Tool operations and Specialist delegation are orthogonal. The
+            # Main Agent may execute a tool directly or delegate the same task.
+            allow_agent_delegation=True,
         )
 
     if _has(_DELEGATION_CUES, text):
@@ -94,4 +96,8 @@ def classify_intent(
             allow_agent_delegation=True,
         )
 
-    return IntentDecision("direct_response", "no registered tool operation or delegation need detected")
+    return IntentDecision(
+        "direct_response",
+        "no specialised tool operation detected; Main Agent may still delegate if needed",
+        allow_agent_delegation=True,
+    )

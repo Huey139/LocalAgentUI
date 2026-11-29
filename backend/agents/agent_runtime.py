@@ -129,6 +129,8 @@ class AgentRuntime:
     ) -> AgentExecutionResult:
         selected_model = model or self.default_model
         try:
+            permissions = resolve_agent_tool_permissions(agent.capabilities, agent.allowed_tools, agent.denied_tools)
+            effective_tools = set(permissions["effective_tools"])
             tool_manager = self._tool_manager(agent)
             workspace = Path(os.getenv("AGENT_WORKSPACE", str(Path.home() / "AgentWorkspace"))).expanduser().resolve()
             state_dir = workspace / ".agent_state"
