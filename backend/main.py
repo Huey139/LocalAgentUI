@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import json
 import hashlib
+import asyncio
+import copy
 import logging
 import os
 import re
@@ -68,6 +70,9 @@ STATE_DIR = WORKSPACE / ".agent_state"
 CHATS_FILE = STATE_DIR / "chats.json"
 CATEGORIES_FILE = STATE_DIR / "categories.json"
 PROJECT_SETTINGS_FILE = STATE_DIR / "project_permissions.json"
+CONTEXT_SETTINGS_FILE = STATE_DIR / "context_settings.json"
+OLLAMA_RUNTIME_CONFIG_FILE = STATE_DIR / "ollama_runtime.json"
+_OLLAMA_RELOAD_LOCKS: dict[str, asyncio.Lock] = {}
 SPECIALIST_AGENTS_FILE = STATE_DIR / "specialist_agents.json"
 MAIN_AGENT_CONFIG_FILE = STATE_DIR / "main_agent_config.json"
 TOOL_REGISTRY_FILE = STATE_DIR / "tools.json"
@@ -133,6 +138,7 @@ class SendMessage(BaseModel):
     content: str
     context_files: list[str] = []
     model: str | None = None
+    request_id: str | None = None
 
 
 class ChatActionRequest(BaseModel):
@@ -331,6 +337,19 @@ def _save_chat_summary(chat_id: str, project_id: str | None, summary_text: str,
         )
 
 
+def _should_retrieve_cross_chat_context(query: str, project_id: str | None = None) -> bool:
+    """Avoid scanning cross-chat summaries/memories for ordinary unrelated turns."""
+    text = (query or "").casefold()
+    explicit_references = (
+        "之前", "上次", "以前", "我们讨论", "之前的对话", "之前那个", "继续之前",
+        "恢复上下文", "历史记录", "记忆", "记得", "上一个聊天", "其他聊天",
+        "previous conversation", "last time", "earlier discussion", "our previous",
+        "remember", "recall", "resume", "where we left off", "cross-chat",
+    )
+    project_references = ("本项目", "当前项目", "这个项目", "项目进度", "项目架构", "project context", "this project")
+    return any(term in text for term in explicit_references) or bool(project_id and any(term in text for term in project_references))
+
+
 def _retrieve_cross_chat_context(query: str, current_chat_id: str, project_id: str | None = None) -> str:
     """Retrieve relevant summaries, short-chat excerpts and saved memory items."""
     with connect() as conn:
@@ -415,7 +434,7 @@ def _retrieve_cross_chat_context(query: str, current_chat_id: str, project_id: s
     )
 
 
-async def _maybe_compact_chat_history(chat: dict[str, Any], model: str, system_prompt: str = "", current_request: str = "") -> dict[str, Any] | None:
+async def _maybe_compact_chat_history(chat: dict[str, Any], model: str, system_prompt: str = "", current_request: str = "", *, force: bool = False) -> dict[str, Any] | None:
     """Create/update a durable rolling summary without deleting original messages."""
     messages = chat.get("messages") or []
     existing = _load_chat_summary(str(chat["id"]))
@@ -425,9 +444,14 @@ async def _maybe_compact_chat_history(chat: dict[str, Any], model: str, system_p
     total_estimate = (estimate_messages_tokens(messages) + estimate_tokens(system_prompt)
                       + estimate_tokens(current_request))
     trigger_count = int(os.getenv("LOCAL_AGENT_SUMMARY_TRIGGER_MESSAGES", "10"))
-    if new_count < trigger_count and total_estimate < int(budget * 0.60):
+    if not force and new_count < trigger_count and total_estimate < int(budget * 0.60):
         return existing
     keep_recent = max(4, int(os.getenv("LOCAL_AGENT_SUMMARY_KEEP_RECENT_MESSAGES", "8")))
+    if force:
+        # Manual "Compact to Minimum" keeps only the latest message outside the summary.
+        # The first pass compacts the older history; a later pass can fold one more
+        # recent message into the rolling summary. Once covered, further clicks are idempotent.
+        keep_recent = 1
     if total_estimate >= int(budget * 0.80):
         keep_recent = min(keep_recent, 4)
     elif total_estimate >= int(budget * 0.70):
@@ -796,7 +820,13 @@ async def update_main_agent_configuration(payload: MainAgentConfiguration) -> di
     except OSError:
         pass
     temp.replace(MAIN_AGENT_CONFIG_FILE)
-    return {"success": True, "main_agent": {"model": model}}
+    runtime_config = _get_model_runtime_config(model)
+    try:
+        runtime = await _reload_ollama_model(model, runtime_config)
+    except Exception as exc:
+        logger.warning("Main Agent model selected but runtime reload is pending for %s: %s", model, exc)
+        runtime = {"status": "reload_failed", "detail": str(exc), "target_runtime_context": runtime_config["num_ctx"]}
+    return {"success": True, "main_agent": {"model": model}, "runtime": runtime}
 
 
 @app.post("/api/agents")
@@ -930,6 +960,220 @@ async def list_models() -> dict[str, Any]:
         return {"models": models, "default": OLLAMA_MODEL}
     except Exception as exc:
         raise HTTPException(status_code=502, detail=f"Failed to retrieve the Ollama model list: {exc}") from exc
+
+
+def _runtime_model_defaults(model_name: str) -> dict[str, Any]:
+    return {
+        "model": model_name,
+        "num_ctx": 32768,
+        "application_budget_tokens": 28672,
+        "output_reserve_tokens": 4096,
+        "warning_threshold_percent": 80,
+        "recovery_threshold_percent": 70,
+        "keep_alive": "10m",
+    }
+
+
+def _read_ollama_runtime_config() -> dict[str, Any]:
+    try:
+        payload = json.loads(OLLAMA_RUNTIME_CONFIG_FILE.read_text(encoding="utf-8"))
+        if isinstance(payload, dict) and isinstance(payload.get("models"), dict):
+            return {"version": 1, "default_num_ctx": int(payload.get("default_num_ctx", 32768)), "models": payload["models"]}
+    except (OSError, json.JSONDecodeError, TypeError, ValueError):
+        pass
+    return {"version": 1, "default_num_ctx": 32768, "models": {}}
+
+
+def _write_ollama_runtime_config(payload: dict[str, Any]) -> None:
+    OLLAMA_RUNTIME_CONFIG_FILE.parent.mkdir(parents=True, exist_ok=True)
+    temp = OLLAMA_RUNTIME_CONFIG_FILE.with_suffix(".tmp")
+    temp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    try:
+        temp.chmod(0o600)
+    except OSError:
+        pass
+    temp.replace(OLLAMA_RUNTIME_CONFIG_FILE)
+
+
+def _get_model_runtime_config(model_name: str) -> dict[str, Any]:
+    config = _read_ollama_runtime_config()
+    saved = config["models"].get(model_name, {})
+    values = _runtime_model_defaults(model_name)
+    if isinstance(saved, dict):
+        values.update(saved)
+    values["model"] = model_name
+    if model_name not in config["models"]:
+        config["models"][model_name] = dict(values)
+        _write_ollama_runtime_config(config)
+    return values
+
+
+async def _ollama_runtime_status(model_name: str) -> dict[str, Any]:
+    ollama_root = OLLAMA_BASE_URL.removesuffix("/v1")
+    try:
+        async with httpx.AsyncClient(timeout=10) as client:
+            response = await client.get(f"{ollama_root}/api/ps")
+            response.raise_for_status()
+        loaded = next((item for item in response.json().get("models", []) if item.get("name") == model_name or item.get("model") == model_name), None)
+        actual = loaded.get("context_length") if loaded else None
+        return {"loaded": bool(loaded), "actual_runtime_context": int(actual) if isinstance(actual, (int, float)) and actual > 0 else None,
+                "status_source": "ollama_api_ps" if loaded else "model_not_loaded"}
+    except Exception as exc:
+        return {"loaded": False, "actual_runtime_context": None, "status_source": "unavailable", "detail": str(exc)}
+
+
+async def _reload_ollama_model(model_name: str, config: dict[str, Any]) -> dict[str, Any]:
+    lock = _OLLAMA_RELOAD_LOCKS.setdefault(model_name, asyncio.Lock())
+    async with lock:
+        ollama_root = OLLAMA_BASE_URL.removesuffix("/v1")
+        async with httpx.AsyncClient(timeout=httpx.Timeout(300.0, connect=10.0)) as client:
+            status = await _ollama_runtime_status(model_name)
+            if status.get("loaded"):
+                unload = await client.post(f"{ollama_root}/api/generate", json={"model": model_name, "keep_alive": 0})
+                unload.raise_for_status()
+            preload = await client.post(f"{ollama_root}/api/generate", json={
+                "model": model_name,
+                "options": {"num_ctx": int(config["num_ctx"])},
+                "keep_alive": str(config.get("keep_alive") or "10m"),
+                "stream": False,
+            })
+            preload.raise_for_status()
+        verified = await _ollama_runtime_status(model_name)
+        actual = verified.get("actual_runtime_context")
+        target = int(config["num_ctx"])
+        if actual is not None and actual != target:
+            return {"status": "verification_mismatch", **verified, "target_runtime_context": target}
+        if actual is None:
+            return {"status": "verification_pending", **verified, "target_runtime_context": target}
+        return {"status": "applied", **verified, "target_runtime_context": target}
+
+
+async def _ensure_ollama_model_runtime(model_name: str) -> dict[str, Any]:
+    config = _get_model_runtime_config(model_name)
+    status = await _ollama_runtime_status(model_name)
+    target = int(config["num_ctx"])
+    actual = status.get("actual_runtime_context")
+    if not status.get("loaded") or actual is None or int(actual) != target:
+        return await _reload_ollama_model(model_name, config)
+    return {"status": "applied", **status, "target_runtime_context": target}
+
+
+@app.get("/api/ollama-runtime-config")
+async def get_ollama_runtime_config(model: str | None = None) -> dict[str, Any]:
+    selected = (model or _main_agent_config()["model"]).strip()
+    if not selected:
+        selected = OLLAMA_MODEL
+    config = _get_model_runtime_config(selected)
+    status = await _ollama_runtime_status(selected)
+    return {"config": config, "runtime": status, "config_file": str(OLLAMA_RUNTIME_CONFIG_FILE)}
+
+
+class OllamaRuntimeConfigUpdate(BaseModel):
+    model: str
+    num_ctx: int
+    application_budget_tokens: int
+    output_reserve_tokens: int
+    warning_threshold_percent: int = 80
+    recovery_threshold_percent: int = 70
+    keep_alive: str = "10m"
+    apply: bool = True
+
+
+@app.put("/api/ollama-runtime-config")
+async def update_ollama_runtime_config(payload: OllamaRuntimeConfigUpdate) -> dict[str, Any]:
+    model = payload.model.strip()
+    if not model or len(model) > 160:
+        raise HTTPException(status_code=400, detail="Select a valid Ollama model.")
+    if payload.num_ctx < 2048 or payload.num_ctx > 262144:
+        raise HTTPException(status_code=400, detail="Target Runtime Context must be between 2,048 and 262,144 tokens.")
+    if payload.application_budget_tokens < 1024 or payload.output_reserve_tokens < 0 or payload.application_budget_tokens + payload.output_reserve_tokens > payload.num_ctx:
+        raise HTTPException(status_code=400, detail="Application Budget + Output Reserve must not exceed Target Runtime Context.")
+    if not 50 <= payload.recovery_threshold_percent < payload.warning_threshold_percent <= 95:
+        raise HTTPException(status_code=400, detail="Recovery must be lower than Warning; allowed range is 50–95%.")
+    # Reject a target larger than the model's declared architecture limit when Ollama exposes it.
+    ollama_root = OLLAMA_BASE_URL.removesuffix("/v1")
+    try:
+        async with httpx.AsyncClient(timeout=10) as client:
+            metadata_response = await client.post(f"{ollama_root}/api/show", json={"name": model})
+            metadata_response.raise_for_status()
+            model_info = metadata_response.json().get("model_info", {})
+        limits = [value for key, value in model_info.items() if str(key).endswith("context_length") and isinstance(value, int)]
+        if limits and payload.num_ctx > max(limits):
+            raise HTTPException(status_code=400, detail=f"Target Runtime Context exceeds this model's metadata limit ({max(limits):,}).")
+    except HTTPException:
+        raise
+    except Exception:
+        # Configuration may be saved while Ollama is offline; runtime application will report its own status.
+        pass
+    config = _read_ollama_runtime_config()
+    model_config = payload.model_dump(exclude={"apply"})
+    config["models"][model] = model_config
+    _write_ollama_runtime_config(config)
+    runtime = {"status": "saved_pending_reload", "loaded": False, "actual_runtime_context": None}
+    if payload.apply:
+        try:
+            runtime = await _reload_ollama_model(model, model_config)
+        except Exception as exc:
+            logger.exception("Ollama model reload failed for %s", model)
+            runtime = {"status": "reload_failed", "detail": str(exc), "target_runtime_context": payload.num_ctx}
+    return {"config": model_config, "runtime": runtime, "saved": True}
+
+
+@app.get("/api/context-settings")
+async def get_context_settings() -> dict[str, Any]:
+    selected_model = _main_agent_config()["model"]
+    config = _get_model_runtime_config(selected_model)
+    return {**config, "selected_model": selected_model, "model_context_limit": None,
+            "runtime_context_window": None, "source": "ollama_runtime_config"}
+
+
+@app.patch("/api/context-settings")
+async def update_context_settings(payload: dict[str, Any]) -> dict[str, Any]:
+    selected_model = str(payload.get("selected_model") or _main_agent_config()["model"])
+    current = _get_model_runtime_config(selected_model)
+    for key in ("application_budget_tokens", "output_reserve_tokens", "warning_threshold_percent", "recovery_threshold_percent", "num_ctx", "keep_alive"):
+        if key in payload:
+            current[key] = payload[key]
+    update = OllamaRuntimeConfigUpdate(model=selected_model, **{key: current[key] for key in (
+        "num_ctx", "application_budget_tokens", "output_reserve_tokens", "warning_threshold_percent", "recovery_threshold_percent", "keep_alive")}, apply=bool(payload.get("apply", True)))
+    return await update_ollama_runtime_config(update)
+
+
+@app.get("/api/models/{model_name:path}/context")
+async def get_model_context(model_name: str) -> dict[str, Any]:
+    """Read model context metadata when Ollama exposes it; never infer an unsupported limit."""
+    ollama_root = OLLAMA_BASE_URL.removesuffix("/v1")
+    try:
+        async with httpx.AsyncClient(timeout=15) as client:
+            response = await client.post(f"{ollama_root}/api/show", json={"name": model_name})
+            response.raise_for_status()
+        payload = response.json()
+        model_info = payload.get("model_info", {})
+        candidates = [value for key, value in model_info.items() if str(key).endswith("context_length") and isinstance(value, int)]
+        return {"model": model_name, "model_context_limit": max(candidates) if candidates else None,
+                "context_limit_source": "ollama_model_info" if candidates else "not_exposed",
+                "parameters": payload.get("parameters", "")}
+    except Exception as exc:
+        return {"model": model_name, "model_context_limit": None, "context_limit_source": "unavailable", "detail": str(exc)}
+
+
+@app.get("/api/models/{model_name:path}/runtime-context")
+async def get_model_runtime_context(model_name: str) -> dict[str, Any]:
+    """Read the currently loaded model's runtime context window from Ollama /api/ps."""
+    ollama_root = OLLAMA_BASE_URL.removesuffix("/v1")
+    try:
+        async with httpx.AsyncClient(timeout=10) as client:
+            response = await client.get(f"{ollama_root}/api/ps")
+            response.raise_for_status()
+        models = response.json().get("models", [])
+        match = next((item for item in models if item.get("name") == model_name or item.get("model") == model_name), None)
+        if not match:
+            return {"model": model_name, "runtime_context_window": None, "runtime_context_source": "model_not_loaded"}
+        value = match.get("context_length")
+        return {"model": model_name, "runtime_context_window": int(value) if isinstance(value, (int, float)) and value > 0 else None,
+                "runtime_context_source": "ollama_api_ps" if value else "not_exposed"}
+    except Exception as exc:
+        return {"model": model_name, "runtime_context_window": None, "runtime_context_source": "unavailable", "detail": str(exc)}
 
 
 @app.get("/api/project")
@@ -1442,7 +1686,11 @@ def _needs_proposal_tools(user_text: str) -> bool:
     patterns = (
         r"\b(new|start|initiate|plan|propose|create|build|develop)\b.{0,60}\b(project|application|system|platform)\b",
         r"\b(project|application|system|platform)\b.{0,60}\b(proposal|plan|scope|milestone|deliverable)\b",
-        r"(新建|创建|开发|建设|规划|设计).{0,12}(项目|系统|应用)|(项目|系统|应用).{0,12}(方案|计划|立项)",
+        # Chinese project initiation is commonly phrased as 做一个项目 / 做项目，
+        # followed by the business objective. Do not require the literal word 立项.
+        r"(新建|创建|开发|建设|规划|设计|做|开展|启动|发起).{0,24}(一个|一项|新)?项目",
+        r"项目.{0,24}(方案|计划|立项|人员|分工|团队|需求分析|项目分析|分析工作)",
+        r"(项目|系统|应用).{0,12}(方案|计划|立项)",
     )
     if any(re.search(pattern, text) for pattern in patterns):
         return True
@@ -1593,9 +1841,11 @@ def _needs_project_tools(user_text: str) -> bool:
     import re
 
     action_zh = r"查看|看下|看看|检查|浏览|列出|读取|打开|分析|修改|调整|优化|编辑|重写|创建|新建|删除|修复|重构|开发|实现|测试|运行"
-    subject_zh = r"项目|代码|文件|目录|文件夹|程序|应用|前端|后端|app|frontend|backend"
+    # A generic mention of 项目 is not a repository/file request. Require a
+    # concrete artefact or code reference before exposing project-directory tools.
+    subject_zh = r"代码|源码|文件|目录|文件夹|程序|应用|前端|后端|app|frontend|backend"
     action_en = r"review|inspect|list|read|open|edit|modify|rewrite|create|delete|fix|refactor|implement|test|run|analyze"
-    subject_en = r"project|repo|code|file|folder|directory|app|frontend|backend"
+    subject_en = r"repo|code|file|folder|directory|app|frontend|backend"
     return bool(
         re.search(rf"(?:{action_zh}).{{0,18}}(?:{subject_zh})", text)
         or re.search(rf"(?:{subject_zh}).{{0,18}}(?:{action_zh})", text)
@@ -1795,6 +2045,40 @@ def _format_proposal_for_chat(arguments: dict[str, Any], tool_result: str) -> st
         lines.append(f"To reject this proposal, send: `reject proposal {proposal_id}: <reason>`")
     return "\n".join(lines)
 
+
+
+def _serialize_tool_calls_for_openai(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Return a request-safe copy with OpenAI tool-call arguments encoded as JSON strings.
+
+    Chat history intentionally stores arguments as Python/JSON objects for internal
+    execution. Ollama's OpenAI-compatible endpoint requires function.arguments to
+    be a JSON string. Normalize only at the outbound API boundary and never mutate
+    persisted conversation history.
+    """
+    serialized = copy.deepcopy(messages)
+    for message in serialized:
+        if not isinstance(message, dict):
+            continue
+        calls = message.get("tool_calls")
+        if not isinstance(calls, list):
+            continue
+        for call in calls:
+            if not isinstance(call, dict):
+                continue
+            function = call.get("function")
+            if not isinstance(function, dict):
+                continue
+            arguments = function.get("arguments")
+            if isinstance(arguments, str):
+                # Preserve already serialized JSON exactly; empty strings mean no args.
+                function["arguments"] = arguments if arguments.strip() else "{}"
+            elif arguments is None:
+                function["arguments"] = "{}"
+            else:
+                function["arguments"] = json.dumps(
+                    arguments, ensure_ascii=False, separators=(",", ":"), default=str
+                )
+    return serialized
 
 def _parse_text_tool_call(content: str, allowed_tools: set[str]) -> tuple[str, dict[str, Any]] | None:
     """Accept a small JSON tool-call fallback for models that don't emit tool_calls."""
@@ -2028,6 +2312,80 @@ async def create_chat(payload: NewChat) -> dict[str, Any]:
     return chat
 
 
+@app.post("/api/chats/{chat_id}/compact")
+async def compact_chat(chat_id: str) -> dict[str, Any]:
+    """Manually compact the active chat context without deleting original messages."""
+    _, chat = _get_chat(chat_id)
+    messages = chat.get("messages") or []
+    if len(messages) < 3:
+        raise HTTPException(status_code=400, detail="There is not enough chat history to compact.")
+    before_tokens = estimate_messages_tokens(messages)
+    model = str(chat.get("model") or OLLAMA_MODEL)
+    existing = _load_chat_summary(chat_id)
+    old_version = int(existing.get("summary_version", 0)) if existing else 0
+    summary = await _maybe_compact_chat_history(chat, model, force=True)
+    old_covered = int(existing.get("covered_through_sequence", 0)) if existing else 0
+    if not summary or int(summary.get("covered_through_sequence", 0)) <= old_covered:
+        # No additional messages can be compacted. This is a valid terminal state,
+        # not a server error; preserve the existing summary and original messages.
+        covered = old_covered
+        pending = [m for m in messages if int(m.get("sequence", 0) or 0) > covered]
+        current_summary_tokens = estimate_tokens(str(existing.get("summary_text", ""))) if existing else 0
+        after_tokens = estimate_messages_tokens(pending) + current_summary_tokens
+        return {
+            "status": "already_minimized", "chat_id": chat_id,
+            "summary_version": old_version,
+            "tokens_before": before_tokens, "tokens_after": after_tokens,
+            "tokens_saved": max(0, before_tokens - after_tokens),
+            "covered_through_sequence": covered,
+            "preserved_message_count": len(messages),
+            "summary_text": existing.get("summary_text", "") if existing else "",
+        }
+    covered = int(summary.get("covered_through_sequence", 0))
+    pending = [m for m in messages if int(m.get("sequence", 0) or 0) > covered]
+    after_tokens = estimate_messages_tokens(pending) + estimate_tokens(str(summary.get("summary_text", "")))
+    if after_tokens >= before_tokens:
+        # Keep the new summary only if it reduces the represented chat history.
+        # Restore the previous summary version if compaction did not save tokens.
+        with connect() as conn:
+            if existing:
+                conn.execute(
+                    """UPDATE sys_chat_summaries
+                       SET project_id=?, summary_text=?, covered_through_sequence=?,
+                           summary_version=?, model_used=?, updated_at=?
+                       WHERE chat_id=?""",
+                    (existing.get("project_id"), str(existing.get("summary_text", "")),
+                     int(existing.get("covered_through_sequence", 0)), old_version,
+                     existing.get("model_used") or model, existing.get("updated_at") or _now(), chat_id),
+                )
+            else:
+                conn.execute("DELETE FROM sys_chat_summaries WHERE chat_id=?", (chat_id,))
+        return {
+            "status": "no_savings", "chat_id": chat_id,
+            "summary_version": old_version, "tokens_before": before_tokens,
+            "tokens_after": before_tokens, "tokens_saved": 0,
+            "covered_through_sequence": old_covered,
+            "preserved_message_count": len(messages),
+            "summary_text": existing.get("summary_text", "") if existing else "",
+        }
+    stamp = _now()
+    compaction_id = uuid.uuid4().hex
+    with connect() as conn:
+        conn.execute(
+            "INSERT INTO sys_chat_compactions(id,chat_id,summary_version,trigger_type,tokens_before,tokens_after,covered_through_sequence,status,created_at) VALUES(?,?,?,?,?,?,?,?,?)",
+            (compaction_id, chat_id, int(summary.get("summary_version", old_version + 1)), "manual", before_tokens, after_tokens, covered, "completed", stamp),
+        )
+    return {
+        "status": "completed", "chat_id": chat_id,
+        "summary_version": int(summary.get("summary_version", old_version + 1)),
+        "tokens_before": before_tokens, "tokens_after": after_tokens,
+        "tokens_saved": max(0, before_tokens - after_tokens),
+        "covered_through_sequence": covered,
+        "preserved_message_count": len(messages),
+        "summary_text": summary.get("summary_text", ""),
+    }
+
+
 @app.delete("/api/chats/{chat_id}")
 async def delete_chat(chat_id: str) -> dict[str, str]:
     with connect() as conn:
@@ -2076,8 +2434,84 @@ def _bind_chat_project(chats: list[dict[str, Any]], chat: dict[str, Any], projec
             (chat["id"], "project", project_id, project_id, "{}", stamp, stamp))
 
 
+def _context_category_breakdown(final_system_prompt: str, prompt_content: str, model_messages: list[dict[str, Any]]) -> dict[str, int]:
+    """Estimate three user-facing context groups from the actual assembled prompt layers."""
+    system_tokens = 0
+    project_tokens = 0
+    for section in final_system_prompt.split("\n\n---\n\n"):
+        stripped = section.lstrip()
+        if stripped.startswith("# P4") or stripped.startswith("# P5"):
+            project_tokens += estimate_tokens(section)
+        else:
+            # P0-P3, P0.5 and runtime/system evidence belong to System Context.
+            system_tokens += estimate_tokens(section)
+    total_tokens = estimate_messages_tokens(model_messages)
+    dynamic_tokens = max(0, total_tokens - system_tokens - project_tokens)
+    return {"system_context_tokens": system_tokens, "project_context_tokens": project_tokens,
+            "dynamic_context_tokens": dynamic_tokens, "total_estimated_input_tokens": total_tokens}
+
+
+_chat_turn_locks: dict[str, asyncio.Lock] = {}
+
+
 @app.post("/api/chats/{chat_id}/messages")
 async def send_message(chat_id: str, payload: SendMessage) -> dict[str, Any]:
+    """Serialize turns per Chat and make transport retries idempotent."""
+    request_id = (payload.request_id or uuid.uuid4().hex).strip()
+    if not request_id or len(request_id) > 128:
+        raise HTTPException(status_code=400, detail="request_id must contain 1-128 characters.")
+    lock = _chat_turn_locks.setdefault(chat_id, asyncio.Lock())
+    async with lock:
+        _get_chat(chat_id)  # Validate the Chat before creating the durable request record.
+        with connect() as conn:
+            # Claim the request under a write reservation so separate backend
+            # processes cannot both accept the same idempotency key.
+            conn.execute("BEGIN IMMEDIATE")
+            existing = conn.execute(
+                "SELECT status,response_json FROM sys_chat_turn_requests WHERE chat_id=? AND request_id=?",
+                (chat_id, request_id),
+            ).fetchone()
+            if existing:
+                if existing["status"] == "completed" and existing["response_json"]:
+                    return json.loads(existing["response_json"])
+                raise HTTPException(
+                    status_code=409,
+                    detail=f"This request_id has already been processed or is still running (status: {existing['status']}).",
+                )
+            stamp = _now()
+            conn.execute(
+                "INSERT INTO sys_chat_turn_requests(chat_id,request_id,status,created_at,updated_at) VALUES(?,?, 'in_progress',?,?)",
+                (chat_id, request_id, stamp, stamp),
+            )
+        try:
+            # Capture the current tail so every persisted message emitted by this
+            # request can be associated with the same logical User Turn.
+            _, before_chat = _get_chat(chat_id)
+            before_sequence = max((int(item.get("sequence", 0)) for item in before_chat.get("messages", [])), default=0)
+            result = await _send_message_impl(
+                chat_id, payload.model_copy(update={"request_id": request_id})
+            )
+            chats_after, chat_after = _get_chat(chat_id)
+            for turn_message in chat_after.get("messages", []):
+                if int(turn_message.get("sequence", 0)) > before_sequence:
+                    turn_message["turn_id"] = request_id
+            _write_chats(chats_after)
+            with connect() as conn:
+                conn.execute(
+                    "UPDATE sys_chat_turn_requests SET status='completed',response_json=?,updated_at=? WHERE chat_id=? AND request_id=?",
+                    (json.dumps(result, ensure_ascii=False, default=str), _now(), chat_id, request_id),
+                )
+            return result
+        except Exception:
+            with connect() as conn:
+                conn.execute(
+                    "UPDATE sys_chat_turn_requests SET status='failed',updated_at=? WHERE chat_id=? AND request_id=? AND status='in_progress'",
+                    (_now(), chat_id, request_id),
+                )
+            raise
+
+
+async def _send_message_impl(chat_id: str, payload: SendMessage) -> dict[str, Any]:
     chats, chat = _get_chat(chat_id)
     text = payload.content.strip()
     if not text:
@@ -2284,6 +2718,7 @@ async def send_message(chat_id: str, payload: SendMessage) -> dict[str, Any]:
                     management_tools=management_mode,
                     database_tools=database_mode,
                     web_search=search_mode,
+                    active_project_id=chat.get("project_id"),
                 )
                 configured_tool_catalog = ToolRegistry(TOOL_REGISTRY_FILE).list_tools()
                 custom_tool_query = bool(configured_tool_catalog) and bool(re.search(
@@ -2331,7 +2766,10 @@ async def send_message(chat_id: str, payload: SendMessage) -> dict[str, Any]:
                     authorised_root = Path(project_settings["project_root"]).resolve()
                     register_file_tools(tool_manager, WorkspaceFileManager(authorised_root, STATE_DIR), allow_write=bool(project_settings.get("write_enabled", False)))
                 enabled_specialists = [a for a in agent_registry.list_agents() if a["enabled"] and a.get("model")]
-                if intent.allow_agent_delegation and enabled_specialists:
+                # Proposal/initiation is a planning phase: Main Agent must prepare
+                # the Proposal and proposed staffing plan first. Do not expose the
+                # Specialist dispatch tool until a later, authorised execution turn.
+                if intent.allow_agent_delegation and enabled_specialists and not proposal_mode:
                     project_tools.append(dispatch_schema)
                 if chat.get("project_id") and prompt_update_requested:
                     project_tools.append({
@@ -2505,6 +2943,7 @@ async def send_message(chat_id: str, payload: SendMessage) -> dict[str, Any]:
                         model=selected_model,
                         context_files=payload.context_files,
                         project_id=chat.get("project_id"),
+                        work_mode=intent.work_mode,
                     ),
                     agent_catalog=agent_registry.list_agents(),
                     project_id=chat.get("project_id"),
@@ -2520,7 +2959,8 @@ async def send_message(chat_id: str, payload: SendMessage) -> dict[str, Any]:
                     "You may delegate temporary work to an enabled Specialist without creating Project records. "
                     "If a task is project-scoped, use project dispatch only for an existing task and after governance authorisation."
                 )
-                cross_chat_context_prompt = _retrieve_cross_chat_context(text, chat_id, chat.get("project_id"))
+                cross_chat_context_prompt = (_retrieve_cross_chat_context(text, chat_id, chat.get("project_id"))
+                                             if _should_retrieve_cross_chat_context(text, chat.get("project_id")) else "")
                 if cross_chat_context_prompt:
                     base_system_prompt += "\n\n" + cross_chat_context_prompt
                 runtime_evidence_contract = (
@@ -2582,8 +3022,15 @@ async def send_message(chat_id: str, payload: SendMessage) -> dict[str, Any]:
                 chat_summary = await _maybe_compact_chat_history(chat, selected_model, final_system_prompt, prompt_content)
                 summary_text = str(chat_summary.get("summary_text", "")) if chat_summary else ""
                 summary_covered = int(chat_summary.get("covered_through_sequence", 0)) if chat_summary else 0
-                context_budget_tokens = int(os.getenv("LOCAL_AGENT_CONTEXT_BUDGET_TOKENS", "16384"))
-                response_reserve_tokens = int(os.getenv("LOCAL_AGENT_CONTEXT_RESPONSE_RESERVE_TOKENS", "2048"))
+                context_settings = await get_context_settings()
+                application_budget_tokens = int(context_settings["application_budget_tokens"])
+                response_reserve_tokens = int(context_settings["output_reserve_tokens"])
+                # Runtime window is surfaced separately in Settings via /api/ps.
+                # Request assembly remains bounded by the saved Application Budget.
+                runtime_context_window = None
+                # Application Budget is the input allowance; Output Reserve is additional
+                # headroom. The assembler receives their combined context envelope.
+                context_budget_tokens = application_budget_tokens + response_reserve_tokens
                 try:
                     model_messages, context_report = assemble_llm_messages(
                         final_system_prompt, chat["messages"][:-1], prompt_content,
@@ -2599,17 +3046,32 @@ async def send_message(chat_id: str, payload: SendMessage) -> dict[str, Any]:
                                 "No older messages were silently discarded. Increase LOCAL_AGENT_CONTEXT_BUDGET_TOKENS or retry after checking the local model. "
                                 + str(context_error)),
                     ) from context_error
+                context_categories = _context_category_breakdown(final_system_prompt, prompt_content, model_messages)
                 context_report.update({
+                    "estimated_request_tokens": estimate_messages_tokens(model_messages),
+                    "context_categories": context_categories,
                     "cross_chat_context_included": bool(cross_chat_context_prompt),
                     "current_request_included": True,
                     "history_storage": "sqlite",
-                    "configured_context_budget_tokens": context_budget_tokens,
+                    "model": selected_model,
+                    "configured_context_budget_tokens": application_budget_tokens,
+                    "runtime_context_window": runtime_context_window,
+                    "effective_context_window": runtime_context_window or context_budget_tokens,
+                    "response_reserve_tokens": response_reserve_tokens,
+                    "available_input_budget_tokens": application_budget_tokens,
                 })
                 empty_response_retries = 0
+                runtime_prompt_tokens = 0
+                runtime_completion_tokens = 0
+                runtime_usage_available = False
                 try:
+                    # Ensure the Main Agent model is loaded with its persisted num_ctx before
+                    # sending an OpenAI-compatible chat request. Keep Ollama-specific options
+                    # out of the OpenAI request body to avoid compatibility-layer HTTP 400s.
+                    await _ensure_ollama_model_runtime(selected_model)
                     async with httpx.AsyncClient(timeout=httpx.Timeout(600.0, connect=10.0)) as client:
                         for _ in range(6):
-                            request_body = {"model": selected_model, "messages": model_messages, "stream": False}
+                            request_body = {"model": selected_model, "messages": _serialize_tool_calls_for_openai(model_messages), "stream": False}
                             available_tool_schemas = tool_manager.schemas()
                             if available_tool_schemas:
                                 request_body["tools"] = available_tool_schemas
@@ -2621,6 +3083,11 @@ async def send_message(chat_id: str, payload: SendMessage) -> dict[str, Any]:
                             )
                             response.raise_for_status()
                             response_payload = response.json()
+                            usage_data = response_payload.get("usage") if isinstance(response_payload, dict) else None
+                            if isinstance(usage_data, dict):
+                                runtime_prompt_tokens += int(usage_data.get("prompt_tokens") or 0)
+                                runtime_completion_tokens += int(usage_data.get("completion_tokens") or 0)
+                                runtime_usage_available = True
                             choices = response_payload.get("choices") if isinstance(response_payload, dict) else None
                             if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
                                 raise ValueError("Model response did not contain a valid choices[0] object.")
@@ -2884,7 +3351,21 @@ async def send_message(chat_id: str, payload: SendMessage) -> dict[str, Any]:
         assistant_message["artifacts"] = created_artifacts
     chat["messages"].append(assistant_message)
     if context_report:
+        context_report["actual_input_tokens"] = runtime_prompt_tokens if runtime_usage_available else None
+        context_report["actual_output_tokens"] = runtime_completion_tokens if runtime_usage_available else None
+        context_report["token_statistics_source"] = "ollama_usage" if runtime_usage_available else "estimated_input_only"
         chat["last_context_report"] = context_report
+        try:
+            with connect() as conn:
+                conn.execute(
+                    "INSERT INTO sys_context_usage(id,chat_id,model,input_tokens,output_tokens,total_tokens,context_window,input_is_estimated,created_at) VALUES(?,?,?,?,?,?,?,?,?)",
+                    (uuid.uuid4().hex, chat_id, selected_model,
+                     runtime_prompt_tokens if runtime_usage_available else int(context_report.get("estimated_request_tokens", 0)),
+                     runtime_completion_tokens, (runtime_prompt_tokens + runtime_completion_tokens) if runtime_usage_available else int(context_report.get("estimated_request_tokens", 0)),
+                     context_budget_tokens, 0 if runtime_usage_available else 1, _now()),
+                )
+        except Exception:
+            logger.exception("Failed to persist token usage for chat_id=%s", chat_id)
     chat["updated_at"] = _now()
     _write_chats(chats)
     _, persisted_chat = _get_chat(chat_id)

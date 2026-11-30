@@ -1,5 +1,112 @@
 # Changelog
 
+## 2.8.8 - 2026-12-01
+
+### Fixed
+- Fixed Chinese project-initiation phrases such as “做一个项目” and “先做下项目分析工作” failing to activate Proposal planning tools.
+- Prevented generic business-project analysis wording from exposing project repository file tools; those tools now require a concrete file, directory, code or application reference.
+- Disabled Specialist dispatch-tool exposure during Proposal/initiation planning so Main Agent must prepare the Proposal before any Specialist execution can begin.
+- Kept explicit repository/file inspection and direct Project-table creation routes separate from Proposal planning.
+
+### Tests
+- Added regression tests for Chinese project-initiation phrasing, project analysis requests, repository/file routing and direct Project-table writes.
+- Full backend suite: 132 passed, 4 parameterized subtests passed.
+
+## 2.8.7 - 2026-12-01
+
+### Added
+- Introduced per-turn Work Mode classification: Chat, Project and Temporary Task. Modes can change inside one Chat; an existing Project binding alone does not force Project governance.
+- Added bounded P5 context fields for the selected Work Mode, current host-local timestamp/time zone and Task identifier.
+- Serialized Specialist model execution globally across AgentDispatcher instances with a concurrency limit of one; returned dispatch metadata identifies queued calls and the enforced limit.
+- Added Main Agent governance instructions distinguishing temporary work from formal Project lifecycle work and separating queueing, execution, review and completion.
+- Added V2.8.7 architecture documentation for Work Modes, Project lifecycle, sequential execution and context/memory boundaries.
+
+### Tests
+- Added routing tests for ordinary chat, Chinese project initiation, temporary database/file tasks, Project-bound ordinary questions and project management.
+- Added a concurrency regression test proving two Dispatcher instances cannot execute Specialist calls simultaneously.
+
+### Notes
+- The sequential execution lock is process-local. A durable, restart-safe task queue with persisted execution states remains a subsequent implementation step.
+- This release does not yet claim full automatic memory consolidation or a durable end-to-end Project execution queue.
+
+## 2.8.6 - 2026-11-30
+
+### Fixed
+- Fixed Ollama OpenAI-compatible chat requests failing with HTTP 400 when prior assistant tool calls contained `function.arguments` as an object instead of a JSON string.
+- Added request-boundary serialization for tool-call arguments while retaining structured arguments in internal execution and persisted chat history.
+- Preserved already-serialized argument strings and correctly encoded empty, Unicode, quoted, newline and backslash-containing values.
+- Applied serialization to the complete outbound message history, covering restored conversations, compaction/reconstruction and tool-result continuation without mutating stored messages.
+
+### Tests
+- Added regression coverage for structured and string arguments, empty arguments, Unicode and escaping, multiple tool calls, history immutability and tool-result continuation.
+
+## 2.8.5.1 - 2026-11-30
+
+### Fixed
+- Fixed Context Monitor initial estimated usage showing zero when the last context report model identifier did not exactly match the currently selected Main Agent model.
+- Unified the headline estimate, usage percentage, progress bar and remaining-token calculation around the same request estimate.
+- When a matching report is unavailable, derive the initial estimate from the displayed System, Project and Dynamic Context category totals; retain draft input as an additional estimate.
+- Kept actual input/output token statistics separate from estimated usage.
+
+## 2.8.5 - 2026-11-30
+
+- Added persistent per-model Ollama runtime configuration in the local agent state directory.
+- Added Target Runtime Context (`num_ctx`), Application Budget, Output Reserve, warning/recovery thresholds, and keep-alive settings per model.
+- Added model reload/apply flow with `/api/ps` runtime verification and explicit pending/failure states.
+- Main Agent model selection now drives the runtime configuration used by chat requests and Context Monitor.
+- Context Monitor initializes from persisted Main Agent model configuration without waiting for an Ollama request.
+- Reordered Settings sections: Installed Models appears before Model & Context.
+- Corrected input-budget accounting so Application Budget is the input allowance and Output Reserve is additional headroom.
+
+## [2.8.4] - 2026-11-30
+
+### Changed
+- Reduced fixed prompt overhead across P0, P1 and Main Agent P2 while retaining safety, governance, project lifecycle, delegation and conversation-continuity requirements.
+- Compressed P5 session metadata into a compact single-line representation; kept P6 current user instructions verbatim.
+- Reduced P0.5 runtime context to invocation-relevant facts, omitting database table listings and the non-callable capability catalog from every model request. Full runtime snapshot remains available internally.
+- Preserved P4 project instructions without truncation because they contain project-specific authoritative requirements.
+
+### Tests
+- Added prompt-size and runtime-context compaction regression assertions.
+- Backend test suite: 108 passed.
+
+## [2.8.3] - 2026-11-30
+
+- Add durable Chat turn request IDs and idempotent replay for completed requests.
+- Serialize message execution per Chat within the backend process to prevent overlapping turns from interleaving.
+- Persist request lifecycle status and response snapshots in schema V8 without modifying existing Chat messages.
+- Generate a unique request ID in the frontend for each new user submission; identical text with a new ID remains a new turn.
+- Strengthen Main Agent instructions to prioritize the active User Turn, resolve conversational references against ordered history, and avoid repeating a prior answer when asked what the user previously asked.
+- Add regression coverage for duplicate requests, in-progress retries, and concurrent same-Chat submissions.
+
+## [2.8.2] - 2026-11-30
+
+- Make manual chat compaction repeatable and idempotent; report already-minimized and no-savings outcomes without server errors.
+- Keep the prior summary when a candidate compaction does not reduce estimated tokens.
+- Standardize the Context panel and compaction feedback in English, including the action label “Compact to Minimum”.
+
+## [2.8.1] - 2026-11-30
+
+- Distinguish Ollama model context metadata from the currently loaded runtime context window using `/api/ps`.
+- Enforce the detected runtime context window as the request budget ceiling when available.
+- Add a three-group Context breakdown: System, Project, and Dynamic.
+
+# Changelog
+
+## [2.8.0] - 2026-11-30
+
+### Added
+- Expanded Context panel with manual current-chat compaction and before/after token estimates.
+- Schema V7 tables for per-request token usage, chat compaction history, memory versions, and consolidation job tracking.
+- Persisted per-request token statistics when the compatible Ollama endpoint returns usage fields; otherwise records an explicitly marked estimate.
+
+### Changed
+- Added a manual chat compaction endpoint that updates the rolling summary while preserving original chat messages.
+- Exposed estimated input token count and configured context budget in the Context panel.
+
+### Notes
+- Runtime context-window discovery/configuration and fully on-demand scoped memory retrieval remain incomplete and require further implementation/validation.
+
 ## 2.7.4 — Explicit SQL Execution & Proposal Follow-up Routing
 
 - Execute a single explicitly supplied read-only SQL statement deterministically through `sqlite_query` before model synthesis; include the actual result rows in current-turn evidence and record the query in execution evidence.
@@ -82,3 +189,13 @@
 - Added SQLite schema migration v004; previous migrations remain immutable.
 
 See `docs/releases/` for historical implementation notes. Historical notes may describe intermediate states and are not a substitute for checking current source code.
+
+## V2.8.0 — Context Settings & Monitor Refinement
+
+- Keep the Settings navigation control visible while Agents, Tools, and Capabilities content scrolls.
+- Add Settings → Model & Context with persistent application token budget, output reserve, warning/recovery thresholds, and Ollama model context metadata lookup via `/api/show`.
+- Apply saved application budget and output reserve to subsequent chat requests.
+- Replace the context detail count-only emphasis with a progress bar showing the last request estimate plus a live estimate for unsent composer text.
+- Rename the manual context action to the compact, typography-matched “压缩” button.
+- Keep original chat messages; after compaction, subsequent requests use the updated summary and recalculate their own context estimate.
+- Clarify that model metadata context length is not necessarily the active Ollama runtime `num_ctx` window; when Ollama does not expose a limit, the UI does not invent one.

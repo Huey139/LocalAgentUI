@@ -15,6 +15,7 @@ from backend.main import (
     _needs_management_tools,
     _is_proposal_detail_followup,
     _needs_project_tools,
+    _needs_proposal_tools,
     _needs_workspace_file_tools,
     _project_task_belongs_to_project,
 )
@@ -43,11 +44,31 @@ class MainAgentProjectCreationRoutingTests(unittest.TestCase):
         self.assertTrue(_is_explicit_direct_project_creation(request))
         self.assertTrue(_needs_management_tools(request))
         self.assertTrue(_needs_management_mutations(request))
-        # The generic project-file detector also sees the word "project",
-        # but direct creation deliberately suppresses that unrelated tool group.
-        self.assertTrue(_needs_project_tools(request))
-        self.assertFalse(_needs_project_tools(request) and not _is_explicit_direct_project_creation(request))
+        # A database Project-table write is not a project-directory operation.
+        self.assertFalse(_needs_project_tools(request))
         self.assertFalse(_needs_workspace_file_tools(request))
+
+
+    def test_chinese_project_analysis_request_routes_to_proposal_not_project_files(self):
+        request = "做一个项目，有关分析销售数据的，分析一下趋势以及预测下个月的revenue。使用回归之类的算法模型技术。先做下项目分析工作"
+        self.assertTrue(_needs_proposal_tools(request))
+        self.assertFalse(_needs_project_tools(request))
+
+    def test_chinese_project_initiation_phrases_activate_proposal_tools(self):
+        examples = [
+            "帮我做一个销售分析项目",
+            "做项目，分析销售趋势并预测下个月收入",
+            "先做下项目分析工作，再安排人员",
+            "开展一个客户流失预测项目",
+        ]
+        for request in examples:
+            with self.subTest(request=request):
+                self.assertTrue(_needs_proposal_tools(request))
+                self.assertFalse(_needs_project_tools(request))
+
+    def test_repository_file_request_still_activates_project_file_tools(self):
+        self.assertTrue(_needs_project_tools("查看项目代码并分析 backend/main.py"))
+        self.assertTrue(_needs_project_tools("检查项目文件目录"))
 
     def test_proposal_list_request_activates_management_tools(self):
         self.assertTrue(_needs_management_tools("Please list all existing project proposals."))

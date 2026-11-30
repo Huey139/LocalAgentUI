@@ -52,8 +52,11 @@ class RuntimeEnvironmentTests(unittest.TestCase):
             runtime_environment=snapshot,
         )
         self.assertIn("# P0.5 — Verified Runtime Environment Context", prompt)
-        self.assertIn('"agent_id": "qa_agent"', prompt)
+        self.assertIn('"agent_id":"qa_agent"', prompt)
         self.assertIn('"workspace_read"', prompt)
+        self.assertNotIn('"system_capabilities"', prompt)
+        self.assertNotIn('sample_table', prompt)
+        self.assertLess(len(prompt), 4200)
 
 
 if __name__ == "__main__":

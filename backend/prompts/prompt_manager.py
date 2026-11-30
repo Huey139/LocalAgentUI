@@ -61,32 +61,38 @@ def assemble_runtime_prompt(
         p4 = "# P4 — Project Instructions\nThis request is not associated with a project."
         project_meta = {"project_id": None, "status": "not_applicable", "version": 0}
 
+    # P5 is compact metadata, not a second copy of project/agent prompts.
     p5_lines = [
         "# P5 — Session and Task Context",
-        f"Conversation ID: {_safe_text(session_context.get('conversation_id'))}",
-        f"Session ID: {_safe_text(session_context.get('session_id'), 'not supplied')}",
-        f"Project ID: {_safe_text(project_id, 'none')}",
-        f"Model: {_safe_text(session_context.get('model'), 'runtime-selected')}",
-        f"Context files supplied: {session_context.get('context_file_count', 0)}",
-        f"Project root: {_safe_text(session_context.get('project_root'))}",
-        f"Read access: {'enabled' if session_context.get('read_enabled') is True else 'disabled'}",
-        f"Write access: {'enabled' if session_context.get('write_enabled') is True else 'disabled'}",
-        f"Project Prompt status: {project_meta.get('status', 'unknown')}",
-        f"Project Prompt version: {project_meta.get('version', 0)}",
+        " | ".join((
+            f"Chat={_safe_text(session_context.get('conversation_id'))}",
+            f"Session={_safe_text(session_context.get('session_id'), 'n/a')}",
+            f"Project={_safe_text(project_id, 'none')}",
+            f"Model={_safe_text(session_context.get('model'), 'runtime-selected')}",
+            f"Files={session_context.get('context_file_count', 0)}",
+            f"WorkMode={_safe_text(session_context.get('work_mode'), 'chat')}",
+            f"Task={_safe_text(session_context.get('task_id'), 'none')}",
+            f"LocalTime={_safe_text(session_context.get('current_datetime_local'), 'not supplied')}",
+            f"Timezone={_safe_text(session_context.get('timezone_name'), 'local')}",
+            f"Root={_safe_text(session_context.get('project_root'))}",
+            f"Read={'on' if session_context.get('read_enabled') is True else 'off'}",
+            f"Write={'on' if session_context.get('write_enabled') is True else 'off'}",
+            f"P4={project_meta.get('status', 'unknown')}@{project_meta.get('version', 0)}",
+        )),
     ]
     if task_context and task_context.strip():
-        p5_lines.extend(["", "## Task Context", task_context.strip()])
+        p5_lines.extend(["", "Task:", task_context.strip()])
     if agent_catalog is not None and agent_id == "main_agent":
-        p5_lines.extend(["", "Registered specialist agents (registry identities, not tools):"])
-        p5_lines.extend(f"- {item['agent_id']}: {item['display_name']}" for item in agent_catalog)
+        p5_lines.extend(["", "Registered Specialist IDs (identity only): " + "; ".join(
+            f"{item['agent_id']}={item['display_name']}" for item in agent_catalog
+        )])
     if project_catalog is not None and agent_id == "main_agent":
-        p5_lines.extend(["", "Available formal projects (reference catalog only; a global conversation is not automatically bound to any project):"])
-        p5_lines.extend(
-            f"- {item['id']}: {item['name']} [status={item.get('status', 'unknown')}]"
+        p5_lines.extend(["", "Formal Project catalog (reference only): " + "; ".join(
+            f"{item['id']}={item['name']}[{item.get('status', 'unknown')}]"
             for item in project_catalog
-        )
-        p5_lines.append("If the user's project reference is ambiguous, ask which project they mean. Do not infer project identity from recency.")
-    p5_lines.append("Do not claim an Agent was dispatched or a Tool executed unless the runtime confirms it.")
+        )])
+        p5_lines.append("Resolve only explicit project references; ask if ambiguous. Never infer from recency.")
+    p5_lines.append("Claim dispatch/tool execution only after runtime confirmation.")
     p5 = "\n".join(p5_lines)
 
     p6 = "# P6 — Current User Request / Task Instruction\n" + (current_instruction or "").strip()

@@ -4,10 +4,10 @@ import hashlib
 import sqlite3
 import time
 
-from .migrations import v001_initial_schema, v002_project_lifecycle, v003_independent_team_plans, v004_context_workspaces_artifacts, v005_data_imports, v006_conversation_memory
+from .migrations import v001_initial_schema, v002_project_lifecycle, v003_independent_team_plans, v004_context_workspaces_artifacts, v005_data_imports, v006_conversation_memory, v007_context_memory_management, v008_chat_turn_idempotency
 from ..database import now_iso
 
-MIGRATIONS = [v001_initial_schema, v002_project_lifecycle, v003_independent_team_plans, v004_context_workspaces_artifacts, v005_data_imports, v006_conversation_memory]
+MIGRATIONS = [v001_initial_schema, v002_project_lifecycle, v003_independent_team_plans, v004_context_workspaces_artifacts, v005_data_imports, v006_conversation_memory, v007_context_memory_management, v008_chat_turn_idempotency]
 
 
 def _execute_script_transactionally(conn: sqlite3.Connection, script: str) -> None:

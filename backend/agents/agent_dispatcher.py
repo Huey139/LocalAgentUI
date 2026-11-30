@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 from typing import Any
 
 from .agent_registry import AgentRegistry
@@ -8,7 +9,13 @@ from .agent_result_manager import AgentResultManager
 
 
 class AgentDispatcher:
-    """Validates dispatch metadata and routes work through the canonical P0-P6 runtime."""
+    """Validates dispatch metadata and serializes all Specialist execution.
+
+    The lock is shared across dispatcher instances so multiple Chats cannot
+    start Specialist model calls concurrently on a resource-constrained host.
+    """
+
+    _execution_lock = asyncio.Lock()
 
     def __init__(self, registry: AgentRegistry, runtime: AgentRuntime,
                  result_manager: AgentResultManager | None = None) -> None:
@@ -47,12 +54,18 @@ class AgentDispatcher:
             return {"success": False, "agent_id": agent.agent_id, "error": "Temporary delegation cannot reference a formal Project Task ID."}
         if execution_scope == "project" and not task_id:
             return {"success": False, "agent_id": agent.agent_id, "error": "Project-scoped delegation requires an existing Project Task ID."}
-        result = await self.runtime.execute(
-            agent, task, context, selected_model,
-            project_id=project_id,
-            conversation_id=conversation_id,
-            task_id=task_id,
-        )
-        recorded = self.result_manager.record(result.as_dict())
+        # Queue every Specialist call globally, not merely per Chat. This is
+        # the enforcement boundary for single-threaded Specialist execution.
+        queued = self._execution_lock.locked()
+        async with self._execution_lock:
+            result = await self.runtime.execute(
+                agent, task, context, selected_model,
+                project_id=project_id,
+                conversation_id=conversation_id,
+                task_id=task_id,
+            )
+            recorded = self.result_manager.record(result.as_dict())
         recorded["execution_scope"] = execution_scope
+        recorded["queued_before_start"] = queued
+        recorded["execution_concurrency_limit"] = 1
         return recorded

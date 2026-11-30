@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from datetime import datetime
 from typing import Any
 
 
@@ -10,14 +11,20 @@ def build_session_context(
     context_files: list[str] | None = None,
     project_id: str | None = None,
     session_id: str | None = None,
+    work_mode: str = "chat",
+    task_id: str | None = None,
 ) -> dict[str, Any]:
-    """Build bounded P5 metadata; project identity is explicit, never inferred from chat text."""
+    """Build bounded P5 metadata with a host-local current timestamp."""
     return {
         "conversation_id": conversation_id,
         "session_id": session_id or conversation_id,
         "project_id": project_id,
         "model": model,
         "context_file_count": len(context_files or []),
+        "work_mode": work_mode,
+        "task_id": task_id,
+        "current_datetime_local": datetime.now().astimezone().isoformat(timespec="seconds"),
+        "timezone_name": datetime.now().astimezone().tzname() or "local",
     }
 
 

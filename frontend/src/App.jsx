@@ -68,6 +68,7 @@ function App() {
   const [models, setModels] = useState([]);
   const [modelsLoading, setModelsLoading] = useState(false);
   const [modelsError, setModelsError] = useState("");
+  const [mainRuntimeConfig, setMainRuntimeConfig] = useState(null);
   const [projectSettings, setProjectSettings] = useState(null);
   const [projectPathDraft, setProjectPathDraft] = useState("");
   const [searchReady, setSearchReady] = useState(false);
@@ -79,6 +80,8 @@ function App() {
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
   const [showContext, setShowContext] = useState(false);
+  const [compacting, setCompacting] = useState(false);
+  const [compactionResult, setCompactionResult] = useState(null);
   const [dragTarget, setDragTarget] = useState("");
   const [categoryFilter, setCategoryFilter] = useState("全部对话");
   const fileInputRef = useRef(null);
@@ -94,6 +97,22 @@ function App() {
     if (nextId && data.some((chat) => chat.id === nextId)) setActiveChatId(nextId);
     else if (data.length && !activeChatId) setActiveChatId(data[0].id);
   }, [activeChatId]);
+
+  const compactActiveChat = useCallback(async () => {
+    if (!activeChatId || compacting) return;
+    setCompacting(true);
+    setCompactionResult(null);
+    setError("");
+    try {
+      const result = await request(`/chats/${activeChatId}/compact`, { method: "POST" });
+      setCompactionResult(result);
+      await refreshChats(activeChatId);
+    } catch (err) {
+      setError(`Compaction failed: ${err.message}`);
+    } finally {
+      setCompacting(false);
+    }
+  }, [activeChatId, compacting, refreshChats]);
 
   const refreshFiles = useCallback(async () => {
     const data = await request("/files");
@@ -125,6 +144,7 @@ function App() {
     // Model discovery is deliberately independent from the other startup requests.
     // A failure loading chats/files/settings must not prevent the model selector from populating.
     refreshModels();
+    request("/ollama-runtime-config").then(setMainRuntimeConfig).catch(() => setMainRuntimeConfig(null));
     Promise.all([refreshChats(), refreshFiles(), request("/status"), request("/categories"), request("/project")])
       .then(([, , status, loadedCategories, loadedProject]) => {
         setSearchReady(status.search_ready === "true");
@@ -181,6 +201,39 @@ function App() {
   const knownCategories = [...new Set([...categories, ...chats.map((chat) => chat.category || "未分类")])];
   const visibleChats = chats.filter((chat) => categoryFilter === "全部对话" || chat.category === categoryFilter);
   const recentMessages = activeChat?.messages?.slice(-12) || [];
+  // Lightweight live estimate for the unsent composer text. It is explicitly an estimate;
+  // the backend/model usage remains authoritative after the request is sent.
+  const draftTokensEstimate = message ? Math.max(1, Math.ceil(message.length / 2.6)) : 0;
+  useEffect(() => {
+    if (activeSection === "chat") request("/ollama-runtime-config").then(setMainRuntimeConfig).catch(() => {});
+  }, [activeSection]);
+  const configuredBudget = Number(mainRuntimeConfig?.config?.application_budget_tokens || 28672);
+  const configuredReserve = Number(mainRuntimeConfig?.config?.output_reserve_tokens || 4096);
+  const lastContextReport = activeChat?.last_context_report || null;
+  const lastReportMatchesMainModel = Boolean(
+    lastContextReport?.model &&
+    mainRuntimeConfig?.config?.model &&
+    lastContextReport.model === mainRuntimeConfig.config.model
+  );
+  const contextCategories = lastContextReport?.context_categories || {};
+  const categoryEstimate = [
+    contextCategories.system_context_tokens,
+    contextCategories.project_context_tokens,
+    contextCategories.dynamic_context_tokens,
+  ].reduce((total, value) => total + Math.max(0, Number(value) || 0), 0);
+  const reportEstimate = Number(lastContextReport?.estimated_request_tokens);
+  // A report from a previous model must not override the current model's budget,
+  // but its visible category breakdown remains a valid initial estimate when no
+  // matching report exists yet. This keeps the headline, progress and breakdown
+  // consistent on first opening of the Context panel.
+  const currentRequestEstimate = lastReportMatchesMainModel
+    ? (Number.isFinite(reportEstimate) && reportEstimate > 0 ? reportEstimate : categoryEstimate)
+    : categoryEstimate;
+  const contextBudgetDisplay = lastReportMatchesMainModel
+    ? Number(lastContextReport?.available_input_budget_tokens) || configuredBudget
+    : configuredBudget;
+  const projectedContextTokens = Math.max(0, currentRequestEstimate + draftTokensEstimate);
+  const projectedContextPercent = Math.min(100, Math.round(projectedContextTokens / Math.max(1, contextBudgetDisplay) * 100));
 
   async function updateProjectSettings(changes) {
     try {
@@ -325,10 +378,12 @@ function App() {
           : chat
       ));
 
+      // Keep this ID stable for transport retries of this exact user submission.
+      const requestId = globalThis.crypto?.randomUUID?.() || `turn-${Date.now()}-${Math.random().toString(16).slice(2)}`;
       const data = await request(`/chats/${targetChat.id}/messages`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ content, context_files: contextFiles }),
+        body: JSON.stringify({ content, context_files: contextFiles, request_id: requestId }),
       });
       setChats((current) => current.map((chat) => chat.id === data.chat.id ? data.chat : chat));
     } catch (err) {
@@ -563,12 +618,39 @@ function App() {
       </aside>}
 
       <main className="main-panel">
-        <header className="topbar"><div className="breadcrumbs"><span>Local Agent</span><b>/</b><strong>{activeSection === "dashboard" ? "Projects" : activeSection === "chat" ? (activeChat?.project_id ? `Project · ${activeChat.project_name || activeChat.project_id}` : (activeChat?.category || "Chat & Inquiry")) : activeSection === "workspace" ? "Workspace" : activeSection === "agents" ? "Agent Management" : activeSection === "tools" ? "Tool Management" : activeSection === "capabilities" ? "System Capabilities" : "Settings"}</strong></div><div className="top-actions"><span className="connection"><i /> Ollama local</span>{activeSection === "chat" && <><button className="quiet-button" onClick={() => { setShowContext((show) => !show); }}>上下文 <span className="context-count">{contextFiles.length + recentMessages.length}</span></button></>}</div></header>
+        <header className="topbar"><div className="breadcrumbs"><span>Local Agent</span><b>/</b><strong>{activeSection === "dashboard" ? "Projects" : activeSection === "chat" ? (activeChat?.project_id ? `Project · ${activeChat.project_name || activeChat.project_id}` : (activeChat?.category || "Chat & Inquiry")) : activeSection === "workspace" ? "Workspace" : activeSection === "agents" ? "Agent Management" : activeSection === "tools" ? "Tool Management" : activeSection === "capabilities" ? "System Capabilities" : "Settings"}</strong></div><div className="top-actions"><span className="connection"><i /> Ollama local</span>{activeSection === "chat" && <><button className="quiet-button" onClick={() => { setShowContext((show) => !show); }}>Context {Number(currentRequestEstimate || 0).toLocaleString()} / {Number(contextBudgetDisplay || 0).toLocaleString()} <span className="context-count">{contextFiles.length + recentMessages.length}</span></button></>}</div></header>
 
         {activeSection === "dashboard" ? <Dashboard onOpenProjectChat={openProjectConversation} /> : activeSection === "workspace" ? <WorkspacePage files={files} workspace={workspace} renderTree={renderTree} onUpload={() => fileInputRef.current?.click()} onCreateFolder={() => addFolder("")} /> : activeSection === "agents" ? <AgentManagementPage models={models} modelsLoading={modelsLoading} modelsError={modelsError} onRefreshModels={refreshModels} /> : activeSection === "tools" ? <ToolManagementPage /> : activeSection === "capabilities" ? <CapabilitiesPage /> : activeSection === "settings" ? <SettingsPage models={models} modelsLoading={modelsLoading} modelsError={modelsError} onRefreshModels={refreshModels} projectSettings={projectSettings} projectPathDraft={projectPathDraft} setProjectPathDraft={setProjectPathDraft} updateProjectSettings={updateProjectSettings} searchReady={searchReady} /> : <>
 
 
-        {showContext && <div className="context-panel"><div className="context-panel-head"><div><strong>本轮上下文</strong><small>完整聊天记录保存在 SQLite；本轮按上下文预算发送未压缩历史，较早内容由摘要补充。</small></div><button className="icon-button" onClick={() => setShowContext(false)}>×</button></div><div className="context-grid"><div><label>本 Chat 消息</label><span>{activeChat?.messages?.length || 0} 条</span></div><div><label>本轮发送历史</label><span>{activeChat?.last_context_report?.messages_sent ?? "—"} 条</span></div><div><label>历史摘要</label><span>{activeChat?.last_context_report?.summary_included ? "已使用" : "未使用"}</span></div><div><label>跨 Chat 记忆</label><span>{activeChat?.last_context_report?.cross_chat_context_included ? "已检索" : "未检索"}</span></div><div><label>选入文件</label><span>{contextFiles.length} 个</span></div><div><label>系统规则</label><span>六层 Prompt</span></div></div>{contextFiles.length > 0 && <div className="context-file-list">{contextFiles.map((path) => <span key={path}>▤ {path}</span>)}</div>}</div>}
+        {showContext && <div className="context-panel">
+          <div className="context-panel-head"><div><strong>Context</strong><small>Current request context. Compaction updates the summary without deleting original messages.</small></div><button className="icon-button" onClick={() => setShowContext(false)}>×</button></div>
+          <div className="context-usage-block">
+            <div className="context-usage-heading"><label>Estimated Input Budget</label><strong>{projectedContextTokens.toLocaleString()} / {contextBudgetDisplay.toLocaleString()} Tokens</strong></div>
+            <div className="context-progress-track"><div className={`context-progress-fill ${projectedContextPercent >= 90 ? "is-warning" : ""}`} style={{ width: `${projectedContextPercent}%` }} /></div>
+            <div className="context-progress-meta"><span>Estimated usage: {projectedContextPercent}%</span><span>Remaining: {Math.max(0, contextBudgetDisplay - projectedContextTokens).toLocaleString()}</span></div>
+            <div className="context-draft-estimate">Draft input: ~{draftTokensEstimate.toLocaleString()} tokens (estimate)</div>
+          </div>
+          <div className="context-category-list">
+            <div className="context-category-row"><span><i className="context-category-dot system-dot" />System Context</span><strong>{activeChat?.last_context_report?.context_categories?.system_context_tokens?.toLocaleString?.() ?? "—"} tokens</strong></div>
+            <div className="context-category-row"><span><i className="context-category-dot project-dot" />Project Context</span><strong>{activeChat?.last_context_report?.context_categories?.project_context_tokens?.toLocaleString?.() ?? "—"} tokens</strong></div>
+            <div className="context-category-row"><span><i className="context-category-dot dynamic-dot" />Dynamic Context</span><strong>{activeChat?.last_context_report?.context_categories?.dynamic_context_tokens?.toLocaleString?.() ?? "—"} Tokens</strong></div>
+          </div>
+          <div className="context-grid">
+            <div><label>Chat Messages</label><span>{activeChat?.messages?.length || 0}</span></div>
+            <div><label>Messages Sent</label><span>{activeChat?.last_context_report?.messages_sent ?? "—"}</span></div>
+            <div><label>Chat Summary</label><span>{activeChat?.last_context_report?.summary_included ? "Used" : "Not used"}</span></div>
+            <div><label>Cross-chat Memory</label><span>{activeChat?.last_context_report?.cross_chat_context_included ? "Retrieved" : "Not retrieved"}</span></div>
+            <div><label>Estimated Input Tokens</label><span>{activeChat?.last_context_report?.estimated_request_tokens?.toLocaleString?.() ?? "—"}</span></div>
+            <div><label>Actual Input Tokens</label><span>{activeChat?.last_context_report?.actual_input_tokens?.toLocaleString?.() ?? "Not available"}</span></div>
+            <div><label>Actual Output Tokens</label><span>{activeChat?.last_context_report?.actual_output_tokens?.toLocaleString?.() ?? "Not available"}</span></div>
+            <div><label>Application Budget</label><span>{contextBudgetDisplay.toLocaleString()}</span></div>
+            <div><label>Attached Files</label><span>{contextFiles.length}</span></div>
+          </div>
+          {contextFiles.length > 0 && <div className="context-file-list">{contextFiles.map((path) => <span key={path}>▤ {path}</span>)}</div>}
+          <div className="context-compact-row"><div><strong>Compact to Minimum</strong><small>Summarize older messages and keep the original chat history intact.</small></div><button className="primary-button compact-action" disabled={compacting || !activeChat?.messages?.length} onClick={compactActiveChat}>{compacting ? "Compacting…" : "Compact to Minimum"}</button></div>
+          {compactionResult && <div className="context-compact-result"><strong>{compactionResult.status === "already_minimized" ? "Context is already at minimum" : compactionResult.status === "no_savings" ? "No further token reduction" : `Compaction complete · Summary V${compactionResult.summary_version}`}</strong><span>{Number(compactionResult.tokens_before).toLocaleString()} → {Number(compactionResult.tokens_after).toLocaleString()} estimated tokens</span><span>{compactionResult.status === "already_minimized" ? "No additional messages can be compacted." : compactionResult.status === "no_savings" ? "The previous summary was retained because the new summary was not shorter." : `Saved ${Number(compactionResult.tokens_saved).toLocaleString()} tokens · ${compactionResult.preserved_message_count} original messages preserved.`}</span></div>}
+        </div>}
 
         <div className="conversation-area" ref={conversationAreaRef} onScroll={(event) => { const el = event.currentTarget; setShowScrollBottom(el.scrollHeight - el.scrollTop - el.clientHeight > 180); }}>
           {activeChat?.messages?.length ? (
@@ -791,7 +873,53 @@ function CapabilitiesPage() {
 }
 
 function SettingsPage({ models, modelsLoading, modelsError, onRefreshModels, projectSettings, projectPathDraft, setProjectPathDraft, updateProjectSettings, searchReady }) {
-  return <div className="standard-page"><div className="page-heading"><div><div className="eyebrow">CONFIGURATION</div><h1>Settings</h1><p>管理本地模型、项目访问权限和系统连接。</p></div></div><section className="settings-card"><div className="section-title-row"><div><h2>Installed Ollama Models</h2><p>本机已安装的模型列表。模型分配请前往 Agent Management，为 Main Agent 或 Specialist Agent 单独选择。</p></div><button className="secondary-action" onClick={onRefreshModels} disabled={modelsLoading}>{modelsLoading ? "Refreshing…" : "Refresh models"}</button></div><div className="model-inventory-list">{models.map((item) => <div className="model-inventory-row" key={item}><span className="model-inventory-dot"/><strong>{item}</strong><span className="model-inventory-status">Installed</span></div>)}{!models.length && <div className="settings-info">{modelsLoading ? "Loading installed Ollama models…" : "No local models detected."}</div>}</div>{modelsError && <div className="error-banner">{modelsError}</div>}<div className="settings-info">{models.length} local model(s) detected</div></section><section className="settings-card"><h2>Project Access</h2><p>限制现有聊天文件工具可访问的项目目录。</p>{projectSettings ? <><label className="settings-field">Project root<input value={projectPathDraft} onChange={(event) => setProjectPathDraft(event.target.value)} /></label><button className="primary-action" onClick={() => updateProjectSettings({ project_root: projectPathDraft })}>Save project path</button><label className="settings-checkbox"><input type="checkbox" checked={projectSettings.read_enabled} onChange={(event) => updateProjectSettings({ read_enabled: event.target.checked })}/> Allow reading project files</label><label className="settings-checkbox"><input type="checkbox" checked={projectSettings.write_enabled} disabled={!projectSettings.read_enabled} onChange={(event) => updateProjectSettings({ write_enabled: event.target.checked })}/> Allow modifying project files</label></> : <div className="settings-info">Project access settings unavailable.</div>}</section><section className="settings-card"><h2>Services</h2><div className="service-line"><span>Ollama</span><span className="status-pill status-done">Local service</span></div><div className="service-line"><span>Web search</span><span className={`status-pill ${searchReady ? "status-done" : "status-pending"}`}>{searchReady ? "Configured" : "Not configured"}</span></div></section></div>;
+  const [mainModel, setMainModel] = useState("");
+  const [runtimeConfig, setRuntimeConfig] = useState(null);
+  const [runtimeStatus, setRuntimeStatus] = useState(null);
+  const [draft, setDraft] = useState(null);
+  const [saving, setSaving] = useState(false);
+  const [notice, setNotice] = useState("");
+  const [error, setError] = useState("");
+  useEffect(() => {
+    request("/agents").then(data => setMainModel(data.main_agent?.model || "" )).catch(err => setError(err.message));
+  }, []);
+  const loadRuntime = useCallback(async (model) => {
+    if (!model) return;
+    try {
+      const data = await request(`/ollama-runtime-config?model=${encodeURIComponent(model)}`);
+      setRuntimeConfig(data); setRuntimeStatus(data.runtime);
+      setDraft(data.config);
+    } catch (err) { setError(err.message); }
+  }, []);
+  useEffect(() => { if (mainModel) loadRuntime(mainModel); }, [mainModel, loadRuntime]);
+  async function saveRuntime(event) {
+    event.preventDefault(); if (!draft || !mainModel) return;
+    setSaving(true); setError(""); setNotice("");
+    try {
+      const data = await request("/ollama-runtime-config", { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ ...draft, model: mainModel, num_ctx: Number(draft.num_ctx), application_budget_tokens: Number(draft.application_budget_tokens), output_reserve_tokens: Number(draft.output_reserve_tokens), warning_threshold_percent: Number(draft.warning_threshold_percent), recovery_threshold_percent: Number(draft.recovery_threshold_percent), apply: true }) });
+      setRuntimeConfig(data); setRuntimeStatus(data.runtime); setDraft(data.config);
+      setNotice(data.runtime?.status === "applied" ? "Configuration saved and model runtime verified." : data.runtime?.status === "reload_failed" ? "Configuration saved, but model reload failed. See runtime status." : "Configuration saved; runtime verification is pending.");
+    } catch (err) { setError(err.message); }
+    finally { setSaving(false); }
+  }
+  const update = (key, value) => setDraft(current => ({ ...current, [key]: value }));
+  return <div className="standard-page"><div className="page-heading"><div><div className="eyebrow">CONFIGURATION</div><h1>Settings</h1><p>管理本地模型、Token 上下文预算、项目访问权限和系统连接。</p></div></div>
+    <section className="settings-card"><div className="section-title-row"><div><h2>Installed Models</h2><p>本机已安装的模型列表。Main Agent 模型分配请前往 Agent Management。</p></div><button className="secondary-action" onClick={onRefreshModels} disabled={modelsLoading}>{modelsLoading ? "Refreshing…" : "Refresh models"}</button></div><div className="model-inventory-list">{models.map(item => <div className="model-inventory-row" key={item}><span className="model-inventory-dot"/><strong>{item}</strong><span className="model-inventory-status">Installed</span></div>)}{!models.length && <div className="settings-info">{modelsLoading ? "Loading installed Ollama models…" : "No local models detected."}</div>}</div>{modelsError && <div className="error-banner">{modelsError}</div>}<div className="settings-info">{models.length} local model(s) detected</div></section>
+    <section className="settings-card"><h2>Model & Context</h2><p>Context 配置按 Main Agent 当前使用的模型独立保存。页面直接读取本地配置文件，不需要等待 Ollama 加载模型。</p>
+      {draft && <form onSubmit={saveRuntime} className="context-settings-grid">
+        <div className="settings-field"><span>Main Agent Model</span><div className="settings-info strong-info">{mainModel || "Not configured"}</div></div>
+        <label className="settings-field">Target Runtime Context<input type="number" min="2048" max="262144" step="1024" value={draft.num_ctx} onChange={e => update("num_ctx", e.target.value)}/><small>保存后自动卸载并按新的 num_ctx 重新加载当前模型。</small></label>
+        <label className="settings-field">Application Token Budget<input type="number" min="1024" step="256" value={draft.application_budget_tokens} onChange={e => update("application_budget_tokens", e.target.value)}/></label>
+        <label className="settings-field">Output Token Reserve<input type="number" min="0" step="256" value={draft.output_reserve_tokens} onChange={e => update("output_reserve_tokens", e.target.value)}/></label>
+        <label className="settings-field">Warning Threshold (%)<input type="number" min="51" max="95" value={draft.warning_threshold_percent} onChange={e => update("warning_threshold_percent", e.target.value)}/></label>
+        <label className="settings-field">Recovery Threshold (%)<input type="number" min="50" max="94" value={draft.recovery_threshold_percent} onChange={e => update("recovery_threshold_percent", e.target.value)}/></label>
+        <div className="settings-field"><span>Actual Runtime Context</span><div className="settings-info strong-info">{runtimeStatus?.actual_runtime_context ? `${Number(runtimeStatus.actual_runtime_context).toLocaleString()} Tokens` : runtimeStatus?.status_source === "model_not_loaded" ? "Model not loaded" : "Not verified"}</div><small>只读状态，通过 Ollama /api/ps 验证。</small></div>
+        <div className="settings-field"><span>Runtime Status</span><div className="settings-info">{runtimeStatus?.status || (runtimeStatus?.loaded ? "Loaded" : "Not loaded / pending verification")}</div></div>
+        <div className="context-settings-actions"><button className="primary-action" type="submit" disabled={saving}>{saving ? "Saving & Reloading…" : "Save & Apply Runtime Configuration"}</button>{notice && <span className="settings-success">{notice}</span>}{error && <span className="error-banner">{error}</span>}</div>
+      </form>}{!draft && <div className="settings-info">{error || "Loading Main Agent runtime configuration…"}</div>}
+    </section>
+    <section className="settings-card"><h2>Project Access</h2><p>限制现有聊天文件工具可访问的项目目录。</p>{projectSettings ? <><label className="settings-field">Project root<input value={projectPathDraft} onChange={event => setProjectPathDraft(event.target.value)} /></label><button className="primary-action" onClick={() => updateProjectSettings({ project_root: projectPathDraft })}>Save project path</button><label className="settings-checkbox"><input type="checkbox" checked={projectSettings.read_enabled} onChange={event => updateProjectSettings({ read_enabled: event.target.checked })}/> Allow reading project files</label><label className="settings-checkbox"><input type="checkbox" checked={projectSettings.write_enabled} disabled={!projectSettings.read_enabled} onChange={event => updateProjectSettings({ write_enabled: event.target.checked })}/> Allow modifying project files</label></> : <div className="settings-info">Project access settings unavailable.</div>}</section>
+    <section className="settings-card"><h2>Services</h2><div className="service-line"><span>Ollama</span><span className="status-pill status-done">Local service</span></div><div className="service-line"><span>Web search</span><span className={`status-pill ${searchReady ? "status-done" : "status-pending"}`}>{searchReady ? "Configured" : "Not configured"}</span></div></section></div>;
 }
 
 function AgentManagementPage({ models, modelsLoading, modelsError, onRefreshModels }) {

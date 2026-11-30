@@ -17,14 +17,15 @@ class PromptManagerTests(unittest.TestCase):
         self.assertEqual(positions, sorted(positions))
         self.assertIn("Team Lead", prompt)
         self.assertIn("not the Product Owner", prompt)
-        self.assertIn("Write access: disabled", prompt)
-        self.assertIn("Conversation ID: chat-test", prompt)
+        self.assertIn("Write=off", prompt)
+        self.assertIn("Chat=chat-test", prompt)
+        self.assertLess(len(prompt), 12500)
 
     def test_main_agent_prompt_contains_runtime_truthfulness_constraints(self):
         prompt = assemble_main_agent_prompt()
-        self.assertIn("Never invent or imply the existence of UI buttons", prompt)
-        self.assertIn("Never claim that an action was submitted", prompt)
-        self.assertIn("Do not fabricate a URL", prompt)
+        self.assertIn("Never invent UI controls", prompt)
+        self.assertIn("Claim submitted/saved/approved/created/opened/completed only with evidence", prompt)
+        self.assertIn("Never invent UI controls, pages, routes, endpoints, URLs", prompt)
 
     def test_user_request_layer_is_optional_and_explicit(self):
         prompt = assemble_main_agent_prompt(user_request="Inspect the task plan")

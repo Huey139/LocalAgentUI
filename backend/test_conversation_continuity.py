@@ -67,6 +67,74 @@ class ConversationContinuityTests(unittest.TestCase):
                             "project_name": None, "created_at": main._now(), "updated_at": main._now(), "messages": []}])
         return main._read_chats()[0]
 
+    def test_send_message_request_id_is_idempotent_but_new_ids_are_new_turns(self):
+        self._create_chat("idempotency-chat", "Idempotency")
+        calls = []
+
+        async def fake_impl(chat_id, payload):
+            calls.append((chat_id, payload.request_id, payload.content))
+            return {"chat": {"id": chat_id}, "answer": f"answer-{payload.request_id}"}
+
+        payload = main.SendMessage(content="Newton's first law", request_id="stable-request-1")
+        with patch.object(main, "_send_message_impl", fake_impl):
+            first = asyncio.run(main.send_message("idempotency-chat", payload))
+            retry = asyncio.run(main.send_message("idempotency-chat", payload))
+            second_turn = asyncio.run(main.send_message(
+                "idempotency-chat", main.SendMessage(content="Newton's first law", request_id="new-request-2")
+            ))
+
+        self.assertEqual(first, retry)
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(second_turn["answer"], "answer-new-request-2")
+        with database.connect() as conn:
+            rows = conn.execute(
+                "SELECT request_id,status FROM sys_chat_turn_requests WHERE chat_id=? ORDER BY request_id",
+                ("idempotency-chat",),
+            ).fetchall()
+        self.assertEqual([(row["request_id"], row["status"]) for row in rows], [
+            ("new-request-2", "completed"), ("stable-request-1", "completed")
+        ])
+
+    def test_concurrent_requests_for_one_chat_are_serialized(self):
+        self._create_chat("serialized-chat", "Serialized")
+        active = 0
+        maximum_active = 0
+        execution_order = []
+
+        async def fake_impl(chat_id, payload):
+            nonlocal active, maximum_active
+            active += 1
+            maximum_active = max(maximum_active, active)
+            execution_order.append(payload.request_id)
+            await asyncio.sleep(0.01)
+            active -= 1
+            return {"chat": {"id": chat_id}, "answer": payload.request_id}
+
+        async def run_both():
+            with patch.object(main, "_send_message_impl", fake_impl):
+                return await asyncio.gather(
+                    main.send_message("serialized-chat", main.SendMessage(content="first", request_id="turn-first")),
+                    main.send_message("serialized-chat", main.SendMessage(content="second", request_id="turn-second")),
+                )
+
+        asyncio.run(run_both())
+        self.assertEqual(maximum_active, 1)
+        self.assertEqual(execution_order, ["turn-first", "turn-second"])
+
+    def test_duplicate_in_progress_request_is_not_executed_twice(self):
+        self._create_chat("in-progress-chat", "In progress")
+        with database.connect() as conn:
+            stamp = main._now()
+            conn.execute(
+                "INSERT INTO sys_chat_turn_requests(chat_id,request_id,status,created_at,updated_at) VALUES(?,?, 'in_progress',?,?)",
+                ("in-progress-chat", "busy-request", stamp, stamp),
+            )
+        with self.assertRaises(main.HTTPException) as raised:
+            asyncio.run(main.send_message(
+                "in-progress-chat", main.SendMessage(content="do not duplicate", request_id="busy-request")
+            ))
+        self.assertEqual(raised.exception.status_code, 409)
+
     def test_more_than_sixteen_messages_are_included_when_within_budget(self):
         messages = [{"id": f"m{i}", "sequence": i, "role": "user" if i % 2 else "assistant",
                      "content": f"message {i}", "created_at": main._now()} for i in range(1, 25)]
@@ -95,12 +163,20 @@ class ConversationContinuityTests(unittest.TestCase):
         self.assertEqual(report["request_message_count"], 23)
         self.assertTrue(report["current_request_included"])
 
-    def test_send_message_sends_full_cumulative_history_to_ollama(self):
+    def test_send_message_uses_compacted_history_when_summary_covers_older_messages(self):
         prior_messages = [
             {"role": "user" if index % 2 else "assistant", "content": f"prior-history-{index}"}
             for index in range(1, 21)
         ]
         main._write_chats([{"id": "request-capture-chat", "title": "Request Capture", "messages": prior_messages}])
+        # The test is specifically about replaying a compacted Chat. Seed the
+        # durable summary explicitly; a high trigger threshold intentionally
+        # prevents send_message from creating a new summary during this test.
+        main._save_chat_summary(
+            "request-capture-chat", None,
+            "Earlier conversation summary covering the first thirteen messages.",
+            13, "test-model",
+        )
         original_trigger = main.os.environ.get("LOCAL_AGENT_SUMMARY_TRIGGER_MESSAGES")
         main.os.environ["LOCAL_AGENT_SUMMARY_TRIGGER_MESSAGES"] = "1000"
         _CapturingAsyncClient.last_payload = None
@@ -118,11 +194,12 @@ class ConversationContinuityTests(unittest.TestCase):
         self.assertTrue({"sqlite_query", "list_recent_chats", "search_chat_history", "get_chat_history"}.issubset(tool_names))
         self.assertNotIn("sqlite_modify", tool_names)
         self.assertEqual(sent[0]["role"], "system")
-        self.assertEqual(len(sent), 22)  # System + 20 historical messages + current user request.
+        self.assertLess(len(sent), 22)  # Older history is represented by the rolling summary after compaction.
         self.assertEqual(sent[-1]["content"], "# P6 — Current User Request\n\nlatest-current-request")
-        self.assertEqual(result["context_report"]["messages_sent"], 20)
-        self.assertEqual(result["context_report"]["request_message_count"], 22)
-        self.assertTrue(any(message.get("content") == "prior-history-1" for message in sent))
+        self.assertEqual(result["context_report"]["messages_sent"], 7)
+        self.assertTrue(result["context_report"]["summary_included"])
+        self.assertEqual(result["context_report"]["request_message_count"], 9)
+        self.assertIn("SAVED CONVERSATION SUMMARY", sent[0]["content"])
 
 
     def test_explicit_sql_request_is_executed_as_sqlite_query_preflight(self):
@@ -232,6 +309,21 @@ class ConversationContinuityTests(unittest.TestCase):
         self.assertTrue(report["summary_included"])
         self.assertEqual(report["summary_covers_through_sequence"], 12)
 
+    def test_context_category_breakdown_separates_project_layers(self):
+        system = "# P0 — Safety\nSafety rules\n\n---\n\n# P4 — Project Instructions\nProject-specific instructions\n\n---\n\n# P5 — Session and Task Context\nSession metadata"
+        model_messages = [{"role": "system", "content": system}, {"role": "user", "content": "current request"}]
+        report = main._context_category_breakdown(system, "current request", model_messages)
+        self.assertEqual(report["system_context_tokens"], main.estimate_tokens("# P0 — Safety\nSafety rules"))
+        self.assertEqual(
+            report["project_context_tokens"],
+            main.estimate_tokens("# P4 — Project Instructions\nProject-specific instructions")
+            + main.estimate_tokens("# P5 — Session and Task Context\nSession metadata"),
+        )
+        self.assertEqual(report["dynamic_context_tokens"], max(
+            0, report["total_estimated_input_tokens"]
+            - report["system_context_tokens"] - report["project_context_tokens"]
+        ))
+
     def test_context_overflow_raises_instead_of_silently_truncating(self):
         messages = [{"sequence": 1, "role": "user", "content": "x" * 4000}]
         with self.assertRaises(OverflowError):
@@ -337,7 +429,7 @@ class ConversationContinuityTests(unittest.TestCase):
                 ("existing-project", "Existing Project", "Keep this row", "Migration preservation test", "planning", "medium", main._now(), main._now()),
             )
         result = database.initialize_database()
-        self.assertEqual(result["schema_version"], 6)
+        self.assertEqual(result["schema_version"], 8)
         with database.connect() as conn:
             row = conn.execute("SELECT name,description FROM sys_projects WHERE id='existing-project'").fetchone()
         self.assertEqual(row["name"], "Existing Project")
