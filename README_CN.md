@@ -6,14 +6,27 @@ LocalAgentUI 是一个实验性的本地优先应用，目标是以受管理的�
 
 > **项目状态：实验性 / 持续开发中。** 当前主要在 macOS 上开发和测试。这是一个个人软件项目，并非生产级企业平台。不同版本的功能、API 和数据库结构可能发生变化。
 
+> **文档基准版本：V2.8.8。** 本 README 中的功能和实现状态说明均以 V2.8.8 源码包为依据。
+
 ## 项目功能
+
+### 三种按轮次识别的工作模式
+
+同一个 Chat 可以根据每轮用户请求的意图，在三种模式之间切换：
+
+- **Chat（普通聊天）**：日常问答、解释、讨论、头脑风暴和确认，不要求绑定 Project。
+- **Temporary Task（临时任务）**：范围明确的一次性查询或操作，例如 SQL、文件检查、计算或网页搜索。可以调用注册工具或临时委派 Specialist，默认不创建正式 Project 记录。
+- **Project（项目管理）**：Proposal 和项目立项、规划、正式治理、任务管理，以及获得授权后的项目任务执行。
+
+已有 Project 关联只提供项目上下文，不意味着每轮请求都必须进入项目管理流程。意图识别本身不等于执行授权。
 
 ### Main Agent 与 Specialist Agent 协作
 
-- Main Agent 作为协调者，可以直接回答、调用已注册工具，或将适合的工作委派给 Specialist Agent。
-- 临时 Specialist 委派与正式 Project Task 执行分离。临时工作不需要强制创建 Proposal 或 Project。
+- Main Agent 负责协调工作，可以直接回答、调用获准的工具，或将适合的任务委派给 Specialist Agent。
+- 临时 Specialist 委派与正式 Project Task 执行分离。
 - Project 范围内的任务委派仍受 Project 关联、Task 校验和执行授权约束。
-- Agent 身份、模型分配、Capability 和 Tool 权限分别管理，由 Backend Runtime 校验最终有效权限。
+- Specialist 执行在当前 Backend 进程内全局限制为同时一个 Dispatch。这是进程内并发锁，并非可持久化、可在服务重启后恢复的任务队列。
+- Agent 身份、模型分配、Capability 和 Tool 权限分别管理，最终有效权限由 Backend 强制校验。
 
 ### Proposal、Project 与 Workspace
 
@@ -22,31 +35,30 @@ LocalAgentUI 是一个实验性的本地优先应用，目标是以受管理的�
 - Chat 可以关联 Proposal、Project 等业务上下文。
 - 提供 Temporary、Project 和 Global Workspace，以及 Artifact Registry 和执行证据记录。
 
-### Prompt 与对话上下文
+### Prompt、Context 与 Memory
 
-- 采用 P0–P6 分层 Prompt 组装模型，覆盖平台规则、系统指令、Agent 角色、共享规则、Project 指令、Session 上下文和当前请求。
-- 使用 SQLite 保存 Chat 消息和工具调用轨迹，支持单 Chat 滚动摘要及跨 Chat 检索。
-- 支持 Global 和 Project 范围的 Curated Memory。历史检索经过相关性筛选，不会无条件重放所有历史 Chat。
-- 在上下文预算允许时保留未摘要历史；发生上下文超限时明确报告，不静默丢弃旧消息。
+- 使用 P0–P6 Prompt 分层，并在 P0 与 P1 之间额外注入 P0.5 已验证的运行环境快照。
+- 使用 SQLite 保存 Chat 消息和工具调用轨迹，并维护每个 Chat 的滚动摘要。
+- 按需通过关键词相关性检索历史 Chat 摘要/片段，以及 Global 或当前 Project 范围内的 Curated Memory。
+- 当前尚未实现向量语义检索、自动 Chat Memory 提取、运行时 Memory Consolidation Worker，也没有独立的 Context Recovery Controller。
+- 生成摘要或执行压缩不会删除原始 Chat 消息；当未摘要历史超出预算时，不会静默丢弃旧消息。
 
 ### 数据与工具执行
 
-- 支持针对本地 SQLite 数据库的显式只读 SQL 请求。单条只读语句通过注册的数据库工具执行，保留 SQLite Authorizer 安全限制，并将真实查询结果作为执行证据提供给 Main Agent。
+- 支持针对本地 SQLite 数据库的显式只读 SQL 请求，由 Backend 强制执行权限限制，并将真实查询结果作为执行证据提供给 Main Agent。
 - 支持导入 CSV 和 JSON 文件到独立的 `user_data_*` 数据表，并登记导入元数据；支持受控的 create、append 和 replace 模式。
 - 提供 Chat 历史查询工具，以及可选的 SerpApi 网页搜索。
 - 通过 Ollama 的 OpenAI 兼容 Chat Completions 接口运行本地模型。
 
 ## 系统架构概览
 
-系统主要由以下层次组成：
-
 1. **Frontend**：React/Vite 界面，提供 Chat、Agent Management、Project、Workspace 和 Settings。
 2. **Backend API & Governance**：FastAPI 接口、生命周期规则、审批校验、权限执行和证据记录。
 3. **Orchestration**：Main Agent 路由、规划和 Specialist 委派。
 4. **Execution**：Specialist Runtime、注册工具和 Ollama 模型接口。
-5. **Persistence**：SQLite 业务数据与对话历史，以及文件系统 Workspace 和 Artifact。
+5. **Context & Persistence**：Prompt 组装、运行时/Session 上下文、SQLite 对话与业务数据，以及文件系统 Workspace 和 Artifact。
 
-详细组件和架构图请参阅[架构总览](docs/architecture/README.md)。
+详细组件和架构图请参阅[架构总览](docs/architecture/README.md)、[Prompt 架构](docs/architecture/PROMPT_ARCHITECTURE.md)和[对话历史、Context 与 Memory](docs/CONVERSATION_MEMORY.md)。
 
 ## 技术栈
 
@@ -111,14 +123,15 @@ SQLite 已包含在 Python 标准库中。
 - [配置说明](docs/CONFIGURATION.md)
 - [故障排查](docs/TROUBLESHOOTING.md)
 - [架构总览](docs/architecture/README.md)
-- [对话历史与 Memory](docs/CONVERSATION_MEMORY.md)
+- [Prompt 架构](docs/architecture/PROMPT_ARCHITECTURE.md)
+- [对话历史、Context 与 Memory](docs/CONVERSATION_MEMORY.md)
 - [统一执行与 Specialist 委派](docs/UNIFIED_EXECUTION_DELEGATION.md)
 - [版本发布说明](docs/releases/README.md)
 - [版本变更记录](CHANGELOG.md)
 
 ## 数据、隐私与安全
 
-默认 SQLite 数据库位于 `data/local_agent.db`。Chat 历史、摘要和 Memory 数据保存在本地；Agent 配置默认位于 `~/AgentWorkspace/.agent_state`。受管 Workspace 和共享输出保存在项目目录中。这些位置可能包含个人或项目数据，不应提交到公开 Git 仓库。
+默认 SQLite 数据库位于 `data/local_agent.db`。Chat 历史、摘要和 Curated Memory 保存在本地；Agent 配置默认位于 `~/AgentWorkspace/.agent_state`。受管 Workspace 和共享输出保存在项目目录中。这些位置可能包含个人或项目数据，不应提交到公开 Git 仓库。
 
 本地模型请求会发送到配置的 Ollama Endpoint。启用可选网页搜索后，搜索查询会发送给 SerpApi。处理敏感信息前，请确认相关服务条款。请参阅[安全策略](SECURITY.md)，并确保 `.env`、API Key、本地数据库、日志和用户工作区不会进入版本控制。
 

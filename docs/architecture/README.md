@@ -1,6 +1,6 @@
-# LocalAgentUI Architecture Overview
+# LocalAgentUI Architecture Overview (V2.8.8)
 
-This document describes the intended logical architecture and the major mechanisms represented in the current codebase. It is not a claim that every planned capability is fully implemented. See the source modules and release notes for implementation detail.
+This document combines the current V2.8.8 responsibility model with the implemented code boundaries. Diagrams show logical relationships; they do not imply that every box is a separate service or that every planned workflow is complete.
 
 ## 1. Overall system architecture
 
@@ -8,202 +8,197 @@ This document describes the intended logical architecture and the major mechanis
 flowchart TB
   U[Product Owner / User]
   subgraph UI[Presentation Layer]
-    CHAT[Chat & Dashboard]
+    CHAT[Chat & Work Modes]
     AM[Agent Management]
     CM[Capability & Tool Management]
-    PM[Project & Workspace UI]
-    SET[Settings]
+    PM[Projects & Workspaces]
+    SET[Settings / Context Monitor]
   end
-  subgraph APP[Application & Governance Layer]
+  subgraph APP[Application and Governance]
     API[FastAPI APIs]
     WF[Proposal / Project Workflows]
-    GOV[Approval & Authorization]
-    CTX[Prompt & Context Builder]
+    GOV[Approval and Permission Checks]
+    PROMPT[Prompt Builder]
+    REQ[Conversation Request Assembly]
   end
-  subgraph ORCH[Orchestration Layer]
+  subgraph ORCH[Orchestration]
     MAIN[Main Agent]
-    PLAN[Planning & Task Decomposition]
+    ROUTER[Per-turn Work Mode / Intent Routing]
     DISP[Agent Dispatcher]
   end
-  subgraph EXEC[Execution Layer]
-    SPEC[Specialist Agents]
-    CAP[Capability Catalog]
-    TOOL[Tool Registry & Handlers]
-    LLM[Ollama Runtime]
+  subgraph EXEC[Execution]
+    SPEC[Specialist Agent Runtime]
+    TOOL[Registered Tools]
+    OLLAMA[Ollama-compatible Runtime]
   end
-  subgraph DATA[Local Data & Infrastructure]
+  subgraph CTX[Context and Memory Sources]
+    ENV[P0.5 Runtime Snapshot]
+    SESSION[P5 Session / Task Metadata]
+    HISTORY[Chat History and Rolling Summary]
+    MEMORY[Curated Global / Project Memory]
+  end
+  subgraph DATA[Local Persistence]
     DB[(SQLite)]
-    WS[Workspace & Artifact Storage]
-    LOG[Logs / Execution Evidence]
+    FS[Workspace / Artifact Files]
+    LOG[Execution Evidence and Logs]
   end
-  U --> UI
-  UI --> API
-  API --> WF
-  API --> GOV
-  API --> MAIN
-  MAIN --> CTX
-  MAIN --> PLAN
-  PLAN --> GOV
-  GOV --> DISP
-  DISP --> SPEC
-  SPEC --> CAP
-  CAP --> TOOL
-  SPEC --> LLM
+  U --> UI --> API
+  API --> ROUTER --> MAIN
+  MAIN --> PROMPT
+  MAIN --> REQ
+  MAIN --> DISP --> SPEC
+  SPEC --> TOOL
+  MAIN --> OLLAMA
+  SPEC --> OLLAMA
+  ENV --> PROMPT
+  SESSION --> PROMPT
+  HISTORY --> REQ
+  MEMORY --> REQ
+  REQ --> OLLAMA
   API <--> DB
-  TOOL --> WS
-  API --> WS
+  TOOL --> FS
+  API --> FS
   API --> LOG
-  GOV --> LOG
+  GOV --> DISP
 ```
 
-## 2. AI organisation model
+## 2. Work modes
 
-The Main Agent acts as a team lead/coordinator. Specialist Agents have bounded roles and assigned capabilities. The user remains responsible for direction and designated approvals.
+V2.8.8 supports per-turn classification across three work modes in one Chat:
 
-```mermaid
-flowchart TB
-  PO[Product Owner]
-  MA[Main Agent / Team Lead]
-  PO -->|Goals, decisions, approvals| MA
-  MA -->|Task assignment and supervision| A1[Analyst Agent]
-  MA -->|Task assignment and supervision| A2[Developer Agent]
-  MA -->|Task assignment and supervision| A3[Research Agent]
-  A1 --> C1[Assigned Capabilities]
-  A2 --> C2[Assigned Capabilities]
-  A3 --> C3[Assigned Capabilities]
-  C1 --> T1[Permitted Tools]
-  C2 --> T2[Permitted Tools]
-  C3 --> T3[Permitted Tools]
-```
+1. **Chat** — ordinary conversation, explanation, brainstorming and confirmation; no Project binding is required.
+2. **Temporary Task** — a bounded lookup or operation such as SQL, file inspection, calculation or web search. It can use a registered Tool or temporary Specialist delegation without creating formal Project records by default.
+3. **Project** — Proposal/initiation, planning, formal Project governance, task management and authorised Project-scoped execution.
 
-This is a logical responsibility model, not an unrestricted peer-to-peer agent network. Dispatch does not automatically grant the Main Agent every tool assigned to a Specialist Agent.
+A Chat can move between modes from turn to turn. An existing Project binding is context, not an instruction to route every turn through Project governance. Intent classification does not itself grant permission to execute an operation.
 
-## 3. Proposal, project planning and execution workflow
+## 3. Main Agent and Specialist responsibilities
+
+The Main Agent is the coordinator and supervisor. It can answer directly, use permitted tools, prepare project proposals and delegate bounded work to Specialists.
+
+Specialist Agents execute assigned work using the tools and permissions made available to their runtime. The backend enforces effective permissions; a role prompt or P0.5 environment fact does not grant additional access.
+
+The global Specialist execution limit in V2.8.7/V2.8.8 is one concurrent dispatch across Dispatcher instances **within the running backend process**. This is an in-process serialization lock, not a durable queue. It does not persist queued work or guarantee restart-safe recovery.
+
+## 4. Project initiation and governance
+
+The intended Project lifecycle is:
 
 ```mermaid
 flowchart TD
-  U[User Request / Goal] --> R[Requirement Analysis]
-  R --> P[Proposal & Scope]
-  P --> D{Planning authorised?}
-  D -->|No| H1[Wait for user decision]
-  D -->|Yes| TP[Team / Project Planning]
-  TP --> PR{Formal project approval required?}
-  PR -->|Yes| H2[Human review and approval]
-  PR -->|No / approved| PJ[Project & Workstream Setup]
-  H2 -->|Approved| PJ
-  H2 -->|Rejected / revise| P
-  PJ --> TD[Task Decomposition & Dependencies]
-  TD --> EA{Execution authorised?}
-  EA -->|No| H3[Wait for execution authorisation]
-  EA -->|Yes| AS[Agent Selection & Assignment]
-  AS --> EX[Specialist Execution]
-  EX --> QR[Result & Quality Review]
-  QR -->|Rework| AS
-  QR -->|Accepted by Main Agent| RI[Result Integration]
-  RI --> FV[User Review / Final Acceptance]
+  R[User Goal / Project Request] --> I[Initiation and Requirements]
+  I --> P[Proposal and Planning]
+  P --> A{Product Owner approval}
+  A -->|Revise / reject| P
+  A -->|Approve| S[Formal Project Setup]
+  S --> T[Milestones, Tasks and Assignments]
+  T --> E{Execution authorised}
+  E -->|No| W[Wait for authorisation]
+  E -->|Yes| X[Authorised task execution]
+  X --> Q[Main Agent review]
+  Q --> F[User acceptance / closure]
 ```
 
-Planning authorisation, formal project approval and execution authorisation are separate business decisions. A goal does not grant blanket permission for every downstream action.
+Proposal approval, Project creation and execution authorisation are distinct governance gates. Planning or proposing a team does not by itself authorise Specialist execution. V2.8.8 improves routing into Proposal planning for project-initiation requests; it does not claim that a durable end-to-end Project execution queue is implemented.
 
-## 4. Capability, Tool and Permission model
+## 5. Prompt and context architecture
+
+Prompt instruction layers and runtime context sources are separate. The actual prompt order is P0 → P0.5 → P1 → P2 → P3 → P4 → P5 → optional P6.
 
 ```mermaid
 flowchart TB
-  UI[Management UI]
-  AR[Agent Registry]
-  CR[Capability Registry]
-  TR[Tool Registry]
-  PM[Permission / Policy Check]
-  RT[Runtime Tool Execution]
-  UI --> AR
-  UI --> CR
-  UI --> TR
-  AR -->|assigned capabilities and direct tools| PM
-  CR -->|capability tool grants| PM
-  TR -->|registered handlers and schemas| PM
-  PM -->|effective allowed tools| RT
-```
-
-The permission resolution rule is:
-
-```text
-Effective Tools = (Capability Tools ∪ Direct Tools) − Explicitly Denied Tools
-```
-
-Capability describes a business ability; Tool represents an executable operation; Permission determines whether the operation may run in a given scope. Explicit Deny takes precedence over inherited and direct grants.
-
-## 5. Prompt and context construction
-
-Prompt layers and context sources are related but different concepts. P0–P6 represent instruction layers. Context Builder resolves relevant runtime, business, project, workspace, conversation and artifact information for a specific invocation.
-
-```mermaid
-flowchart TB
-  subgraph PROMPT[Prompt Layers]
-    P0[P0 Platform Safety]
+  subgraph LAYERS[Prompt Assembly]
+    P0[P0 Safety]
+    P05[P0.5 Verified Runtime Snapshot]
     P1[P1 System Core]
     P2[P2 Agent Role]
     P3[P3 Approved Global Rules]
-    P4[P4 Project Instructions]
-    P5[P5 Session / Task Context]
-    P6[P6 Current Request / Assigned Task]
+    P4[P4 Project Prompt]
+    P5[P5 Session / Task Metadata]
+    P6[P6 Current Instruction - optional]
   end
-  subgraph SOURCES[Context Sources]
-    B[Business Context]
-    PJ[Project Context]
-    W[Workspace Context]
-    C[Conversation Context]
-    A[Artifact Context]
-    R[Runtime Environment]
+  subgraph OTHER[Separately assembled context]
+    H[Chat History]
+    S[Rolling Summary]
+    M[Conditional Cross-Chat Retrieval]
+    B[Token Budget / Context Report]
   end
-  CB[Unified Context Builder]
-  OUT[Final Agent Input]
-  P0 --> CB
-  P1 --> CB
-  P2 --> CB
-  P3 --> CB
-  P4 --> CB
-  P5 --> CB
-  P6 --> CB
-  B --> CB
-  PJ --> CB
-  W --> CB
-  C --> CB
-  A --> CB
-  R --> CB
-  CB --> OUT
+  PB[Prompt and Request Assembly]
+  OUT[Ollama Chat Request]
+  P0 --> PB
+  P05 --> PB
+  P1 --> PB
+  P2 --> PB
+  P3 --> PB
+  P4 --> PB
+  P5 --> PB
+  P6 --> PB
+  H --> PB
+  S --> PB
+  M --> PB
+  B --> PB
+  PB --> OUT
 ```
 
-## 6. Workspace and Artifact model
+Implementation is distributed across `prompt_manager.py`, `runtime_environment.py`, `context_manager.py`, `conversation_manager.py` and `main.py`. See [Prompt Architecture](PROMPT_ARCHITECTURE.md) and [Conversation History, Context and Memory](../CONVERSATION_MEMORY.md).
+
+## 6. Capability, Tool and Permission model
 
 ```mermaid
 flowchart TB
-  REG[Artifact Registry]
-  subgraph TYPES[Workspace Types]
-    TMP[Temporary Workspace]
-    PROJ[Project Workspace]
-    G[Global Outputs / Resources]
-  end
-  REG <--> TMP
-  REG <--> PROJ
-  REG <--> G
-  TMP --> TDIR[Inputs / Workspace / Outputs]
-  PROJ --> PDIR[Inputs / Workspace / Outputs / Deliverables]
-  G --> GDIR[Shared resources and outputs]
-  TDIR --> META[Artifact metadata, owner, source, checksum, version, status]
-  PDIR --> META
-  GDIR --> META
+  AR[Agent Registry]
+  CR[Capability Registry]
+  TR[Tool Registry]
+  PM[Backend Permission Resolution]
+  RT[Tool Runtime]
+  AR --> PM
+  CR --> PM
+  TR --> PM
+  PM --> RT
 ```
 
-Artifact registration is separate from file creation. The backend should verify file existence and workspace path containment before exposing a registered download.
+The effective permission model combines capability-derived and direct Tool grants, while explicit denials take precedence. The runtime receives only the tools made available for that invocation. Tool registration and permission checks are backend enforcement boundaries.
 
-## 7. Governance concepts
+## 7. Context and Memory implementation status
 
-- **Goal Authority:** permission to pursue a defined objective or begin planning.
-- **Task Authority:** permission to carry out an approved task or work package.
-- **Action Authority:** permission to perform a specific operation, especially where risk, external impact or irreversibility is involved.
-- **Human approval:** required at configured decision gates; approval state must be persisted and checked by the backend.
-- **Execution evidence:** record actual operations and results; an agent's natural-language statement is not execution evidence by itself.
+| Capability | V2.8.8 status |
+|---|---|
+| P0–P6 prompt assembly | Implemented |
+| P0.5 verified runtime snapshot | Implemented |
+| P5 session/task metadata builder | Implemented |
+| SQLite Chat history and rolling summaries | Implemented |
+| Conditional keyword-based cross-Chat retrieval | Implemented; not vector/semantic search |
+| Curated Global and Project Memory | Implemented |
+| Chat-scoped Memory capture/retrieval | Schema exists; runtime workflow not implemented |
+| Memory version history | Schema exists; runtime workflow not implemented |
+| Automatic Memory consolidation | Schema exists; runtime worker not implemented |
+| Standalone Context Recovery Controller | Not implemented |
+| Durable restart-safe Specialist queue | Not implemented; concurrency lock is process-local |
 
-## Implementation status
+## 8. Main implementation map
 
-These diagrams describe the current design model. Some elements are implemented in the current codebase; others remain experimental or planned. Consult `docs/releases/`, `CHANGELOG.md` and the relevant source modules before relying on a feature.
+| Area | Main code location |
+|---|---|
+| Prompt layer assembly | `backend/prompts/prompt_manager.py` |
+| Runtime environment snapshot | `backend/context/runtime_environment.py` |
+| Session/task context | `backend/context/context_manager.py` |
+| History selection and token estimation | `backend/context/conversation_manager.py` |
+| Request orchestration, retrieval and summary lifecycle | `backend/main.py` |
+| Specialist dispatch | `backend/agents/agent_dispatcher.py` |
+| Database migrations | `backend/db/migrations/` |
+
+## 9. Data and security boundary
+
+SQLite stores application records and conversation history. Workspace and Artifact files are stored on the local filesystem. Runtime environment snapshots exclude secrets and user business records. File access, database operations and tool execution must pass through registered tools and backend permission/path checks.
+
+The architecture is local-first, but optional external services still receive data sent to them: Ollama receives model requests at its configured endpoint, and SerpApi receives queries when optional web search is enabled.
+
+## 10. Reading the documentation
+
+- [Prompt Architecture](PROMPT_ARCHITECTURE.md) — exact prompt order and layer responsibilities.
+- [Conversation History, Context and Memory](../CONVERSATION_MEMORY.md) — persistence, retrieval, summaries, compaction and token budgets.
+- [Work Modes and Main Agent Orchestration](V2_8_7_WORK_MODES_AND_ORCHESTRATION.md) — work-mode and sequential-dispatch design notes.
+- [Configuration](../CONFIGURATION.md) — environment and Ollama runtime settings.
+- [Release Notes](../releases/README.md) and root [Changelog](../../CHANGELOG.md) — version-specific changes.
+
+Architecture diagrams are descriptive models. For a feature's exact availability, use the status table above and the V2.8.8 source code.

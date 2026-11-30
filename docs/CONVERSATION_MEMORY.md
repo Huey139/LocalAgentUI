@@ -1,51 +1,131 @@
-# Conversation History and Memory (V2.7.2)
+# Conversation History, Context and Memory (V2.8.8)
 
-## Storage model
+This document describes the storage and runtime behaviour verified in the V2.8.8 codebase. It separates four concepts that serve different purposes.
 
-- `sys_chats` stores one row per Chat (title, category, optional Project binding and metadata).
-- `sys_chat_messages` stores each message as an ordered row. Messages are isolated by `chat_id` and cascade-delete with their Chat.
-- Assistant tool calls are stored in `tool_calls_json`; tool responses are stored as `role='tool'` with `tool_call_id` and `name`.
-- `sys_chat_summaries` stores a rolling summary and the last message sequence covered by that summary.
-- `sys_memory_items` is the durable store for explicitly curated global or Project-scoped memories. The local API exposes `GET/POST /api/memories` and `DELETE /api/memories/{id}` (archive); retrieval is relevance-filtered and no memory is copied into unrelated Chats by default.
+- **Conversation History:** the durable, ordered source record of messages and tool interactions in a Chat.
+- **Summary:** a compressed factual representation of older messages, used to preserve continuity while limiting prompt size.
+- **Memory:** curated information intended to be retrieved in future turns or Chats.
+- **Context:** the subset of history, summaries, memory and runtime information selected for one model invocation.
 
-The original `AgentWorkspace/.agent_state/chats.json` is imported once during startup. After a successful import it is renamed to `chats.json.legacy.bak`; the original bytes are retained as a recovery backup. New Chat history is stored in SQLite.
+## 1. Storage model
 
-## Request assembly
+| Table | Purpose | V2.8.8 status |
+|---|---|---|
+| `sys_chats` | Chat record, including title/category and optional Project association | Runtime storage |
+| `sys_chat_messages` | Ordered Chat messages and tool-call/result records | Runtime storage |
+| `sys_chat_summaries` | Rolling summary and `covered_through_sequence` | Runtime storage |
+| `sys_memory_items` | Curated Global or Project-scoped Memory items | Runtime storage and retrieval |
+| `sys_context_usage` | Per-request token usage and estimate/actual indicator | Runtime writes |
+| `sys_chat_compactions` | Compaction event history | Manual compaction writes |
+| `sys_chat_memory_items` | Chat-scoped Memory item schema | Table exists; not connected to runtime capture/retrieval |
+| `sys_memory_versions` | Memory version-history schema | Table exists; no runtime versioning workflow |
+| `sys_memory_consolidation_jobs` | Consolidation job schema | Table exists; no runtime consolidation worker |
+| `sys_chat_turn_requests` | Per-Chat request ID, status and response snapshot for idempotent turn handling | Runtime storage |
 
-For each user turn the Backend:
+Assistant tool calls are retained with their associated tool responses so the interaction can be replayed as model history. Chat history remains isolated by `chat_id`. Project association is stored on the Chat record.
 
-1. Persists the incoming user message before model execution.
-2. Loads the current Chat's ordered message history from SQLite.
-3. Loads the Chat's rolling summary, if one exists.
-4. Optionally retrieves relevant summaries or saved memory items from other Chats. Project-scoped memories are filtered to the current Project; unrelated history is not automatically included.
-5. Builds the model request from the six-layer Main Agent System Prompt, the rolling summary, the selected historical messages, and the current request.
-6. Preserves assistant `tool_calls` and corresponding `tool` responses in history for later turns.
-7. Persists the final assistant response and a context report.
+## 2. Request context assembly
 
-The previous fixed `messages[-16:]` truncation has been removed. All unsummarised history is sent when it fits the configured budget. If it does not fit and safe compaction cannot be completed, the request fails explicitly rather than silently dropping older messages.
+The V2.8.8 request path broadly performs these steps:
 
-## Rolling summary
+1. Persist the incoming user message and identify the Chat's ordered history.
+2. Load the Chat's rolling summary, if one exists.
+3. Check whether the current request explicitly refers to prior conversation/history/memory or, for a Project-bound Chat, Project context.
+4. If the trigger matches, retrieve eligible cross-Chat summaries, short excerpts and active Global/current-Project Memory items.
+5. Build the layered system prompt, including P0.5 runtime evidence and P5 session/task metadata.
+6. Select all unsummarised messages after the summary's covered sequence, subject to the configured budget.
+7. Assemble the system message, selected history and current request for the Ollama-compatible chat endpoint.
+8. Persist the assistant result and context/token usage report.
 
-When a Chat reaches the configured message-count or context-budget threshold, the local LLM is asked to update a factual rolling summary. The summary preserves purpose, decisions, constraints, identifiers, tool outcomes, current state and open items. It covers older messages while a recent tail remains verbatim. Original messages are never deleted by compaction.
+The responsibilities are distributed across `main.py`, `prompt_manager.py`, `runtime_environment.py`, `context_manager.py` and `conversation_manager.py`. V2.8.8 does not have one fully unified Context Manager that owns every retrieval, prioritisation, budget and assembly step.
 
-## Cross-Chat retrieval
+## 3. Rolling summaries and compaction
 
-New Chats can retrieve relevant prior Chat summaries, short Chat excerpts and active saved memory items using keyword-based relevance matching. A generic continuation request can retrieve the most recent available prior summary/excerpts. If multiple previous Chats are plausible, the Main Agent is instructed to ask for clarification. This initial implementation uses local SQLite retrieval and does not require an embedding service or vector database.
+The rolling summary is generated by the configured local model and stored in `sys_chat_summaries`. It records a `covered_through_sequence` boundary. Messages at or below that boundary are represented by the summary for request assembly; later messages remain verbatim in the selected history.
 
-## Configuration
+Current behaviour:
+
+- Automatic rolling-summary refresh is considered when the number of new messages reaches `LOCAL_AGENT_SUMMARY_TRIGGER_MESSAGES` or when the runtime's estimated context-budget condition is met. The refresh logic also adjusts the number of recent messages retained verbatim according to context pressure: when estimated context exceeds 70% of the configured budget, the retained tail is capped at 6 messages; above 80%, it is capped at 4 messages.
+- Defaults: 10 new messages before refresh is considered, 8 recent messages retained verbatim under normal conditions, and a 16,384-token legacy/default summary budget setting.
+- Manual **Compact to Minimum** forces a summary update and keeps a minimal recent tail; repeated/no-savings outcomes are handled without replacing a better existing summary.
+- Original Chat messages are not deleted by rolling-summary generation or manual compaction.
+- The `sys_chat_compactions` table records the manual compaction endpoint's completed/failed events. Automatic rolling-summary refresh is not currently recorded there as an automatic compaction job.
+
+The token estimator is a conservative, dependency-free approximation; it is not a model-specific tokenizer.
+
+## 4. Cross-Chat retrieval
+
+Cross-Chat retrieval is conditional, not performed indiscriminately on every turn.
+
+The trigger checks for explicit historical references (for example, references to earlier discussions, memory, recall or continuation). In a Project-bound Chat, explicit Project-context phrases can also trigger retrieval.
+
+When triggered, retrieval can consider:
+
+- Other Chat rolling summaries.
+- Short excerpts from prior Chat messages.
+- Active `sys_memory_items` with Global scope or the current Project scope.
+
+The retrieval implementation uses lexical/keyword matching and recency/importance constraints. It is **not vector search or embedding-based semantic retrieval**. It is not a complete search of all original Chat history, and a returned summary or excerpt must not be represented as the full prior conversation. Other Project-scoped Memory is excluded from a Project Chat's retrieval scope.
+
+## 5. Memory: implemented versus schema-only
+
+### Implemented in V2.8.8
+
+- `sys_memory_items` supports explicitly curated Global and Project-scoped Memory.
+- Local API endpoints support listing, creating and archiving Memory items.
+- Active Global Memory and active Memory belonging to the current Project can be included in conditional cross-Chat retrieval.
+- Rolling Chat summaries are generated automatically, but they remain summaries rather than durable Memory items.
+
+### Database structures present but not wired into runtime workflows
+
+- `sys_chat_memory_items`: Chat-scoped Memory item table; no runtime capture or retrieval path was found.
+- `sys_memory_versions`: version-history table; no runtime versioning workflow was found.
+- `sys_memory_consolidation_jobs`: job table; no runtime consolidation worker or lifecycle was found.
+
+Therefore, V2.8.8 should not be described as having automatic Chat Memory extraction, full Memory versioning, or automatic Memory consolidation.
+
+## 6. Token budget and runtime context
+
+The Ollama Runtime settings are persisted per model. The default values in the V2.8.8 code are:
+
+| Setting | Default | Meaning |
+|---|---:|---|
+| Target Runtime Context (`num_ctx`) | 32,768 | Requested Ollama runtime context window |
+| Application Budget | 28,672 | Input allowance used by request assembly |
+| Output Reserve | 4,096 | Additional headroom reserved for output |
+| Warning threshold | 80% | Context monitor warning threshold |
+| Recovery threshold | 70% | Configured threshold value; not a standalone recovery controller |
+
+Application Budget plus Output Reserve must not exceed Target Runtime Context. Request assembly receives their combined envelope, with Output Reserve deducted when calculating the available history/input allowance. The effective Ollama runtime window is surfaced separately through runtime inspection; the request path uses the saved Application Budget and Output Reserve configuration.
+
+Token usage is persisted to `sys_context_usage`. If Ollama returns usage fields, actual prompt/completion counts are recorded; otherwise the record is marked as estimated.
+
+## 7. Overflow and context recovery boundary
+
+If the unsummarised history does not fit the available request budget, the selector raises an overflow rather than silently dropping older unsummarised messages. The API reports the context overflow (HTTP 413) when safe summarisation cannot make the request fit.
+
+V2.8.8 does **not** implement a separate staged Context Recovery Controller. The presence of a `recovery_threshold_percent` setting does not mean that a complete recovery workflow exists. Current behaviour consists of rolling-summary refresh, manual compaction, budget checks and explicit overflow reporting.
+
+## 8. Related implementation files
+
+| File | Responsibility |
+|---|---|
+| `backend/prompts/prompt_manager.py` | Prompt layer assembly |
+| `backend/context/context_manager.py` | P5 session metadata and task context |
+| `backend/context/conversation_manager.py` | Token estimation, history selection and LLM message assembly |
+| `backend/main.py` | Request orchestration, summary/retrieval triggers, budget configuration and usage persistence |
+| `backend/db/migrations/v006_conversation_memory.py` | Chat summary and curated Memory foundation |
+| `backend/db/migrations/v007_context_memory_management.py` | Context usage, Chat Memory, Memory version/consolidation and compaction tables |
+| `backend/db/migrations/v008_chat_turn_idempotency.py` | Chat turn idempotency records |
+
+## 9. Configuration notes
+
+The legacy summary-related environment variables remain relevant to rolling-summary behaviour:
 
 | Variable | Default | Purpose |
 |---|---:|---|
-| `LOCAL_AGENT_CONTEXT_BUDGET_TOKENS` | `16384` | Approximate total context budget |
-| `LOCAL_AGENT_CONTEXT_RESPONSE_RESERVE_TOKENS` | `2048` | Reserved capacity for model output |
-| `LOCAL_AGENT_SUMMARY_TRIGGER_MESSAGES` | `10` | New messages before a rolling summary update |
-| `LOCAL_AGENT_SUMMARY_KEEP_RECENT_MESSAGES` | `8` | Recent messages retained verbatim during compaction |
+| `LOCAL_AGENT_CONTEXT_BUDGET_TOKENS` | `16384` | Legacy/default context budget used by rolling-summary logic; separate from the per-model Application Budget |
+| `LOCAL_AGENT_SUMMARY_TRIGGER_MESSAGES` | `10` | New messages before a rolling-summary refresh is considered |
+| `LOCAL_AGENT_SUMMARY_KEEP_RECENT_MESSAGES` | `8` | Recent messages retained verbatim by the summary routine |
 
-Token counting is a conservative, dependency-free estimate, not the tokenizer for every Ollama model. Adjust the budget to the selected model's actual context window.
-
-## Scope and limitations
-
-- Full history is durable; memory retrieval is selective.
-- Cross-Chat retrieval currently uses keyword relevance, not vector embeddings. It is designed to avoid unrelated Chat injection; semantic retrieval can be added later if needed.
-- `sys_memory_items` supports global and Project-scoped saved memory, but this release does not automatically convert every conversation into permanent user memory. Rolling Chat summaries are generated automatically; durable memory items should be curated deliberately.
-- The Frontend hides internal tool-call and tool-result messages from the visible transcript, while retaining them in the database and replaying them to the model.
+The primary request input/output envelope is configured per model in Ollama Runtime Settings, not solely by these legacy environment variables. See [Configuration](CONFIGURATION.md).

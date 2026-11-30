@@ -2,6 +2,12 @@
 
 ## 2.8.8 - 2026-12-01
 
+### Documentation
+- Aligned the README files and architecture documentation with the V2.8.8 implementation.
+- Documented the actual P0 → P0.5 → P1 → P2 → P3 → P4 → P5 → optional P6 prompt assembly order.
+- Clarified implemented versus schema-only Memory capabilities, conditional keyword-based cross-Chat retrieval, rolling-summary/compaction behaviour and per-model token-budget settings.
+- Explicitly documented that a standalone Context Recovery Controller and durable restart-safe Specialist queue are not implemented.
+
 ### Fixed
 - Fixed Chinese project-initiation phrases such as “做一个项目” and “先做下项目分析工作” failing to activate Proposal planning tools.
 - Prevented generic business-project analysis wording from exposing project repository file tools; those tools now require a concrete file, directory, code or application reference.

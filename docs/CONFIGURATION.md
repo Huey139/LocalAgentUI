@@ -1,4 +1,4 @@
-# Configuration
+# Configuration (V2.8.8)
 
 LocalAgentUI reads optional environment variables from a `.env` file in the repository root. Start from `.env.example`:
 
@@ -8,15 +8,15 @@ cp .env.example .env
 
 Restart the backend after changing environment variables.
 
-## Environment variables
+## 1. Environment variables
 
 | Variable | Default | Description |
 |---|---|---|
 | `OLLAMA_BASE_URL` | `http://localhost:11434/v1` | Ollama OpenAI-compatible API base URL |
 | `OLLAMA_MODEL` | `qwen3:1.7b` | Default model used when an Agent has no explicit model selection |
 | `LOCAL_AGENT_DB_PATH` | `<repo>/data/local_agent.db` | SQLite database file path |
-| `AGENT_WORKSPACE` | `~/AgentWorkspace` | Root for chat state, Agent configuration and project-access settings |
-| `SERPAPI_API_KEY` | empty | Optional SerpApi key for the `/搜索` web-search command |
+| `AGENT_WORKSPACE` | `~/AgentWorkspace` | Root for Agent state, configuration and workspace access |
+| `SERPAPI_API_KEY` | empty | Optional SerpApi key for web search |
 
 Example `.env`:
 
@@ -28,20 +28,47 @@ AGENT_WORKSPACE=~/AgentWorkspace
 # SERPAPI_API_KEY=replace_with_your_own_key
 ```
 
-`LOCAL_AGENT_DB_PATH` and `AGENT_WORKSPACE` accept local filesystem paths. Use a writable location and keep personal data outside version control.
+`LOCAL_AGENT_DB_PATH` and `AGENT_WORKSPACE` accept local filesystem paths. Use writable locations and keep personal data outside version control.
 
-## Model configuration
+## 2. Ollama model and runtime context settings
 
-Ollama must be running and the selected model must be installed locally. The Settings and Agent Management screens discover installed Ollama models. Download a model with:
+Ollama must be running and the selected model must be installed locally. Settings and Agent Management discover installed Ollama models. Download a model with:
 
 ```bash
 ollama pull <model-name>
 ollama list
 ```
 
-`OLLAMA_MODEL` provides the default model; per-Agent model assignments may override it. `OLLAMA_BASE_URL` should point to an Ollama OpenAI-compatible endpoint, normally ending in `/v1`.
+`OLLAMA_MODEL` is the fallback model. Per-Agent model assignments may override it.
 
-## Optional web search
+V2.8.8 also stores runtime configuration per model in the local Agent state directory. The Settings UI exposes these values:
+
+| Setting | Default | Description |
+|---|---:|---|
+| Target Runtime Context (`num_ctx`) | `32768` | Context window requested when loading the Ollama model |
+| Application Budget | `28672` | Input-token allowance used by request assembly |
+| Output Reserve | `4096` | Additional headroom reserved for model output |
+| Warning threshold | `80%` | Context Monitor warning threshold |
+| Recovery threshold | `70%` | Configured threshold value; does not represent a complete recovery controller |
+| Keep Alive | `10m` | Ollama model keep-alive setting |
+
+Application Budget plus Output Reserve must not exceed Target Runtime Context. The request assembler receives the combined envelope and accounts for Output Reserve when calculating available input/history capacity. The effective loaded runtime context is inspected separately through Ollama runtime status (`/api/ps`). Request assembly uses the saved Application Budget and Output Reserve settings; the runtime window should not be confused with the application input allowance.
+
+Actual token counts are persisted when Ollama returns usage information. Otherwise the application records an estimate. The built-in estimate is approximate and is not a model-specific tokenizer.
+
+## 3. Rolling-summary environment variables
+
+The following legacy environment variables affect rolling-summary refresh logic:
+
+| Variable | Default | Purpose |
+|---|---:|---|
+| `LOCAL_AGENT_CONTEXT_BUDGET_TOKENS` | `16384` | Legacy/default budget used by the summary-trigger calculation |
+| `LOCAL_AGENT_SUMMARY_TRIGGER_MESSAGES` | `10` | Number of new messages before a summary refresh is considered |
+| `LOCAL_AGENT_SUMMARY_KEEP_RECENT_MESSAGES` | `8` | Recent messages retained verbatim by the summary routine |
+
+Automatic summary refresh is considered when the new-message threshold is reached or the estimated combined context reaches 60% of the configured legacy summary budget. The primary request input/output envelope is configured per model in Ollama Runtime Settings.
+
+## 4. Optional web search
 
 The web-search command requires a SerpApi API key. Add it to `.env`:
 
@@ -49,16 +76,16 @@ The web-search command requires a SerpApi API key. Add it to `.env`:
 SERPAPI_API_KEY=your_actual_key
 ```
 
-Without the key, web search remains unconfigured; core local chat/model use does not require SerpApi.
+Without the key, web search remains unconfigured; local chat and model execution do not require SerpApi.
 
-## Data locations
+## 5. Data locations
 
 | Data | Default location |
 |---|---|
-| SQLite business records | `data/local_agent.db` |
-| Chat history and Agent configuration | `~/AgentWorkspace/.agent_state/` |
+| SQLite business records and Chat messages | `data/local_agent.db` |
+| Agent state and configuration | `~/AgentWorkspace/.agent_state/` |
 | Managed workspaces | `workspaces/` under the repository |
 | Shared outputs | `global/outputs/` |
 | Runtime logs and PID files | `.local-agent-run/` |
 
-These locations can contain user data. Back them up before maintenance, and do not commit them to a public repository.
+These locations can contain user data. Back them up before maintenance and do not commit them to a public repository.
