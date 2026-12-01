@@ -7,11 +7,11 @@ from pathlib import Path
 
 from fastapi import HTTPException
 
-from . import database, project_prompts, team_orchestration_api
-from .database import connect, initialize_database
-from . import proposal_api
-from .main import _active_discussion_proposal_id, _is_explicit_natural_formal_approval
-from .proposal_api import (
+from .. import database, project_prompts, team_orchestration_api
+from ..database import connect, initialize_database
+from .. import proposal_api
+from ..main import _active_discussion_proposal_id, _is_explicit_natural_formal_approval
+from ..proposal_api import (
     LifecycleComment,
     ProposalCreate,
     ProposalUpdate,

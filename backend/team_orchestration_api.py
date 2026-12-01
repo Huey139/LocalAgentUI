@@ -55,7 +55,7 @@ def _persist_team_plan(conn, plan: dict[str, Any], proposal_id: str | None = Non
     ).fetchone()
     version = max(int(plan.get('version', 1) or 1), (int(previous['version']) + 1) if previous else 1)
     plan = dict(plan)
-    plan.update({'team_plan_id': plan.get('team_plan_id') or new_id(), 'proposal_id': proposal_id or plan.get('proposal_id'),
+    plan.update({'team_plan_id': new_id(), 'proposal_id': proposal_id or plan.get('proposal_id'),
                  'project_id': project_id or plan.get('project_id'), 'version': version,
                  'created_at': plan.get('created_at') or now_iso(), 'updated_at': now_iso()})
     if previous:
@@ -158,7 +158,7 @@ def _normalise_gap(project_id: str, gap_type: str, subject: str, reason: str, re
 
 
 async def _call_planner(model: str, payload: dict[str, Any], runtime_environment: dict[str, Any] | None = None) -> PlannerOutput:
-    system = (format_runtime_environment(runtime_environment) + "\n\n" if runtime_environment else "") + '''You are the Main Agent acting as a project team planning analyst. Produce a proposed plan only.
+    system = (format_runtime_environment(runtime_environment) + "\n\n" if runtime_environment else "") + '''You are the Main Agent acting as a resource analysis and team planning analyst. The approved Task Plan is authoritative; derive staffing needs from its persisted tasks and their required capabilities/tools. Produce a proposed team plan only.
 Return exactly one JSON object with keys: project_summary, workstreams, risks, assumptions, questions_for_owner.
 Each workstream must contain: name, objective, required_capabilities, required_tools, candidate_agent_ids, rationale, confidence.
 For software/application/platform/system projects, include a distinct QA/testing workstream unless testing is explicitly out of scope. QA is a first-class delivery responsibility, not an optional afterthought.
@@ -196,10 +196,18 @@ async def analyze_team_plan(project_id: str):
         project_row = conn.execute('SELECT * FROM sys_projects WHERE id=?', (project_id,)).fetchone()
         if not project_row:
             raise HTTPException(404, 'Project not found')
+        approved_task_plan = conn.execute(
+            "SELECT id,version,status FROM sys_project_plan_versions WHERE project_id=? AND plan_type='task_plan' ORDER BY version DESC LIMIT 1",
+            (project_id,),
+        ).fetchone()
+        if not approved_task_plan or approved_task_plan['status'] != 'approved':
+            raise HTTPException(409, 'Resource Analysis requires the latest Task Plan to be approved. Complete Task Decomposition and Dependency Analysis first.')
         tasks = [dict(row) for row in conn.execute(
-            'SELECT id,name,description,completion_criteria FROM sys_tasks WHERE project_id=? ORDER BY created_at',
+            'SELECT id,name,description,completion_criteria,priority,estimated_duration_minutes,deliverables_json,required_capabilities_json,required_tools_json FROM sys_tasks WHERE project_id=? ORDER BY created_at',
             (project_id,),
         ).fetchall()]
+        if not tasks:
+            raise HTTPException(409, 'The approved Task Plan contains no persisted tasks.')
     project = dict(project_row)
     try:
         prompt_record = get_project_prompt(project_id)
@@ -236,7 +244,8 @@ async def analyze_team_plan(project_id: str):
             'project_prompt': prompt, 'project_prompt_status': prompt_status,
             'active_prompt_version': active_version,
         },
-        'existing_tasks': tasks,
+        'approved_task_plan_version': int(approved_task_plan['version']),
+        'approved_task_plan_tasks': tasks,
         'specialist_agents': [{
             'agent_id': a['agent_id'], 'display_name': a['display_name'],
             'capabilities': a.get('capabilities', []), 'allowed_task_types': a.get('allowed_task_types', []),
@@ -360,7 +369,7 @@ async def analyze_team_plan(project_id: str):
         'project_id': project_id, 'project_name': project.get('name'), 'version': 1,
         'status': 'draft', 'analysis_method': 'Main Agent LLM planning with deterministic registry, model, Tool and permission validation',
         'model_used': model, 'project_summary': planned.project_summary,
-        'source_summary': {'objective': project.get('objective', ''), 'task_count': len(tasks), 'project_prompt_available': bool(prompt), 'project_prompt_status': prompt_status, 'active_prompt_version': active_version},
+        'source_summary': {'objective': project.get('objective', ''), 'task_count': len(tasks), 'approved_task_plan_version': int(approved_task_plan['version']), 'project_prompt_available': bool(prompt), 'project_prompt_status': prompt_status, 'active_prompt_version': active_version},
         'workstreams': workstreams, 'required_capabilities': sorted({c for w in planned.workstreams for c in w.required_capabilities}),
         'matches': matches, 'capability_gaps': gaps, 'proposed_team': list(proposed_team.values()),
         'risks': planned.risks, 'assumptions': planned.assumptions, 'questions_for_owner': planned.questions_for_owner,
@@ -402,6 +411,11 @@ def approve_team_plan(project_id: str):
     plan = plan or plans.get(project_id)
     if not plan:
         raise HTTPException(404, 'Team plan not found')
+    with connect() as conn:
+        latest_task_plan = conn.execute("SELECT version,status FROM sys_project_plan_versions WHERE project_id=? AND plan_type='task_plan' ORDER BY version DESC LIMIT 1", (project_id,)).fetchone()
+    source_version = (plan.get('source_summary') or {}).get('approved_task_plan_version')
+    if not latest_task_plan or latest_task_plan['status'] != 'approved' or int(source_version or 0) != int(latest_task_plan['version']):
+        raise HTTPException(409, 'Task Plan changed after this Team Plan was generated. Re-run Resource Analysis against the latest approved Task Plan.')
     unresolved = [g for g in _read(GAPS, []) if g.get('project_id') == project_id and g.get('status') != 'resolved']
     blocked_candidates = [a for a in plan.get('proposed_team', []) if a.get('status') != 'ready']
     if unresolved or blocked_candidates:

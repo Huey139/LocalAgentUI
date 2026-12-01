@@ -410,7 +410,7 @@ class ConversationContinuityTests(unittest.TestCase):
         self.assertIn("SQLite history", result)
 
     def test_v006_upgrade_preserves_existing_v005_project_data(self):
-        # Build a schema-v5 database, insert a Project, then apply the new v006 migration.
+        # Build a schema-v5 database, insert a Project, then apply all subsequent migrations.
         database.DB_PATH = Path(self.temp_dir.name) / "upgrade-from-v5.db"
         with database.connect() as conn:
             ensure_migration_table(conn)
@@ -429,7 +429,7 @@ class ConversationContinuityTests(unittest.TestCase):
                 ("existing-project", "Existing Project", "Keep this row", "Migration preservation test", "planning", "medium", main._now(), main._now()),
             )
         result = database.initialize_database()
-        self.assertEqual(result["schema_version"], 8)
+        self.assertEqual(result["schema_version"], 11)
         with database.connect() as conn:
             row = conn.execute("SELECT name,description FROM sys_projects WHERE id='existing-project'").fetchone()
         self.assertEqual(row["name"], "Existing Project")

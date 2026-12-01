@@ -6,7 +6,7 @@ LocalAgentUI 是一个实验性的本地优先应用，目标是以受管理的�
 
 > **项目状态：实验性 / 持续开发中。** 当前主要在 macOS 上开发和测试。这是一个个人软件项目，并非生产级企业平台。不同版本的功能、API 和数据库结构可能发生变化。
 
-> **文档基准版本：V2.8.8。** 本 README 中的功能和实现状态说明均以 V2.8.8 源码包为依据。
+> **文档基准版本：V2.9.5。** 本 README 中的功能和实现状态说明均以 V2.9.5 源码包为依据。
 
 ## 项目功能
 
@@ -34,6 +34,21 @@ LocalAgentUI 是一个实验性的本地优先应用，目标是以受管理的�
 - 用户明确要求时支持直接创建 Project，并与 Proposal 草拟和临时工作分开处理。
 - Chat 可以关联 Proposal、Project 等业务上下文。
 - 提供 Temporary、Project 和 Global Workspace，以及 Artifact Registry 和执行证据记录。
+
+### Project Workspace 与内嵌 Chat
+
+- Project 详情提供五个独立 Tab：Workspace、Overview、Tasks、Team 和 Project Prompt。
+- Workspace 使用左右双栏布局：左侧为当前 Project 的 Chat List，右侧为内嵌对话窗口；选择 Chat 不会跳离 Project 页面。
+- Project Chat 保留独立消息历史，支持新建、重命名、置顶、删除、恢复最近打开的 Chat，以及继续通过 Main Agent 对话。
+- Project Workspace 复用现有 Chat API 和持久化结构。V2.9.5 新增 Migration v010，用于 Task Plan 版本、Rolling Planning 变更记录、正式 Team 和 Team Member；现有 Task 与 Agent Assignment 数据保留。
+
+### Task-First Project Management（V2.9.5）
+
+- 任务拆解和依赖分析必须先于 Resource Analysis、Team Formation 和 Task Assignment。
+- 支持 Task Plan 快照、审批状态、Rolling Planning 变更日志和下游任务影响追踪。
+- 新增正式 Project Team / Team Member 记录；Task Assignment 可关联 Team Member，同时兼容旧 Agent 分配记录。
+- 组建正式 Team 必须先有已批准的 Task Plan 和 Product Owner 已批准的 Team Plan；这不代表获得执行授权。
+- Tasks 与 Team 页面提供计划审核和正式团队成员展示。
 
 ### Prompt、Context 与 Memory
 

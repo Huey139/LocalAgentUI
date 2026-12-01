@@ -6,9 +6,11 @@ from ..database import connect
 
 
 
-def list_recent_chats(arguments: dict[str, Any]) -> dict[str, Any]:
-    """List recent conversations so broad history requests can be resolved without keywords."""
+def list_recent_chats(arguments: dict[str, Any], *, current_chat_id: str | None = None, project_id: str | None = None, scoped: bool = False) -> dict[str, Any]:
+    """List chats only inside the trusted current Chat scope."""
     limit = max(1, min(int(arguments.get("limit", 20)), 100))
+    scope_sql = " AND c.id<>? AND c.project_id IS ?" if scoped else ""
+    params = (current_chat_id, project_id, limit) if scoped else (limit,)
     with connect() as conn:
         rows = conn.execute(
             """SELECT c.id AS chat_id, c.title, c.category, c.project_id,
@@ -18,31 +20,34 @@ def list_recent_chats(arguments: dict[str, Any]) -> dict[str, Any]:
                FROM sys_chats c
                LEFT JOIN sys_chat_messages m ON m.chat_id=c.id
                LEFT JOIN sys_chat_summaries s ON s.chat_id=c.id
+               WHERE 1=1""" + scope_sql + """
                GROUP BY c.id
                ORDER BY c.updated_at DESC, c.created_at DESC
                LIMIT ?""",
-            (limit,),
+            params,
         ).fetchall()
     return {"count": len(rows), "chats": [dict(row) for row in rows]}
 
 
-def search_chat_history(arguments: dict[str, Any]) -> dict[str, Any]:
-    """Search persisted Chat titles and message content without exposing raw SQL."""
+def search_chat_history(arguments: dict[str, Any], *, current_chat_id: str | None = None, project_id: str | None = None, scoped: bool = False) -> dict[str, Any]:
+    """Search persisted Chat titles and messages inside the trusted current Chat scope."""
     query = str(arguments.get("query") or "").strip()
     if not query:
         raise ValueError("A non-empty search query is required.")
     limit = max(1, min(int(arguments.get("limit", 20)), 100))
     pattern = f"%{query}%"
+    scope_sql = " AND c.id<>? AND c.project_id IS ?" if scoped else ""
+    params = (pattern, pattern, current_chat_id, project_id, limit) if scoped else (pattern, pattern, limit)
     with connect() as conn:
         rows = conn.execute(
             """SELECT c.id AS chat_id, c.title AS chat_title, c.project_id,
                       m.sequence, m.role, m.content, m.created_at
                FROM sys_chats c
                JOIN sys_chat_messages m ON m.chat_id=c.id
-               WHERE c.title LIKE ? OR m.content LIKE ?
+               WHERE (c.title LIKE ? OR m.content LIKE ?)""" + scope_sql + """
                ORDER BY m.created_at DESC, m.sequence DESC
                LIMIT ?""",
-            (pattern, pattern, limit),
+            params,
         ).fetchall()
     return {
         "query": query,
@@ -62,8 +67,8 @@ def search_chat_history(arguments: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def get_chat_history(arguments: dict[str, Any]) -> dict[str, Any]:
-    """Read an exact Chat transcript by its persisted Chat ID."""
+def get_chat_history(arguments: dict[str, Any], *, current_chat_id: str | None = None, project_id: str | None = None, scoped: bool = False) -> dict[str, Any]:
+    """Read a transcript only if it belongs to the trusted current Chat scope."""
     chat_id = str(arguments.get("chat_id") or "").strip()
     if not chat_id:
         raise ValueError("chat_id is required.")
@@ -73,6 +78,8 @@ def get_chat_history(arguments: dict[str, Any]) -> dict[str, Any]:
             "SELECT id,title,category,project_id,created_at,updated_at FROM sys_chats WHERE id=?",
             (chat_id,),
         ).fetchone()
+        if chat and scoped and (chat["id"] == current_chat_id or chat["project_id"] != project_id):
+            raise PermissionError("Chat history access is restricted to other Chats in the current scope.")
         if not chat:
             raise KeyError(f"Chat '{chat_id}' was not found.")
         rows = conn.execute(
@@ -87,7 +94,9 @@ def get_chat_history(arguments: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def register_chat_history_tools(manager: Any) -> None:
+def register_chat_history_tools(manager: Any, *, current_chat_id: str | None = None, project_id: str | None = None, scoped: bool = False) -> None:
+    # Scope values are captured from the validated current Chat by the backend;
+    # they are never accepted from model-supplied tool arguments.
     manager.register(
         "list_recent_chats",
         "List recent persisted Chat conversations, including title, timestamps, message count and available rolling summary. Use this for broad requests such as 'what have we discussed before?' when the user has not supplied a topic keyword. Read-only.",
@@ -99,7 +108,7 @@ def register_chat_history_tools(manager: Any) -> None:
             "required": [],
             "additionalProperties": False,
         },
-        list_recent_chats,
+        lambda args: list_recent_chats(args, current_chat_id=current_chat_id, project_id=project_id, scoped=scoped),
     )
     manager.register(
         "search_chat_history",
@@ -113,7 +122,7 @@ def register_chat_history_tools(manager: Any) -> None:
             "required": ["query"],
             "additionalProperties": False,
         },
-        search_chat_history,
+        lambda args: search_chat_history(args, current_chat_id=current_chat_id, project_id=project_id, scoped=scoped),
     )
     manager.register(
         "get_chat_history",
@@ -127,5 +136,5 @@ def register_chat_history_tools(manager: Any) -> None:
             "required": ["chat_id"],
             "additionalProperties": False,
         },
-        get_chat_history,
+        lambda args: get_chat_history(args, current_chat_id=current_chat_id, project_id=project_id, scoped=scoped),
     )

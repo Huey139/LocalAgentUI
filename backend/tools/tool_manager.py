@@ -94,6 +94,8 @@ class ToolManager:
                 raise TypeError(
                     f"Tool handler '{name}' must return dict, got {type(result).__name__}."
                 )
+            if result.get("success") is False:
+                return {"success": False, "tool": name, "result": result, "error": str(result.get("error") or result.get("message") or "Tool handler reported failure.")}
             return {"success": True, "tool": name, "result": result}
         except Exception as exc:
             return {"success": False, "tool": name, "error_type": type(exc).__name__,
@@ -115,6 +117,8 @@ class ToolManager:
                 result = await result
             if not isinstance(result, dict):
                 raise TypeError(f"Tool handler '{name}' must return dict, got {type(result).__name__}.")
+            if result.get("success") is False:
+                return {"success": False, "tool": name, "result": result, "error": str(result.get("error") or result.get("message") or "Tool handler reported failure.")}
             return {"success": True, "tool": name, "result": result}
         except Exception as exc:
             return {"success": False, "tool": name, "error_type": type(exc).__name__, "error": self._error_detail(exc)}

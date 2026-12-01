@@ -49,6 +49,13 @@ class ToolRegistryTests(unittest.TestCase):
 
 
 class ToolManagerAsyncTests(unittest.IsolatedAsyncioTestCase):
+    async def test_handler_reported_failure_propagates_to_outer_tool_result(self):
+        manager = ToolManager()
+        manager.register("failing_result", "test", {"type": "object", "properties": {}}, lambda args: {"success": False, "error": "database write rejected"})
+        result = await manager.execute_async_result("failing_result", {})
+        self.assertFalse(result["success"])
+        self.assertEqual(result["error"], "database write rejected")
+
     async def test_async_handler_is_supported(self):
         manager = ToolManager()
         async def handler(args):

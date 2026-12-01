@@ -43,3 +43,7 @@ global/outputs/
 
 # macOS
 .DS_Store
+
+# SQLite runtime files
+*.db-wal
+*.db-shm

@@ -5,11 +5,11 @@ from pathlib import Path
 import pytest
 from fastapi import HTTPException
 
-from . import database
-from .db.bootstrap import initialize_database
-from . import workspace_api
-from .tools.tool_manager import ToolManager
-from .workspace_api import (
+from .. import database
+from ..db.bootstrap import initialize_database
+from .. import workspace_api
+from ..tools.tool_manager import ToolManager
+from ..workspace_api import (
     ArtifactRegister, ContextUpdate, WorkspaceCreate,
     create_workspace, register_artifact, update_business_context, register_workspace_tools, register_business_context_tool, update_artifact_status, ArtifactStatusUpdate,
 )
@@ -92,7 +92,7 @@ def test_workspace_tools_reject_other_chat_workspace(isolated_db):
 
 
 def test_business_context_tool_binds_existing_proposal(isolated_db):
-    from .proposal_api import ProposalCreate, create_proposal
+    from ..proposal_api import ProposalCreate, create_proposal
     proposal = create_proposal(ProposalCreate(title="Context test", objective="Verify durable selection"))
     manager = ToolManager()
     register_business_context_tool(manager, chat_id="chat-bind")

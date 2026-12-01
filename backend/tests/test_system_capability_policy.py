@@ -22,8 +22,16 @@ class SystemCapabilityPolicyTests(unittest.TestCase):
     def test_management_main_agent_schema_includes_mutations(self):
         names = {item["function"]["name"] for item in _management_tool_schemas(include_mutations=True)}
         self.assertIn("create_project_task", names)
+        self.assertIn("create_project_task_plan", names)
         self.assertIn("assign_task_agent", names)
         self.assertIn("update_project_task", names)
+
+    def test_project_task_decomposition_routes_to_management(self):
+        from backend.main import _needs_management_tools, _needs_management_mutations
+        self.assertTrue(_needs_management_tools("做一下项目拆分，拆分成一些task"))
+        self.assertTrue(_needs_management_mutations("做一下项目拆分，拆分成一些task"))
+        self.assertTrue(_needs_management_tools("确认创建task，可以先将计划都设定好"))
+        self.assertTrue(_needs_management_mutations("确认创建task，可以先将计划都设定好"))
 
     def test_database_query_and_modify_detection(self):
         self.assertTrue(_needs_database_tools("SELECT name FROM sys_projects"))

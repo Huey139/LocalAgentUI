@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 
 const API = "http://127.0.0.1:8000/api";
-const DEFAULT_CATEGORIES = ["工作", "学习", "灵感"];
+const DEFAULT_CATEGORIES = ["Project", "工作", "学习", "灵感"];
 
 async function request(path, options = {}) {
   const response = await fetch(`${API}${path}`, options);
@@ -60,8 +60,11 @@ function ProposalConfirmationCard({ confirmation, actions, busy, onAction }) {
 
 function App() {
   const [activeSection, setActiveSection] = useState("dashboard");
+  const [projectBreadcrumb, setProjectBreadcrumb] = useState(null);
+  const [projectBackSignal, setProjectBackSignal] = useState(0);
   const [chats, setChats] = useState([]);
   const [categories, setCategories] = useState(DEFAULT_CATEGORIES);
+  const [chatProjects, setChatProjects] = useState([]);
   const [activeChatId, setActiveChatId] = useState(null);
   const [files, setFiles] = useState([]);
   const [workspace, setWorkspace] = useState("AgentWorkspace");
@@ -84,6 +87,8 @@ function App() {
   const [compactionResult, setCompactionResult] = useState(null);
   const [dragTarget, setDragTarget] = useState("");
   const [categoryFilter, setCategoryFilter] = useState("全部对话");
+  const [expandedChatCategories, setExpandedChatCategories] = useState({});
+  const [expandedChatProjects, setExpandedChatProjects] = useState({});
   const fileInputRef = useRef(null);
   const conversationAreaRef = useRef(null);
   const composerTextareaRef = useRef(null);
@@ -141,10 +146,34 @@ function App() {
   }, []);
 
   useEffect(() => {
+    const closeDetailsMenus = (event) => {
+      document.querySelectorAll("details[open]").forEach((details) => {
+        const clickedInside = details.contains(event.target);
+        const clickedSummary = event.target.closest?.("summary") && details.contains(event.target.closest("summary"));
+        const clickedFormControl = event.target.closest?.("select, option");
+        if (!clickedInside || (clickedInside && !clickedSummary && !clickedFormControl && event.target.closest?.("button"))) {
+          details.open = false;
+        }
+      });
+    };
+    const closeAfterSelection = (event) => {
+      const details = event.target.closest?.("details");
+      if (details && event.target.closest?.("select")) details.open = false;
+    };
+    document.addEventListener("click", closeDetailsMenus, true);
+    document.addEventListener("change", closeAfterSelection);
+    return () => {
+      document.removeEventListener("click", closeDetailsMenus, true);
+      document.removeEventListener("change", closeAfterSelection);
+    };
+  }, []);
+
+  useEffect(() => {
     // Model discovery is deliberately independent from the other startup requests.
     // A failure loading chats/files/settings must not prevent the model selector from populating.
     refreshModels();
     request("/ollama-runtime-config").then(setMainRuntimeConfig).catch(() => setMainRuntimeConfig(null));
+    request("/v1/projects").then(data => setChatProjects(Array.isArray(data) ? data : [])).catch(() => setChatProjects([]));
     Promise.all([refreshChats(), refreshFiles(), request("/status"), request("/categories"), request("/project")])
       .then(([, , status, loadedCategories, loadedProject]) => {
         setSearchReady(status.search_ready === "true");
@@ -187,25 +216,17 @@ function App() {
     }
   }, [activeChatId, activeChat?.messages?.length, busy]);
 
-  async function openProjectConversation(project) {
-    try {
-      const chat = await createChat("项目讨论", project.id);
-      if (!chat) return;
-      setActiveSection("chat");
-      setNotice(`已进入项目：${project.name}`);
-    } catch (err) {
-      setError(err.message);
-    }
-  }
 
-  const knownCategories = [...new Set([...categories, ...chats.map((chat) => chat.category || "未分类")])];
-  const visibleChats = chats.filter((chat) => categoryFilter === "全部对话" || chat.category === categoryFilter);
+  const knownCategories = ["Project", ...new Set([...categories.filter(item => item !== "Project"), ...chats.filter(chat => !chat.project_id).map((chat) => chat.category || "未分类")])];
   const recentMessages = activeChat?.messages?.slice(-12) || [];
   // Lightweight live estimate for the unsent composer text. It is explicitly an estimate;
   // the backend/model usage remains authoritative after the request is sent.
   const draftTokensEstimate = message ? Math.max(1, Math.ceil(message.length / 2.6)) : 0;
   useEffect(() => {
-    if (activeSection === "chat") request("/ollama-runtime-config").then(setMainRuntimeConfig).catch(() => {});
+    if (activeSection === "chat") {
+      request("/ollama-runtime-config").then(setMainRuntimeConfig).catch(() => {});
+      request("/v1/projects").then(data => setChatProjects(Array.isArray(data) ? data : [])).catch(() => {});
+    }
   }, [activeSection]);
   const configuredBudget = Number(mainRuntimeConfig?.config?.application_budget_tokens || 28672);
   const configuredReserve = Number(mainRuntimeConfig?.config?.output_reserve_tokens || 4096);
@@ -219,7 +240,8 @@ function App() {
   const categoryEstimate = [
     contextCategories.system_context_tokens,
     contextCategories.project_context_tokens,
-    contextCategories.dynamic_context_tokens,
+    contextCategories.current_chat_context_tokens ?? contextCategories.dynamic_context_tokens,
+    contextCategories.retrieved_context_tokens,
   ].reduce((total, value) => total + Math.max(0, Number(value) || 0), 0);
   const reportEstimate = Number(lastContextReport?.estimated_request_tokens);
   // A report from a previous model must not override the current model's budget,
@@ -261,6 +283,28 @@ function App() {
       setCategoryFilter(category);
       return chat;
     } catch (err) { setError(err.message); return null; }
+  }
+
+  async function bindActiveChatToProject(projectId) {
+    try {
+      let targetChat = activeChat;
+      if (!targetChat) {
+        targetChat = await request("/chats", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ category: projectId ? "Project" : "工作", project_id: projectId || null }) });
+        await refreshChats(targetChat.id);
+      } else {
+        const updated = await request(`/chats/${targetChat.id}`, { method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ project_id: projectId || null }) });
+        if ((updated.project_id || null) !== (projectId || null)) throw new Error("Server did not persist the selected Project binding.");
+        await refreshChats(targetChat.id);
+        setActiveChatId(targetChat.id);
+      }
+      if (projectId) {
+        setCategoryFilter("Project");
+        setNotice(`当前 Chat 已绑定项目：${chatProjects.find(project => project.id === projectId)?.name || "Project"}`);
+      } else {
+        setNotice("当前 Chat 已解除项目绑定");
+      }
+      setError("");
+    } catch (err) { setError(`无法切换当前 Project：${err.message}`); }
   }
 
   async function createCategory() {
@@ -320,6 +364,17 @@ function App() {
     } catch (err) { setError(err.message); }
   }
 
+  async function toggleChatPin(chat) {
+    try {
+      await request(`/chats/${chat.id}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ is_pinned: !chat.is_pinned }),
+      });
+      await refreshChats(activeChatId);
+    } catch (err) { setError(err.message); }
+  }
+
   async function renameChat(chat) {
     const title = window.prompt("修改对话名称：", chat.title);
     if (!title?.trim() || title.trim() === chat.title) return;
@@ -334,14 +389,45 @@ function App() {
   }
 
   async function chooseCategory(chat, category) {
+    if (category === "Project") {
+      setError("请通过 Move to Project 选择一个正式项目。");
+      return;
+    }
     try {
       await request(`/chats/${chat.id}`, {
         method: "PATCH",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ category }),
+        body: JSON.stringify({ category, project_id: null }),
       });
       await refreshChats(chat.id);
     } catch (err) { setError(err.message); }
+  }
+
+  async function moveChatToProject(chat, projectId) {
+    if (!projectId) return;
+    try {
+      await request(`/chats/${chat.id}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ category: "Project", project_id: projectId }),
+      });
+      await refreshChats(chat.id);
+      setExpandedChatCategories(current => ({ ...current, Project: true }));
+      setExpandedChatProjects(current => ({ ...current, [projectId]: true }));
+      setNotice(`Chat 已关联到项目：${chatProjects.find(project => project.id === projectId)?.name || "Project"}`);
+    } catch (err) { setError(`无法关联 Project：${err.message}`); }
+  }
+
+  async function removeChatFromProject(chat) {
+    try {
+      await request(`/chats/${chat.id}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ category: "Temp", project_id: null }),
+      });
+      await refreshChats(chat.id);
+      setNotice("Chat 已从 Project 解除关联，并移回 Temp。");
+    } catch (err) { setError(`无法解除 Project 关联：${err.message}`); }
   }
 
   async function sendMessage(event) {
@@ -582,45 +668,82 @@ function App() {
       {activeSection === "chat" && <aside className="sidebar">
         <div className="brand"><div className="brand-mark">LA</div><div><strong>Local Agent</strong><small>Chat workspace</small></div><span className="local-dot" title="本机运行" /></div>
 
-        <section className="side-section conversation-section">
-          <div className="section-heading"><span>对话分类</span><button className="icon-button" title="新建分类" onClick={createCategory}>＋</button></div>
+        <section className="side-section conversation-section chat-hierarchy">
+          <div className="section-heading"><span>对话分类</span><details className="chat-create-menu"><summary title="新建">＋</summary><div className="chat-create-popover"><button onClick={() => createChat(categoryFilter === "全部对话" || categoryFilter === "Project" ? "工作" : categoryFilter)}>新建 Chat</button><button onClick={createCategory}>新建分类</button></div></details></div>
           <button className={`category-item ${categoryFilter === "全部对话" ? "active" : ""}`} onClick={() => setCategoryFilter("全部对话")}><span>◷</span>全部对话 <em>{chats.length}</em></button>
-          {knownCategories.map((category, index) => (
-            <div key={category} className="category-row">
-              <button className={`category-item ${categoryFilter === category ? "active" : ""}`} onClick={() => setCategoryFilter(category)}>
-                <span className={`category-dot dot-${index % 4}`} />{category}<em>{chats.filter((chat) => chat.category === category).length}</em>
-              </button>
-              {!["未分类", "Uncategorised"].includes(category) && <div className="category-actions">
-                <button className="category-rename" title={`重命名分类 ${category}`} onClick={() => renameCategory(category)}>✎</button>
-                <button className="category-delete" title={`永久删除分类 ${category}`} onClick={() => deleteCategory(category)}>×</button>
-              </div>}
-            </div>
-          ))}
-          <div className="chat-list-title"><span>最近对话</span><button className="icon-button" title="新建对话" onClick={() => createChat(categoryFilter === "全部对话" ? "工作" : categoryFilter)}>＋</button></div>
-          <div className="chat-list">
-            {visibleChats.map((chat) => (
-              <div key={chat.id} className={`chat-entry ${chat.id === activeChatId ? "selected" : ""}`}>
-                <button className="chat-item" onClick={() => setActiveChatId(chat.id)} title={chat.title}>
-                  <span className="chat-bullet">•</span><span className="chat-title">{chat.title}</span>
+          {knownCategories.map((category, index) => {
+            const categoryChats = category === "Project"
+              ? chats.filter(chat => Boolean(chat.project_id))
+              : chats.filter(chat => !chat.project_id && (chat.category || "未分类") === category);
+            const projectGroups = category === "Project"
+              ? Object.values(categoryChats.reduce((groups, chat) => {
+                  const key = chat.project_id;
+                  if (!key) return groups;
+                  const project = chatProjects.find(item => item.id === key);
+                  if (!groups[key]) groups[key] = { id: key, name: project?.name || chat.project_name || "Unnamed Project", chats: [] };
+                  groups[key].chats.push(chat);
+                  return groups;
+                }, {}))
+              : [];
+            const independentChats = category === "Project" ? [] : categoryChats;
+            const expanded = expandedChatCategories[category] !== false;
+            return <div key={category} className={`category-tree-node ${categoryFilter === category ? "category-selected" : ""}`}>
+              <div className="category-row">
+                <button className={`category-item ${categoryFilter === category ? "active" : ""}`} onClick={() => { setCategoryFilter(category); setExpandedChatCategories(current => ({ ...current, [category]: current[category] === false })); }} aria-expanded={expanded}>
+                  <span className={`category-dot dot-${index % 4}`} />{category}<em>{categoryChats.length}</em>
                 </button>
-                <button className="chat-rename" title={`重命名对话 ${chat.title}`} onClick={() => renameChat(chat)}>✎</button>
-                <button className="chat-delete" title={`永久删除对话 ${chat.title}`} onClick={() => deleteChat(chat)}>×</button>
-                <select aria-label="移动到分类" value={chat.category || "未分类"} onChange={(e) => chooseCategory(chat, e.target.value)}>
-                  {knownCategories.map((item) => <option key={item}>{item}</option>)}
-                </select>
+                {!['Project', "未分类", "Uncategorised"].includes(category) && <details className="category-actions-menu" onClick={event => event.stopPropagation()}>
+                  <summary title={`分类操作：${category}`} onKeyDown={event => event.stopPropagation()}>···</summary>
+                  <div className="category-actions-popover">
+                    <button onClick={() => renameCategory(category)}>重命名</button>
+                    <button className="danger" onClick={() => deleteCategory(category)}>删除分类</button>
+                  </div>
+                </details>}
               </div>
-            ))}
-            {!visibleChats.length && <div className="empty-small">这里还没有对话</div>}
-          </div>
+              {expanded && <div className="category-tree-children">
+                {projectGroups.map(project => {
+                  const projectExpanded = expandedChatProjects[project.id] !== false;
+                  return <div className="project-tree-node" key={project.id}>
+                    <button className="project-tree-label" aria-expanded={projectExpanded} onClick={() => { setCategoryFilter("Project"); setExpandedChatProjects(current => ({ ...current, [project.id]: current[project.id] === false })); }}>
+                      <span className="project-tree-caret">{projectExpanded ? "⌄" : "›"}</span><span className="project-tree-icon">▰</span><span className="project-tree-name">{project.name}</span><em>{project.chats.length}</em>
+                    </button>
+                    {projectExpanded && <div className="project-tree-chats">
+                      {project.chats.map(chat => <div key={chat.id} role="button" tabIndex={0} className={`chat-entry tree-chat-entry ${chat.id === activeChatId ? "selected" : ""}`} onClick={() => setActiveChatId(chat.id)} onKeyDown={event => { if (event.key === "Enter" || event.key === " ") { event.preventDefault(); setActiveChatId(chat.id); } }} title={chat.title}>
+                        <span className="chat-bullet">•</span><span className="chat-title">{chat.is_pinned ? "◆ " : ""}{chat.title}</span>
+                        <details className="chat-more-menu" onClick={event => event.stopPropagation()}><summary title="More actions" onKeyDown={event => event.stopPropagation()}>···</summary><div className="chat-more-popover">
+                          <button onClick={event => { event.stopPropagation(); toggleChatPin(chat); }}>{chat.is_pinned ? "Unpin" : "Pin"}</button>
+                          <button onClick={event => { event.stopPropagation(); renameChat(chat); }}>Rename</button>
+                          <button onClick={event => { event.stopPropagation(); deleteChat(chat); }}>Delete</button>
+                          <label className="chat-move-label">Move to Project<select value="" onChange={event => { event.stopPropagation(); moveChatToProject(chat, event.target.value); }}><option value="">Select Project…</option>{chatProjects.map(project => <option key={project.id} value={project.id}>{project.name}</option>)}</select></label>
+                          <button onClick={event => { event.stopPropagation(); removeChatFromProject(chat); }}>Unlink from Project</button>
+                        </div></details>
+                      </div>)}
+                    </div>}
+                  </div>;
+                })}
+                {independentChats.map(chat => <div key={chat.id} role="button" tabIndex={0} className={`chat-entry tree-chat-entry ${chat.id === activeChatId ? "selected" : ""}`} onClick={() => setActiveChatId(chat.id)} onKeyDown={event => { if (event.key === "Enter" || event.key === " ") { event.preventDefault(); setActiveChatId(chat.id); } }} title={chat.title}>
+                  <span className="chat-bullet">•</span><span className="chat-title">{chat.is_pinned ? "◆ " : ""}{chat.title}</span>
+                  <details className="chat-more-menu" onClick={event => event.stopPropagation()}><summary title="More actions" onKeyDown={event => event.stopPropagation()}>···</summary><div className="chat-more-popover">
+                    <button onClick={event => { event.stopPropagation(); toggleChatPin(chat); }}>{chat.is_pinned ? "Unpin" : "Pin"}</button>
+                    <button onClick={event => { event.stopPropagation(); renameChat(chat); }}>Rename</button>
+                    <button onClick={event => { event.stopPropagation(); deleteChat(chat); }}>Delete</button>
+                    <label className="chat-move-label">Move to category<select value={chat.category || "未分类"} onChange={event => { event.stopPropagation(); chooseCategory(chat, event.target.value); }}>{knownCategories.filter(item => item !== "Project").map(item => <option key={item}>{item}</option>)}</select></label>
+                    <label className="chat-move-label">Move to Project<select value="" onChange={event => { event.stopPropagation(); moveChatToProject(chat, event.target.value); }}><option value="">Select Project…</option>{chatProjects.map(project => <option key={project.id} value={project.id}>{project.name}</option>)}</select></label>
+                  </div></details>
+                </div>)}
+                {!categoryChats.length && <div className="empty-small">这里还没有对话</div>}
+              </div>}
+            </div>;
+          })}
         </section>
 
         <div className="sidebar-bottom"><div className="user-row"><div className="user-avatar">LA</div><div><strong>本机用户</strong><small>聊天记录保存在本地</small></div><span className="more">···</span></div></div>
       </aside>}
 
       <main className="main-panel">
-        <header className="topbar"><div className="breadcrumbs"><span>Local Agent</span><b>/</b><strong>{activeSection === "dashboard" ? "Projects" : activeSection === "chat" ? (activeChat?.project_id ? `Project · ${activeChat.project_name || activeChat.project_id}` : (activeChat?.category || "Chat & Inquiry")) : activeSection === "workspace" ? "Workspace" : activeSection === "agents" ? "Agent Management" : activeSection === "tools" ? "Tool Management" : activeSection === "capabilities" ? "System Capabilities" : "Settings"}</strong></div><div className="top-actions"><span className="connection"><i /> Ollama local</span>{activeSection === "chat" && <><button className="quiet-button" onClick={() => { setShowContext((show) => !show); }}>Context {Number(currentRequestEstimate || 0).toLocaleString()} / {Number(contextBudgetDisplay || 0).toLocaleString()} <span className="context-count">{contextFiles.length + recentMessages.length}</span></button></>}</div></header>
+        <header className="topbar"><div className="breadcrumbs"><span>Local Agent</span><b>/</b>{activeSection === "dashboard" && projectBreadcrumb ? <><button className="breadcrumb-link" onClick={() => { setProjectBreadcrumb(null); setProjectBackSignal(value => value + 1); }}>Projects</button><b>/</b><strong className="breadcrumb-current-project">{projectBreadcrumb.name}</strong></> : <strong>{activeSection === "dashboard" ? "Projects" : activeSection === "chat" ? (activeChat?.project_id ? `Project · ${activeChat.project_name || activeChat.project_id}` : (activeChat?.category || "Chat & Inquiry")) : activeSection === "workspace" ? "Workspace" : activeSection === "agents" ? "Agent Management" : activeSection === "tools" ? "Tool Management" : activeSection === "capabilities" ? "System Capabilities" : "Settings"}</strong>}</div><div className="top-actions">{activeSection === "dashboard" && projectBreadcrumb?.status && <span className={`status-pill status-${projectBreadcrumb.status} topbar-project-status`}>{projectStatusLabel(projectBreadcrumb.status)}</span>}<span className="connection"><i /> Ollama local</span>{activeSection === "chat" && <><label className="chat-project-context-picker" title="为当前 Chat 选择项目上下文"><span>Project</span><select aria-label="当前 Chat 项目上下文" value={activeChat?.project_id || ""} onFocus={() => request("/v1/projects").then(data => setChatProjects(Array.isArray(data) ? data : [])).catch(err => setError(`无法加载项目列表：${err.message}`))} onChange={event => bindActiveChatToProject(event.target.value || null)}><option value="">Global Chat</option>{chatProjects.map(project => <option key={project.id} value={project.id}>{project.name}</option>)}</select></label><button className="quiet-button" onClick={() => { setShowContext((show) => !show); }}>Context {Number(currentRequestEstimate || 0).toLocaleString()} / {Number(contextBudgetDisplay || 0).toLocaleString()} <span className="context-count">{contextFiles.length + recentMessages.length}</span></button></>}</div></header>
 
-        {activeSection === "dashboard" ? <Dashboard onOpenProjectChat={openProjectConversation} /> : activeSection === "workspace" ? <WorkspacePage files={files} workspace={workspace} renderTree={renderTree} onUpload={() => fileInputRef.current?.click()} onCreateFolder={() => addFolder("")} /> : activeSection === "agents" ? <AgentManagementPage models={models} modelsLoading={modelsLoading} modelsError={modelsError} onRefreshModels={refreshModels} /> : activeSection === "tools" ? <ToolManagementPage /> : activeSection === "capabilities" ? <CapabilitiesPage /> : activeSection === "settings" ? <SettingsPage models={models} modelsLoading={modelsLoading} modelsError={modelsError} onRefreshModels={refreshModels} projectSettings={projectSettings} projectPathDraft={projectPathDraft} setProjectPathDraft={setProjectPathDraft} updateProjectSettings={updateProjectSettings} searchReady={searchReady} /> : <>
+        {activeSection === "dashboard" ? <Dashboard onChatsChanged={async (chatId) => { await refreshChats(chatId); setCategoryFilter("Project"); }} onProjectSelection={setProjectBreadcrumb} projectBackSignal={projectBackSignal} /> : activeSection === "workspace" ? <WorkspacePage files={files} workspace={workspace} renderTree={renderTree} onUpload={() => fileInputRef.current?.click()} onCreateFolder={() => addFolder("")} /> : activeSection === "agents" ? <AgentManagementPage models={models} modelsLoading={modelsLoading} modelsError={modelsError} onRefreshModels={refreshModels} /> : activeSection === "tools" ? <ToolManagementPage /> : activeSection === "capabilities" ? <CapabilitiesPage /> : activeSection === "settings" ? <SettingsPage models={models} modelsLoading={modelsLoading} modelsError={modelsError} onRefreshModels={refreshModels} projectSettings={projectSettings} projectPathDraft={projectPathDraft} setProjectPathDraft={setProjectPathDraft} updateProjectSettings={updateProjectSettings} searchReady={searchReady} /> : <>
 
 
         {showContext && <div className="context-panel">
@@ -634,7 +757,8 @@ function App() {
           <div className="context-category-list">
             <div className="context-category-row"><span><i className="context-category-dot system-dot" />System Context</span><strong>{activeChat?.last_context_report?.context_categories?.system_context_tokens?.toLocaleString?.() ?? "—"} tokens</strong></div>
             <div className="context-category-row"><span><i className="context-category-dot project-dot" />Project Context</span><strong>{activeChat?.last_context_report?.context_categories?.project_context_tokens?.toLocaleString?.() ?? "—"} tokens</strong></div>
-            <div className="context-category-row"><span><i className="context-category-dot dynamic-dot" />Dynamic Context</span><strong>{activeChat?.last_context_report?.context_categories?.dynamic_context_tokens?.toLocaleString?.() ?? "—"} Tokens</strong></div>
+            <div className="context-category-row"><span><i className="context-category-dot dynamic-dot" />Current Chat Context</span><strong>{activeChat?.last_context_report?.context_categories?.current_chat_context_tokens?.toLocaleString?.() ?? activeChat?.last_context_report?.context_categories?.dynamic_context_tokens?.toLocaleString?.() ?? "—"} tokens</strong></div>
+            <div className="context-category-row"><span><i className="context-category-dot retrieved-dot" />Retrieved Context (other Chats)</span><strong>{activeChat?.last_context_report?.context_categories?.retrieved_context_tokens?.toLocaleString?.() ?? "0"} tokens</strong></div>
           </div>
           <div className="context-grid">
             <div><label>Chat Messages</label><span>{activeChat?.messages?.length || 0}</span></div>
@@ -700,17 +824,45 @@ function projectStatusLabel(status) {
 function taskStatusLabel(status) {
   return ({ not_started: "Not Started", in_progress: "In Progress", blocked: "Blocked", under_review: "Under Review", rework_required: "Rework Required", completed: "Completed", cancelled: "Cancelled" })[status] || status || "Unknown";
 }
-function Dashboard({ onOpenProjectChat }) {
+function Dashboard({ onChatsChanged, onProjectSelection, projectBackSignal }) {
   const [projects, setProjects] = useState([]);
   const [projectPrompt, setProjectPrompt] = useState(null);
   const [promptDraft, setPromptDraft] = useState("");
   const [promptLoading, setPromptLoading] = useState(false);
   const [promptSaving, setPromptSaving] = useState(false);
+  const [projectKnowledge, setProjectKnowledge] = useState([]);
+  const [knowledgeTitle, setKnowledgeTitle] = useState("");
+  const [knowledgeContent, setKnowledgeContent] = useState("");
+  const [knowledgeType, setKnowledgeType] = useState("technical");
+  const [promptVersions, setPromptVersions] = useState([]);
+  const [selectedPromptVersion, setSelectedPromptVersion] = useState(null);
+  const [promptModalContent, setPromptModalContent] = useState("");
+  const [promptModalLoading, setPromptModalLoading] = useState(false);
+  const [promptModalSaving, setPromptModalSaving] = useState(false);
   const [selectedProjectId, setSelectedProjectId] = useState(null);
   const [projectDetail, setProjectDetail] = useState(null);
   const [projectTasks, setProjectTasks] = useState([]);
+  const [projectChats, setProjectChats] = useState([]);
+  const [lastOpenedChatId, setLastOpenedChatId] = useState(null);
+  const [selectedProjectChat, setSelectedProjectChat] = useState(null);
+  const [projectChatDraft, setProjectChatDraft] = useState("");
+  const [projectChatBusy, setProjectChatBusy] = useState(false);
+  const [showProjectContext, setShowProjectContext] = useState(false);
+  const [projectContextConfig, setProjectContextConfig] = useState(null);
+  const [projectCompacting, setProjectCompacting] = useState(false);
+  const [projectCompactionResult, setProjectCompactionResult] = useState(null);
+  const projectChatMessagesRef = useRef(null);
+  const projectChatSelectionRequestRef = useRef(0);
+  const [workspaceTab, setWorkspaceTab] = useState("workspace");
   const [teamPlan, setTeamPlan] = useState(null);
   const [teamPlanBusy, setTeamPlanBusy] = useState(false);
+  const [projectTeam, setProjectTeam] = useState(null);
+  const [taskPlanAnalysis, setTaskPlanAnalysis] = useState(null);
+  const [taskPlanVersions, setTaskPlanVersions] = useState([]);
+  const [selectedTaskPlanVersion, setSelectedTaskPlanVersion] = useState(null);
+  const [taskPlanVersionLoading, setTaskPlanVersionLoading] = useState(false);
+  const [taskPlanBusy, setTaskPlanBusy] = useState(false);
+  const [teamFormationBusy, setTeamFormationBusy] = useState(false);
   const [capabilityGaps, setCapabilityGaps] = useState([]);
   const [search, setSearch] = useState("");
   const [statusFilter, setStatusFilter] = useState("all");
@@ -724,28 +876,240 @@ function Dashboard({ onOpenProjectChat }) {
       const data = await request("/v1/projects");
       setProjects(Array.isArray(data) ? data : []);
       if (selectedProjectId && !data.some((p) => p.id === selectedProjectId)) {
-        setSelectedProjectId(null); setProjectDetail(null); setProjectTasks([]);
+        setSelectedProjectId(null); setProjectDetail(null); setProjectTasks([]); setSelectedProjectChat(null);
       }
     } catch (err) { setError(`无法读取项目列表：${err.message}`); }
     finally { setLoading(false); }
   }, [selectedProjectId]);
   useEffect(() => { loadProjects(); }, [loadProjects]);
+  useEffect(() => {
+    if (!projectBackSignal) return;
+    setSelectedProjectId(null); setProjectDetail(null); setProjectTasks([]); setSelectedProjectChat(null); setTaskPlanVersions([]); setSelectedTaskPlanVersion(null);
+  }, [projectBackSignal]);
+  useEffect(() => {
+    if (selectedProjectId && projectDetail?.name) onProjectSelection?.({ id: selectedProjectId, name: projectDetail.name, status: projectDetail.status });
+    else onProjectSelection?.(null);
+  }, [selectedProjectId, projectDetail?.name, projectDetail?.status, onProjectSelection]);
+  useEffect(() => {
+    request("/ollama-runtime-config").then(setProjectContextConfig).catch(() => setProjectContextConfig(null));
+  }, []);
+
+  const projectContextBudget = Number(projectContextConfig?.config?.application_budget_tokens || 28672);
+  const projectContextReport = selectedProjectChat?.last_context_report || null;
+  const projectContextCategories = projectContextReport?.context_categories || {};
+  const projectContextCategoryEstimate = [
+    projectContextCategories.system_context_tokens,
+    projectContextCategories.project_context_tokens,
+    projectContextCategories.current_chat_context_tokens ?? projectContextCategories.dynamic_context_tokens,
+    projectContextCategories.retrieved_context_tokens,
+  ].reduce((total, value) => total + Math.max(0, Number(value) || 0), 0);
+  const projectContextEstimate = Number(projectContextReport?.estimated_request_tokens) > 0
+    ? Number(projectContextReport.estimated_request_tokens)
+    : projectContextCategoryEstimate;
+  const projectDraftTokensEstimate = projectChatDraft ? Math.max(1, Math.ceil(projectChatDraft.length / 2.6)) : 0;
+  const projectProjectedContextTokens = projectContextEstimate + projectDraftTokensEstimate;
+  const projectProjectedContextPercent = Math.min(100, Math.round(projectProjectedContextTokens / Math.max(1, projectContextBudget) * 100));
+
+  useEffect(() => {
+    const area = projectChatMessagesRef.current;
+    if (area) area.scrollTo({ top: area.scrollHeight, behavior: "smooth" });
+  }, [selectedProjectChat?.id, selectedProjectChat?.messages?.length, projectChatBusy]);
 
   async function openProject(id) {
+    projectChatSelectionRequestRef.current += 1;
     setSelectedProjectId(id); setDetailLoading(true); setPromptLoading(true); setProjectPrompt(null); setPromptDraft(""); setError("");
     try {
-      const [detail, tasks] = await Promise.all([request(`/v1/projects/${id}`), request(`/v1/projects/${id}/tasks`)]);
+      const [detail, tasks, chatWorkspace] = await Promise.all([
+        request(`/v1/projects/${id}`), request(`/v1/projects/${id}/tasks`), request(`/v1/projects/${id}/chats`)
+      ]);
       setProjectDetail(detail); setProjectTasks(Array.isArray(tasks) ? tasks : []);
+      try {
+        const [analysis, versions] = await Promise.all([request(`/v1/projects/${id}/task-plan/analysis`), request(`/v1/projects/${id}/task-plan/versions`)]);
+        setTaskPlanAnalysis(analysis); setTaskPlanVersions(Array.isArray(versions) ? versions : []);
+      } catch { setTaskPlanAnalysis(null); setTaskPlanVersions([]); }
+      setProjectChats(chatWorkspace.chats || []); setLastOpenedChatId(chatWorkspace.last_opened_chat_id || null);
+      setSelectedProjectChat(null); setProjectChatDraft("");
+      setWorkspaceTab("workspace");
+      const preferredChatId = chatWorkspace.last_opened_chat_id || chatWorkspace.chats?.[0]?.id;
+      if (preferredChatId) await selectProjectChat(preferredChatId, id);
       try { const plan = await request(`/v1/projects/${id}/team-plan`); setTeamPlan(plan); }
       catch { setTeamPlan(null); }
+      try { const team = await request(`/v1/projects/${id}/team`); setProjectTeam(team); }
+      catch { setProjectTeam(null); }
       try { const gaps = await request(`/v1/capability-requests?project_id=${encodeURIComponent(id)}`); setCapabilityGaps(Array.isArray(gaps) ? gaps : []); }
       catch { setCapabilityGaps([]); }
       await request(`/v1/projects/${id}/prompt/initialize`, { method: "POST" });
-      const prompt = await request(`/v1/projects/${id}/prompt`);
+      const [prompt, knowledge, promptHistory] = await Promise.all([
+        request(`/v1/projects/${id}/prompt`),
+        request(`/v1/projects/${id}/knowledge?status=all`),
+        request(`/v1/projects/${id}/prompt/versions`),
+      ]);
       setProjectPrompt(prompt);
       setPromptDraft(prompt.content || "");
+      setProjectKnowledge(Array.isArray(knowledge) ? knowledge : []);
+      setPromptVersions(Array.isArray(promptHistory) ? promptHistory : []);
     } catch (err) { setError(`无法读取项目详情：${err.message}`); setProjectDetail(null); setProjectTasks([]); }
     finally { setDetailLoading(false); setPromptLoading(false); }
+  }
+
+  async function refreshProjectChats(projectId = selectedProjectId) {
+    if (!projectId) return;
+    const data = await request(`/v1/projects/${projectId}/chats`);
+    setProjectChats(data.chats || []);
+    setLastOpenedChatId(data.last_opened_chat_id || null);
+  }
+
+  async function selectProjectChat(chatId, projectId = selectedProjectId) {
+    if (!chatId || !projectId) return;
+    const requestSequence = ++projectChatSelectionRequestRef.current;
+    // Give immediate visual feedback and avoid blocking the click on a full-chat-list fetch.
+    const listItem = projectChats.find(item => item.id === chatId);
+    setSelectedProjectChat(current => current?.id === chatId ? current : {
+      ...(listItem || {}), id: chatId, messages: [], loading: true
+    });
+    setLastOpenedChatId(chatId);
+    setError("");
+    try {
+      const chat = await request(`/v1/projects/${projectId}/chats/${chatId}`);
+      if (requestSequence !== projectChatSelectionRequestRef.current) return;
+      setSelectedProjectChat({ ...chat, loading: false });
+      // Persist the selection without delaying the chat content becoming usable.
+      request(`/v1/projects/${projectId}/last-opened-chat`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ chat_id: chatId })
+      }).catch(err => setError(`无法保存最近打开的 Chat：${err.message}`));
+    } catch (err) {
+      if (requestSequence === projectChatSelectionRequestRef.current) {
+        setSelectedProjectChat(current => current?.id === chatId ? { ...current, loading: false } : current);
+        setError(`无法打开 Chat：${err.message}`);
+      }
+    }
+  }
+
+  async function createProjectChat() {
+    if (!selectedProjectId) return;
+    try {
+      const chat = await request("/chats", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ category: "Project", project_id: selectedProjectId }),
+      });
+      await refreshProjectChats();
+      await onChatsChanged?.(chat.id);
+      await selectProjectChat(chat.id);
+    } catch (err) { setError(`无法创建 Chat：${err.message}`); }
+  }
+
+  async function executeProjectChatAction(action) {
+    if (!selectedProjectChat || projectChatBusy) return;
+    if (action.type === "proposal.formal_approve") {
+      const confirmed = window.confirm(`Confirm formal approval and Project creation?\n\n${action.proposal_title || action.proposal_id}\nProposal ID: ${action.proposal_id}\n\nExecution will not be authorised by this approval.`);
+      if (!confirmed) return;
+    }
+    setProjectChatBusy(true);
+    try {
+      const result = await request(`/chats/${selectedProjectChat.id}/actions`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ action: action.type, proposal_id: action.proposal_id, snapshot_hash: action.snapshot_hash || null }) });
+      setSelectedProjectChat(result.chat);
+      await refreshProjectChats();
+    } catch (err) { setError(`Action failed: ${err.message}`); }
+    finally { setProjectChatBusy(false); }
+  }
+
+  async function sendProjectChatMessage(event) {
+    event?.preventDefault();
+    if (!selectedProjectChat || !projectChatDraft.trim() || projectChatBusy) return;
+    const content = projectChatDraft.trim();
+    setProjectChatDraft(""); setProjectChatBusy(true); setError("");
+    const optimistic = { role: "user", content, created_at: new Date().toISOString(), pending: true };
+    setSelectedProjectChat(current => ({ ...current, messages: [...(current?.messages || []), optimistic] }));
+    try {
+      const requestId = globalThis.crypto?.randomUUID?.() || `turn-${Date.now()}`;
+      const data = await request(`/chats/${selectedProjectChat.id}/messages`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ content, context_files: [], request_id: requestId }) });
+      setSelectedProjectChat(data.chat);
+      await refreshProjectChats();
+    } catch (err) {
+      setError(`消息发送失败：${err.message}`);
+      setSelectedProjectChat(current => ({ ...current, messages: (current?.messages || []).map(item => item.pending ? { ...item, pending: false, failed: true } : item) }));
+    } finally { setProjectChatBusy(false); }
+  }
+
+  async function renameProjectChat(chat) {
+    const title = window.prompt("Rename project chat:", chat.title);
+    if (!title?.trim() || title.trim() === chat.title) return;
+    try {
+      await request(`/chats/${chat.id}`, { method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ title: title.trim() }) });
+      if (selectedProjectChat?.id === chat.id) setSelectedProjectChat(current => ({ ...current, title: title.trim() }));
+      await refreshProjectChats();
+      await onChatsChanged?.(chat.id);
+    } catch (err) { setError(err.message); }
+  }
+
+  async function toggleProjectChatPin(chat) {
+    try {
+      await request(`/chats/${chat.id}`, { method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ is_pinned: !chat.is_pinned }) });
+      await refreshProjectChats();
+      await onChatsChanged?.(chat.id);
+    } catch (err) { setError(err.message); }
+  }
+
+  async function deleteProjectChat(chat) {
+    if (!window.confirm(`Delete project chat “${chat.title}” and its message history? This cannot be undone.`)) return;
+    try {
+      await request(`/chats/${chat.id}`, { method: "DELETE" });
+      if (selectedProjectChat?.id === chat.id) { setSelectedProjectChat(null); setLastOpenedChatId(null); await request(`/v1/projects/${selectedProjectId}/last-opened-chat`, { method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ chat_id: null }) }); }
+      await refreshProjectChats();
+      await onChatsChanged?.(null);
+    } catch (err) { setError(err.message); }
+  }
+
+  async function compactProjectChat() {
+    if (!selectedProjectChat?.id || projectCompacting) return;
+    setProjectCompacting(true);
+    setProjectCompactionResult(null);
+    try {
+      const result = await request(`/chats/${selectedProjectChat.id}/compact`, { method: "POST" });
+      setProjectCompactionResult(result);
+      await refreshProjectChats();
+      await selectProjectChat(selectedProjectChat.id);
+      await onChatsChanged?.(selectedProjectChat.id);
+    } catch (err) { setError(`Context compaction failed: ${err.message}`); }
+    finally { setProjectCompacting(false); }
+  }
+
+  async function refreshTaskPlan() {
+    if (!selectedProjectId) return;
+    const [analysis, versions] = await Promise.all([request(`/v1/projects/${selectedProjectId}/task-plan/analysis`), request(`/v1/projects/${selectedProjectId}/task-plan/versions`)]);
+    setTaskPlanAnalysis(analysis); setTaskPlanVersions(Array.isArray(versions) ? versions : []);
+  }
+
+  async function saveTaskPlanVersion() {
+    if (!selectedProjectId || !projectTasks.length) return;
+    setTaskPlanBusy(true); setError("");
+    try {
+      await request(`/v1/projects/${selectedProjectId}/task-plan/versions`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ change_summary: "Task Plan submitted for Product Owner review", status: "pending_approval" }) });
+      await refreshTaskPlan();
+    } catch (err) { setError(`无法提交 Task Plan：${err.message}`); }
+    finally { setTaskPlanBusy(false); }
+  }
+
+  async function viewTaskPlanVersion(versionId) {
+    if (!selectedProjectId) return;
+    setTaskPlanVersionLoading(true);
+    try {
+      const version = await request(`/v1/projects/${selectedProjectId}/task-plan/versions/${versionId}`);
+      setSelectedTaskPlanVersion(version);
+    } catch (err) { setError(`无法读取 Task Plan 历史版本：${err.message}`); }
+    finally { setTaskPlanVersionLoading(false); }
+  }
+
+  async function approveTaskPlanVersion(versionId) {
+    setTaskPlanBusy(true); setError("");
+    try {
+      await request(`/v1/projects/${selectedProjectId}/task-plan/versions/${versionId}/approve`, { method: "POST" });
+      await refreshTaskPlan();
+    } catch (err) { setError(`无法批准 Task Plan：${err.message}`); }
+    finally { setTaskPlanBusy(false); }
   }
 
   async function generateTeamPlan() {
@@ -773,29 +1137,122 @@ function Dashboard({ onOpenProjectChat }) {
     catch (err) { setError(`无法批准团队方案：${err.message}`); }
   }
 
-  async function saveProjectPrompt() {
-    if (!selectedProjectId || !promptDraft.trim()) return;
-    setPromptSaving(true); setError("");
+  async function formProjectTeam() {
+    if (!selectedProjectId || teamPlan?.status !== "owner_approved") return;
+    setTeamFormationBusy(true); setError("");
+    try {
+      const team = await request(`/v1/projects/${selectedProjectId}/team`, {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ name: `${projectDetail?.name || "Project"} Team`, source_team_plan_id: teamPlan.team_plan_id }),
+      });
+      const candidates = new Map();
+      (teamPlan.workstreams || []).forEach(stream => (stream.candidate_agents || []).forEach(agent => {
+        if (agent.agent_id && agent.status === "ready") candidates.set(agent.agent_id, agent);
+      }));
+      const existingAgentIds = new Set((projectTeam?.members || []).filter(member => member.status === "active").map(member => member.agent_id));
+      for (const agent of candidates.values()) {
+        if (existingAgentIds.has(agent.agent_id)) continue;
+        try {
+          await request(`/v1/projects/${selectedProjectId}/team/members`, {
+            method: "POST", headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ agent_id: agent.agent_id, role: "specialist", responsibilities: "Selected from the approved Team Plan", selection_rationale: `Approved Team Plan v${teamPlan.version}` }),
+          });
+        } catch (err) {
+          if (!String(err.message || "").toLowerCase().includes("already")) throw err;
+        }
+      }
+      const persisted = await request(`/v1/projects/${selectedProjectId}/team`);
+      setProjectTeam(persisted);
+      setNotice(`Team persisted: ${persisted.members?.length || 0} active members.`);
+    } catch (err) { setError(`无法组建项目团队：${err.message}`); }
+    finally { setTeamFormationBusy(false); }
+  }
+
+  async function openPromptVersion(version) {
+    if (!selectedProjectId) return;
+    setPromptModalLoading(true);
+    setSelectedPromptVersion({ version, status: "loading" });
+    try {
+      const record = await request(`/v1/projects/${selectedProjectId}/prompt/versions/${version}`);
+      const meta = promptVersions.find(item => Number(item.version) === Number(version)) || {};
+      setSelectedPromptVersion({ ...meta, ...record, version: Number(version) });
+      setPromptModalContent(record.content || "");
+    } catch (err) {
+      setSelectedPromptVersion(null);
+      setError(`无法读取 Project Prompt v${version}：${err.message}`);
+    } finally { setPromptModalLoading(false); }
+  }
+
+  async function savePromptModalVersion() {
+    if (!selectedProjectId || !promptModalContent.trim()) return;
+    setPromptModalSaving(true); setError("");
     try {
       const updated = await request(`/v1/projects/${selectedProjectId}/prompt`, {
-        method: "PATCH",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ content: promptDraft, change_summary: "Updated from Project Prompt editor." }),
+        method: "PATCH", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ content: promptModalContent, change_summary: `Edited from version ${selectedPromptVersion?.version || "current"} in Project Prompt version dialog.` }),
       });
       setProjectPrompt(updated);
       setPromptDraft(updated.content || "");
+      const versions = await request(`/v1/projects/${selectedProjectId}/prompt/versions`);
+      setPromptVersions(Array.isArray(versions) ? versions : []);
+      setSelectedPromptVersion({ version: updated.version, status: "pending_review", change_summary: "New candidate version created from the version dialog.", content: updated.content });
+      setPromptModalContent(updated.content || "");
     } catch (err) { setError(`无法保存 Project Prompt：${err.message}`); }
-    finally { setPromptSaving(false); }
+    finally { setPromptModalSaving(false); }
   }
 
-  async function activateProjectPrompt() {
+  async function activateProjectPrompt(version = null) {
     if (!selectedProjectId) return;
-    const confirmed = window.confirm("确认将当前 Project Prompt 设为 Active？此版本将作为该项目所有 Agent 的 P4 指令。");
+    const targetVersion = Number(version || projectPrompt?.version || 0);
+    if (!targetVersion) return;
+    const isSwitching = Number(targetVersion) !== Number(projectPrompt?.version);
+    const confirmed = window.confirm(
+      isSwitching
+        ? `确认将 P4 Active 版本切换为 v${targetVersion}？当前 Active 版本将自动标记为 Superseded，所有 Agent 将统一使用 v${targetVersion}。`
+        : `确认将 Project Prompt v${targetVersion} 设为 Active？激活后，该版本将作为该项目所有 Agent 的 P4 指令。`
+    );
     if (!confirmed) return;
     try {
-      const updated = await request(`/v1/projects/${selectedProjectId}/prompt/activate`, { method: "POST" });
+      const updated = await request(`/v1/projects/${selectedProjectId}/prompt/versions/${targetVersion}/activate`, { method: "POST" });
       setProjectPrompt(updated);
+      setPromptDraft(updated.content || "");
+      const versions = await request(`/v1/projects/${selectedProjectId}/prompt/versions`);
+      setPromptVersions(Array.isArray(versions) ? versions : []);
+      if (selectedPromptVersion) {
+        const selectedMeta = (Array.isArray(versions) ? versions : []).find(item => Number(item.version) === Number(selectedPromptVersion.version)) || {};
+        setSelectedPromptVersion(current => ({ ...current, ...selectedMeta, content: undefined }));
+        const record = await request(`/v1/projects/${selectedProjectId}/prompt/versions/${selectedPromptVersion.version}`);
+        setPromptModalContent(record.content || "");
+      }
     } catch (err) { setError(`无法激活 Project Prompt：${err.message}`); }
+  }
+
+  async function addProjectKnowledge() {
+    if (!selectedProjectId || !knowledgeTitle.trim() || !knowledgeContent.trim()) return;
+    try {
+      const item = await request(`/v1/projects/${selectedProjectId}/knowledge`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ knowledge_type: knowledgeType, title: knowledgeTitle, content: knowledgeContent, source_chat_id: selectedProjectChat?.id || null, status: "active" }) });
+      setProjectKnowledge(current => [item, ...current]); setKnowledgeTitle(""); setKnowledgeContent("");
+    } catch (err) { setError(`无法保存 Project Knowledge：${err.message}`); }
+  }
+
+  async function archiveProjectKnowledge(id) {
+    try { await request(`/v1/projects/${selectedProjectId}/knowledge/${id}`, { method: "DELETE" }); setProjectKnowledge(current => current.filter(item => item.id !== id)); }
+    catch (err) { setError(`无法归档 Project Knowledge：${err.message}`); }
+  }
+
+  async function approveProjectKnowledge(id) {
+    try {
+      const updated = await request(`/v1/projects/${selectedProjectId}/knowledge/${id}`, { method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ status: "active" }) });
+      setProjectKnowledge(current => current.map(item => item.id === id ? updated : item));
+    } catch (err) { setError(`无法确认 Project Knowledge：${err.message}`); }
+  }
+
+  async function createPromptRollback(version) {
+    try {
+      const candidate = await request(`/v1/projects/${selectedProjectId}/prompt/rollback/${version}`, { method: "POST" });
+      setProjectPrompt(candidate); setPromptDraft(candidate.content || "");
+      setPromptVersions(await request(`/v1/projects/${selectedProjectId}/prompt/versions`));
+    } catch (err) { setError(`无法创建回滚版本：${err.message}`); }
   }
 
   const filtered = projects.filter((p) => {
@@ -803,18 +1260,76 @@ function Dashboard({ onOpenProjectChat }) {
     return haystack.includes(search.trim().toLowerCase()) && (statusFilter === "all" || p.status === statusFilter);
   });
 
-  if (selectedProjectId) return <div className="dashboard-page">
-    <div className="page-heading project-detail-heading"><div><button className="back-link" onClick={() => { setSelectedProjectId(null); setProjectDetail(null); setProjectTasks([]); }}>← All Projects</button><div className="eyebrow">PROJECT DETAILS</div><h1>{projectDetail?.name || "Project Details"}</h1><p>查看项目目标、计划、任务分解和执行进度。</p></div>{projectDetail && <div className="page-actions"><span className={`status-pill status-${projectDetail.status}`}>{projectStatusLabel(projectDetail.status)}</span><button className="primary-action" onClick={() => onOpenProjectChat?.(projectDetail)}>Open Project Chat</button></div>}</div>
+  if (selectedProjectId) return <div className="dashboard-page project-detail-dashboard-page">
     {error && <div className="project-error">{error}</div>}
     {detailLoading ? <section className="project-empty">Loading project details…</section> : projectDetail && <>
-      <section className="project-detail-overview"><div className="detail-section-label">PROJECT OBJECTIVE</div><p className="project-objective">{projectDetail.objective || projectDetail.description || "No objective has been recorded."}</p>{projectDetail.description && projectDetail.objective && <p className="project-description">{projectDetail.description}</p>}
+      <section className={`project-workspace-panel ${workspaceTab === "workspace" ? "is-chat-tab" : "is-project-tab"}`}>
+        <div className="project-workspace-heading"><div><div className="detail-section-label">PROJECT WORKSPACE</div><div className="project-workspace-heading-subtitle">Project workspace</div></div>{workspaceTab === "workspace" && selectedProjectChat && <button type="button" className="quiet-button project-context-toggle" onClick={() => setShowProjectContext(value => !value)}>Chat Context {projectContextEstimate.toLocaleString()} / {projectContextBudget.toLocaleString()} <span className="context-count">{selectedProjectChat.messages?.length || 0}</span></button>}</div>
+        {showProjectContext && selectedProjectChat && <div className="context-panel project-context-panel">
+          <div className="context-panel-head"><div><strong>Context</strong><small>Current request context for this Project Chat.</small></div><button className="icon-button" onClick={() => setShowProjectContext(false)}>×</button></div>
+          <div className="context-usage-block">
+            <div className="context-usage-heading"><label>Estimated Input Budget</label><strong>{projectProjectedContextTokens.toLocaleString()} / {projectContextBudget.toLocaleString()} Tokens</strong></div>
+            <div className="context-progress-track"><div className={`context-progress-fill ${projectProjectedContextPercent >= 90 ? "is-warning" : ""}`} style={{ width: `${projectProjectedContextPercent}%` }} /></div>
+            <div className="context-progress-meta"><span>Estimated usage: {projectProjectedContextPercent}%</span><span>Remaining: {Math.max(0, projectContextBudget - projectProjectedContextTokens).toLocaleString()}</span></div>
+            <div className="context-draft-estimate">Draft input: ~{projectDraftTokensEstimate.toLocaleString()} tokens (estimate)</div>
+          </div>
+          <div className="context-category-list">
+            <div className="context-category-row"><span><i className="context-category-dot system-dot" />System Context</span><strong>{projectContextCategories.system_context_tokens?.toLocaleString?.() ?? "—"} tokens</strong></div>
+            <div className="context-category-row"><span><i className="context-category-dot project-dot" />Project Context</span><strong>{projectContextCategories.project_context_tokens?.toLocaleString?.() ?? "—"} tokens</strong></div>
+            <div className="context-category-row"><span><i className="context-category-dot dynamic-dot" />Current Chat Context</span><strong>{projectContextCategories.current_chat_context_tokens?.toLocaleString?.() ?? projectContextCategories.dynamic_context_tokens?.toLocaleString?.() ?? "—"} tokens</strong></div>
+            <div className="context-category-row"><span><i className="context-category-dot retrieved-dot" />Retrieved Context (other Chats)</span><strong>{projectContextCategories.retrieved_context_tokens?.toLocaleString?.() ?? "0"} tokens</strong></div>
+          </div>
+          <div className="context-grid">
+            <div><label>Chat Messages</label><span>{selectedProjectChat.messages?.length || 0}</span></div>
+            <div><label>Messages Sent</label><span>{projectContextReport?.messages_sent ?? "—"}</span></div>
+            <div><label>Chat Summary</label><span>{projectContextReport?.summary_included ? "Used" : "Not used"}</span></div>
+            <div><label>Cross-chat Memory</label><span>{projectContextReport?.cross_chat_context_included ? "Retrieved" : "Not retrieved"}</span></div>
+            <div><label>Estimated Input Tokens</label><span>{projectContextReport?.estimated_request_tokens?.toLocaleString?.() ?? "—"}</span></div>
+            <div><label>Actual Input Tokens</label><span>{projectContextReport?.actual_input_tokens?.toLocaleString?.() ?? "Not available"}</span></div>
+            <div><label>Actual Output Tokens</label><span>{projectContextReport?.actual_output_tokens?.toLocaleString?.() ?? "Not available"}</span></div>
+            <div><label>Application Budget</label><span>{projectContextBudget.toLocaleString()}</span></div>
+          </div>
+          <div className="context-compact-row"><div><strong>Compact to Minimum</strong><small>Summarize older messages and preserve the original chat history.</small></div><button className="primary-button compact-action" disabled={projectCompacting || !(selectedProjectChat.messages?.length)} onClick={compactProjectChat}>{projectCompacting ? "Compacting…" : "Compact to Minimum"}</button></div>
+          {projectCompactionResult && <div className="context-compact-result"><strong>{projectCompactionResult.status === "already_minimized" ? "Context is already at minimum" : projectCompactionResult.status === "no_savings" ? "No further token reduction" : `Compaction complete · Summary V${projectCompactionResult.summary_version}`}</strong><span>{Number(projectCompactionResult.tokens_before || 0).toLocaleString()} → {Number(projectCompactionResult.tokens_after || 0).toLocaleString()} estimated tokens</span></div>}
+        </div>}
+        <div className="project-workspace-tabs">{[["workspace","Workspace"],["overview","Overview"],["tasks","Tasks"],["team","Team"],["prompt","Project Prompt"],["knowledge","Knowledge"]].map(([key,label]) => <button key={key} className={workspaceTab === key ? "active" : ""} onClick={() => setWorkspaceTab(key)}>{label}</button>)}</div>
+        {["overview", "prompt", "knowledge"].includes(workspaceTab) && <div className="project-context-overview" aria-label="Project context overview">
+          <div className="project-context-overview-title"><div><strong>Project Context</strong><small>Project-level knowledge and instructions · not a Chat request budget</small></div><span>PROJECT LEVEL</span></div>
+          <div className="project-context-overview-metrics">
+            <div><span>Project Prompt (P4)</span><strong>{Math.ceil(((projectPrompt?.content || "").length || 0) / 4).toLocaleString()} <small>est. tokens</small></strong><em>{projectPrompt?.active_version ? `Active v${projectPrompt.active_version}` : projectPrompt?.version ? `Candidate v${projectPrompt.version} · ${projectPrompt.status || "review"}` : "No active prompt"}</em></div>
+            <div><span>Project Knowledge (P5)</span><strong>{Math.ceil(projectKnowledge.filter(item => item.status === "active").reduce((total, item) => total + (item.title || "").length + (item.content || "").length, 0) / 4).toLocaleString()} <small>est. tokens</small></strong><em>{projectKnowledge.filter(item => item.status === "active").length} active · {projectKnowledge.filter(item => item.status === "proposed").length} proposed items</em></div>
+            <div><span>Project Knowledge Records</span><strong>{projectKnowledge.length.toLocaleString()} <small>items</small></strong><em>Active, proposed and archived records</em></div>
+          </div>
+        </div>}
+        {workspaceTab === "workspace" && <div className="project-chat-workspace project-chat-workspace-live">
+          <aside className="project-chat-list"><div className="project-chat-list-header"><div className="project-chat-list-heading"><strong>Chat List</strong><span>{projectChats.length}</span></div><button type="button" className="project-chat-create-button" onClick={createProjectChat} title="Create a new chat in this Project">＋ New Chat</button></div>
+            {projectChats.length ? projectChats.map(chat => <div key={chat.id} role="button" tabIndex={0} className={`project-chat-list-item ${selectedProjectChat?.id === chat.id ? "current" : ""}`} onClick={() => selectProjectChat(chat.id)} onKeyDown={event => { if (event.key === "Enter" || event.key === " ") { event.preventDefault(); selectProjectChat(chat.id); } }}>
+              <div className="project-chat-open"><strong>{chat.is_pinned ? "◆ " : ""}{chat.title}</strong><small>{chat.message_count || 0} messages · {chat.updated_at ? new Date(chat.updated_at).toLocaleString() : "—"}</small></div>
+              <details className="project-chat-more-menu" onClick={event => event.stopPropagation()}><summary title="More actions" onKeyDown={event => event.stopPropagation()}>···</summary><div className="project-chat-more-popover">
+                <button onClick={event => { event.stopPropagation(); toggleProjectChatPin(chat); }}>{chat.is_pinned ? "Unpin" : "Pin"}</button>
+                <button onClick={event => { event.stopPropagation(); renameProjectChat(chat); }}>Rename</button>
+                <button className="danger" onClick={event => { event.stopPropagation(); deleteProjectChat(chat); }}>Delete</button>
+              </div></details>
+            </div>) : <div className="project-empty compact">No chats yet. Create a project chat to start.</div>}
+          </aside>
+          <section className="project-chat-window">
+            {!selectedProjectChat ? <div className="project-chat-preview"><div className="project-chat-preview-icon">▤</div><strong>{projectChats.length ? "Select a chat to continue" : "No project chats yet"}</strong><p>Choose a chat from the list, or use New Chat on the left to start a conversation in this Project.</p></div> : <>
+              <div className="project-chat-window-header"><div><strong>{selectedProjectChat.title}</strong><small>{selectedProjectChat.messages?.length || 0} messages · Project conversation</small></div></div>
+              <div className="project-chat-messages" ref={projectChatMessagesRef}>{selectedProjectChat.loading ? <div className="project-chat-loading">Loading conversation…</div> : (selectedProjectChat.messages || []).filter(item => item.role !== "tool" && !(item.role === "assistant" && item.tool_calls?.length)).map((item, index) => <div key={`${item.created_at || index}-${index}`} className={`project-chat-message ${item.role}`}><div className="project-chat-message-role">{item.role === "assistant" ? "Local Agent" : "You"}</div><div className="project-chat-message-content">{item.content}{item.pending && <small> · Sending…</small>}{item.failed && <small className="failed"> · Failed to send</small>}</div>{item.ui_confirmation?.kind === "proposal_confirmation" && <ProposalConfirmationCard confirmation={item.ui_confirmation} actions={item.ui_actions || []} busy={projectChatBusy} onAction={executeProjectChatAction} />}{!item.ui_confirmation && item.ui_actions?.length > 0 && <div className="chat-action-panel">{item.ui_actions.map((action, actionIndex) => <button key={`${action.type}-${actionIndex}`} className="chat-action-button" disabled={projectChatBusy} onClick={() => executeProjectChatAction(action)}>{action.label}</button>)}</div>}{item.artifacts?.length > 0 && <div className="chat-artifacts"><strong>Generated files</strong>{item.artifacts.map(artifact => <div className="chat-artifact" key={artifact.artifact_id}><div><b>{artifact.artifact_name}</b><small>{artifact.artifact_type?.toUpperCase()} · {Number(artifact.file_size || 0).toLocaleString()} bytes</small></div><a href={`http://127.0.0.1:8000${artifact.download_url}`} target="_blank" rel="noreferrer">Download</a></div>)}</div>}</div>)}{projectChatBusy && <div className="project-chat-typing">Main Agent is responding…</div>}</div>
+              <form className="project-chat-composer" onSubmit={sendProjectChatMessage}><textarea value={projectChatDraft} onChange={event => setProjectChatDraft(event.target.value)} onKeyDown={event => { if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) { event.preventDefault(); sendProjectChatMessage(); } }} placeholder="Message Main Agent about this Project…" rows={2} /><button type="submit" disabled={projectChatBusy || !projectChatDraft.trim()}>Send ↑</button></form>
+            </>}
+          </section>
+        </div>}
+      </section>
+      {workspaceTab === "overview" && <section className="project-detail-overview"><div className="detail-section-label">PROJECT OBJECTIVE</div><p className="project-objective">{projectDetail.objective || projectDetail.description || "No objective has been recorded."}</p>{projectDetail.description && projectDetail.objective && <p className="project-description">{projectDetail.description}</p>}
         <div className="project-detail-metrics"><div><span>Priority</span><strong>{projectDetail.priority || "—"}</strong></div><div><span>Tasks</span><strong>{projectDetail.task_count ?? projectTasks.length}</strong></div><div><span>Completed</span><strong>{projectDetail.completed_task_count ?? projectTasks.filter(t => t.status === "completed").length}</strong></div><div><span>Task Progress</span><strong>{projectDetail.task_progress ?? 0}%</strong></div></div>
         <div className="project-progress-track"><i style={{ width: `${Math.max(0, Math.min(100, projectDetail.task_progress || 0))}%` }} /></div>
         <div className="project-dates"><span>Baseline due <b>{projectDetail.baseline_due_date || "—"}</b></span><span>Current due <b>{projectDetail.current_due_date || "—"}</b></span><span>Forecast due <b>{projectDetail.forecast_due_date || "—"}</b></span></div>
-      </section>
-      <section className="project-task-section">
+      </section>}
+      {workspaceTab === "team" && <section className="project-task-section">
         <div className="section-title-row"><div><h2>Project Team</h2><p>Main Agent 的团队匹配建议与能力缺口；此阶段不会启动 Specialist 执行。</p></div><button className="primary-action" onClick={generateTeamPlan} disabled={teamPlanBusy}>{teamPlanBusy ? "Analysing…" : "Generate Team Plan"}</button></div>
-        {!teamPlan ? <div className="project-empty compact">尚未生成团队方案。Main Agent 将读取项目目标、Project Prompt、现有任务及 Agent / Capability / Tool / Model 配置，生成待审核的团队规划。</div> : <>
+        {projectTeam?.team && <div className="project-team-persisted"><div className="section-title-row"><div><h3>{projectTeam.team.name}</h3><p>正式团队记录 · {projectTeam.members?.filter(member => member.status === "active").length || 0} active members</p></div><span className={`status-pill status-${projectTeam.team.status}`}>{projectTeam.team.status}</span></div>{(projectTeam.members || []).map(member => <div className="project-team-member" key={member.id}><strong>{member.agent_name || member.agent_id}</strong><span>{member.role}</span><small>{member.responsibilities || member.selection_rationale}</small><em>{member.status}</em></div>)}</div>}
+        {!teamPlan ? <div className="project-empty compact">尚未生成团队方案。请先完成并批准 Task Plan；Main Agent 将基于已保存任务进行 Resource Analysis。</div> : <>
           <div className="project-prompt-meta">Plan v{teamPlan.version} · {teamPlan.status} · Source: {teamPlan.analysis_method} · Model: {teamPlan.model_used || "—"}</div>
           {teamPlan.project_summary && <p className="project-objective">{teamPlan.project_summary}</p>}
           <div className="project-task-table"><div className="project-task-row project-task-header"><span>Required Capability</span><span>Suggested Agent</span><span>Model</span><span>Status</span></div>{(teamPlan.matches || []).map(match => <div className="project-task-row" key={match.required_capability}><strong>{match.required_capability}</strong><span>{match.candidates?.[0]?.agent_name || "—"}</span><span>{match.candidates?.[0]?.model || "—"}</span><span><i className={`task-status-dot task-${match.candidates?.[0]?.status === "ready" ? "completed" : "blocked"}`} />{match.candidates?.[0]?.status || match.status || "needs_review"}</span></div>)}</div>
@@ -824,24 +1339,31 @@ function Dashboard({ onOpenProjectChat }) {
           {(teamPlan.assumptions || []).length > 0 && <><h3>Assumptions</h3><ul>{teamPlan.assumptions.map((item, index) => <li key={index}>{item}</li>)}</ul></>}
           {(teamPlan.questions_for_owner || []).length > 0 && <><h3>Questions for Product Owner</h3><ul>{teamPlan.questions_for_owner.map((item, index) => <li key={index}>{item}</li>)}</ul></>}
           <div className="page-actions"><button className="primary-action" onClick={approveTeamPlan} disabled={teamPlan.status === "owner_approved" || capabilityGaps.some(g => g.status !== "resolved")}>Approve Team Plan</button><span className="prototype-note">批准团队方案不等于项目执行授权。配置变更后请重新生成方案，以刷新模型、Tool 和权限校验结果。</span></div>
+          {teamPlan.status === "owner_approved" && <div className="page-actions"><button className="primary-action" onClick={formProjectTeam} disabled={teamFormationBusy}>{teamFormationBusy ? "Forming Team…" : projectTeam?.team ? "Reconcile Team Members" : "Create Formal Team"}</button><span className="prototype-note">仅将已批准方案中状态为 Ready 的 Agent 写入正式 Team Member 记录；不会启动任务执行。</span></div>}
         </>}
         {capabilityGaps.length > 0 && <div><h3>Product Owner Capability Requests</h3>{capabilityGaps.map(gap => <div className="project-task-row" key={gap.gap_id}><div><strong>{gap.required_capability}</strong><small>{gap.reason}</small></div><span className={`status-pill ${gap.status === "open" ? "status-pending" : "status-done"}`}>{gap.status}</span>{gap.status === "open" && <div className="page-actions"><button className="secondary-action" onClick={() => decideCapabilityGap(gap.gap_id, "resolved")}>Mark resolved</button><button className="secondary-action" onClick={() => decideCapabilityGap(gap.gap_id, "deferred")}>Defer</button><button className="secondary-action" onClick={() => decideCapabilityGap(gap.gap_id, "rejected")}>Reject</button></div>}</div>)}</div>}
-      </section>
-      <section className="project-task-section"><div className="section-title-row"><div><h2>Project Tasks</h2><p>由 Main Agent 拆解并分配的执行工作</p></div><span className="workflow-caption">{projectTasks.length} tasks</span></div>
+      </section>}
+      {workspaceTab === "tasks" && <section className="project-task-section"><div className="section-title-row"><div><h2>Project Tasks</h2><p>Task Decomposition、Dependency Analysis 与 Rolling Planning</p></div><div className="page-actions"><button className="secondary-action" onClick={refreshTaskPlan}>Refresh Analysis</button><button className="primary-action" onClick={saveTaskPlanVersion} disabled={!projectTasks.length || taskPlanBusy}>{taskPlanBusy ? "Saving…" : "Submit Task Plan"}</button></div></div>
+        {taskPlanAnalysis && <div className="task-plan-analysis"><span>{taskPlanAnalysis.task_count} tasks</span><span>{taskPlanAnalysis.dependency_count} dependencies</span><span>{taskPlanAnalysis.has_dependency_cycle ? "Dependency cycle detected" : "Dependency graph valid"}</span><span>{taskPlanAnalysis.unassigned_task_ids?.length || 0} unassigned</span></div>}
+        {taskPlanVersions.length > 0 && <div className="task-plan-versions"><div className="task-plan-versions-heading"><strong>Task Plan Versions</strong><small>Version history · select a version to inspect its saved snapshot</small></div>{taskPlanVersions.map(version => <div className="task-plan-version-row" key={version.id}><button type="button" className="task-plan-version-view" onClick={() => viewTaskPlanVersion(version.id)} disabled={taskPlanVersionLoading}><span>v{version.version}</span><em className={`plan-version-status status-${version.status}`}>{version.status.replaceAll("_", " ")}</em><small>{version.change_summary || "—"}</small><span className="version-view-hint">View details →</span></button>{["draft", "pending_approval"].includes(version.status) && <button className="secondary-action" disabled={taskPlanBusy} onClick={() => approveTaskPlanVersion(version.id)}>Approve</button>}</div>)}</div>}
         {projectTasks.length ? <div className="project-task-table"><div className="project-task-row project-task-header"><span>Task</span><span>Assigned Agent</span><span>Priority</span><span>Status</span><span>Due</span></div>{projectTasks.map(task => <div className="project-task-row" key={task.id}><div className="task-name-cell"><strong>{task.name}</strong>{task.description && <small>{task.description}</small>}</div><span>{task.assigned_agent || "Unassigned"}</span><span className={`priority-text priority-${task.priority}`}>{task.priority || "—"}</span><span><i className={`task-status-dot task-${task.status}`} />{taskStatusLabel(task.status)}</span><span>{task.planned_due || task.forecast_due || "—"}</span></div>)}</div> : <div className="project-empty compact">No tasks have been added to this project yet.</div>}
-      </section>
-      <section className="project-task-section project-prompt-section">
+      </section>}
+      {selectedTaskPlanVersion && <div className="task-plan-version-backdrop" role="presentation" onClick={() => setSelectedTaskPlanVersion(null)}><section className="task-plan-version-modal" role="dialog" aria-modal="true" aria-label={`Task Plan version ${selectedTaskPlanVersion.version}`} onClick={event => event.stopPropagation()}><header><div><span>HISTORICAL TASK PLAN</span><h2>Version {selectedTaskPlanVersion.version}</h2><p>{selectedTaskPlanVersion.status} · {selectedTaskPlanVersion.created_at || ""}</p></div><button className="icon-button" onClick={() => setSelectedTaskPlanVersion(null)} aria-label="Close">×</button></header><div className="task-plan-version-summary">{selectedTaskPlanVersion.change_summary || "No change summary"}</div><div className="task-plan-version-content"><h3>Tasks ({selectedTaskPlanVersion.snapshot?.tasks?.length || 0})</h3>{(selectedTaskPlanVersion.snapshot?.tasks || []).map((task, index) => <article className="task-plan-history-task" key={task.id || index}><div><strong>{task.name || "Untitled task"}</strong><small>{task.description || task.completion_criteria || "No description recorded"}</small></div><span>{task.priority || "medium"}</span><span>{task.status || "not_started"}</span></article>)}<h3>Dependencies ({selectedTaskPlanVersion.snapshot?.dependencies?.length || 0})</h3>{(selectedTaskPlanVersion.snapshot?.dependencies || []).length ? (selectedTaskPlanVersion.snapshot.dependencies).map((edge, index) => { const tasks = selectedTaskPlanVersion.snapshot.tasks || []; const from = tasks.find(task => task.id === edge.task_id)?.name || edge.task_id; const to = tasks.find(task => task.id === edge.depends_on_task_id)?.name || edge.depends_on_task_id; return <div className="task-plan-history-dependency" key={edge.id || index}>{from} depends on {to}</div>; }) : <p className="task-plan-history-empty">No dependencies in this version.</p>}</div><footer><span>This is a read-only historical snapshot. It does not change the active task list.</span><button className="secondary-action" onClick={() => setSelectedTaskPlanVersion(null)}>Close</button></footer></section></div>}
+      {workspaceTab === "prompt" && <section className="project-task-section project-prompt-section">
         <div className="section-title-row"><div><h2>Project Prompt (P4)</h2><p>此文件由 Project ID 唯一关联，并由该项目内所有 Agent 共享。</p></div><span className={`status-pill ${projectPrompt?.status === "active" ? "status-done" : "status-pending"}`}>{projectPrompt?.status || "Loading"}</span></div>
         {promptLoading ? <div className="project-empty compact">Loading Project Prompt…</div> : <>
           <div className="project-prompt-meta">Project ID: {selectedProjectId} · Candidate version: {projectPrompt?.version || 0} · Active version: {projectPrompt?.active_version || "None"} · Status: {projectPrompt?.status || "missing"}</div>
-          <textarea className="project-prompt-editor" value={promptDraft} onChange={event => setPromptDraft(event.target.value)} rows={18} spellCheck={false} />
-          <div className="page-actions project-prompt-actions">
-            <button className="secondary-action" onClick={saveProjectPrompt} disabled={promptSaving || !promptDraft.trim() || promptDraft === (projectPrompt?.content || "")}> {promptSaving ? "Saving…" : "Save New Version"}</button>
-            <button className="primary-action" onClick={activateProjectPrompt} disabled={promptSaving || !projectPrompt || projectPrompt.status === "active" || promptDraft !== (projectPrompt.content || "")}>Approve & Activate Prompt</button>
-          </div>
-          <p className="prototype-note">新版本保存后会进入 pending_review；只有 Product Owner 激活后才成为 Active P4。</p>
+          <div className="project-prompt-history project-prompt-history-list"><strong>Version history</strong><p className="project-prompt-history-hint">选择版本查看内容；编辑并保存会创建一个新的候选版本，不会改写历史版本。</p>{promptVersions.map(item => <button type="button" className={`project-prompt-version-row ${Number(item.version) === Number(projectPrompt?.active_version) ? "is-active-version" : ""}`} key={item.version} onClick={() => openPromptVersion(item.version)}><span className="project-prompt-version-name">v{item.version} · {item.status}{Number(item.version) === Number(projectPrompt?.active_version) ? " · CURRENT P4" : ""}</span><small>{item.change_summary || "—"}</small><span className="project-prompt-version-open">View / Edit →</span></button>)}</div>
+          <div className="project-prompt-policy-note">Agents use the <strong>Active P4 version</strong>. A newer pending candidate does not replace the active prompt until Product Owner approval. If no version has ever been activated, the initial pending baseline is supplied with an explicit draft status.</div>
         </>}
-      </section>
+      </section>}
+      {selectedPromptVersion && <div className="task-plan-version-backdrop prompt-version-backdrop" role="presentation" onClick={() => setSelectedPromptVersion(null)}><section className="task-plan-version-modal prompt-version-modal" role="dialog" aria-modal="true" aria-label={`Project Prompt version ${selectedPromptVersion.version}`} onClick={event => event.stopPropagation()}><header><div><span>PROJECT PROMPT · P4</span><h2>Version {selectedPromptVersion.version}</h2><p>{selectedPromptVersion.status} · {selectedPromptVersion.created_at || ""}</p></div><button className="icon-button" onClick={() => setSelectedPromptVersion(null)} aria-label="Close">×</button></header><div className="prompt-version-modal-meta">{selectedPromptVersion.change_summary || "Project Prompt version content"} <span>{Number(selectedPromptVersion.version) === Number(projectPrompt?.active_version) ? "Active version" : Number(selectedPromptVersion.version) === Number(projectPrompt?.version) ? "Current candidate" : "Historical version"}</span></div><div className="prompt-version-modal-editor">{promptModalLoading ? <div className="project-empty">Loading version…</div> : <textarea value={promptModalContent} onChange={event => setPromptModalContent(event.target.value)} spellCheck={false} />}</div><footer><span>Saving creates a new candidate version. Existing versions remain immutable.</span><div className="prompt-version-modal-actions"><button className="secondary-action" onClick={() => setSelectedPromptVersion(null)}>Close</button><button className="secondary-action" onClick={savePromptModalVersion} disabled={promptModalLoading || promptModalSaving || !promptModalContent.trim()}>{promptModalSaving ? "Saving…" : "Save as New Version"}</button>{Number(selectedPromptVersion.version) !== Number(projectPrompt?.active_version) && <button className="primary-action" onClick={() => activateProjectPrompt(selectedPromptVersion.version)} disabled={promptModalLoading || promptModalSaving || !promptModalContent.trim()}>{Number(selectedPromptVersion.version) === Number(projectPrompt?.version) && selectedPromptVersion.status === "pending_review" ? "Approve & Activate" : "Set as Active P4"}</button>}</div></footer></section></div>}
+      {workspaceTab === "knowledge" && <section className="project-task-section project-knowledge-section">
+        <div className="section-title-row"><div><h2>Project Knowledge</h2><p>项目级持久知识，与 P4 指令和单个 Chat 历史分离。</p></div><span className="status-pill status-done">{projectKnowledge.filter(item => item.status === "active").length} active · {projectKnowledge.filter(item => item.status === "proposed").length} proposed</span></div>
+        <div className="project-knowledge-form"><select value={knowledgeType} onChange={event => setKnowledgeType(event.target.value)}><option value="business">Business</option><option value="technical">Technical</option><option value="data">Data</option><option value="decision">Decision</option><option value="process">Process</option><option value="other">Other</option></select><input value={knowledgeTitle} onChange={event => setKnowledgeTitle(event.target.value)} placeholder="Knowledge title"/><textarea value={knowledgeContent} onChange={event => setKnowledgeContent(event.target.value)} placeholder="Record confirmed project knowledge, rationale, data characteristics or business rules…" rows={3}/><div className="page-actions"><button className="primary-action" onClick={addProjectKnowledge} disabled={!knowledgeTitle.trim() || !knowledgeContent.trim()}>Add Knowledge</button></div></div>
+        {projectKnowledge.map(item => <article className="project-knowledge-item" key={item.id}><div><strong>{item.title}</strong><span className="status-pill">{item.knowledge_type}</span><span className={`status-pill ${item.status === "active" ? "status-done" : "status-pending"}`}>{item.status}</span></div><p>{item.content}</p><small>{item.source_chat_id ? `Source Chat: ${item.source_chat_id}` : "Manually recorded"} · Updated {item.updated_at || ""}</small>{item.status === "proposed" && <button className="secondary-action" onClick={() => approveProjectKnowledge(item.id)}>Confirm Knowledge</button>}<button className="secondary-action" onClick={() => archiveProjectKnowledge(item.id)}>Archive</button></article>)}
+        {!projectKnowledge.length && <div className="project-empty compact">No Project Knowledge recorded.</div>}
+      </section>}
     </>}
   </div>;
 
@@ -849,7 +1371,7 @@ function Dashboard({ onOpenProjectChat }) {
     <section className="project-search-panel"><div className="project-search-controls"><label className="project-search-input"><span>⌕</span><input value={search} onChange={e => setSearch(e.target.value)} placeholder="Search projects by name or objective…" /></label><select value={statusFilter} onChange={e => setStatusFilter(e.target.value)} aria-label="Filter projects by status"><option value="all">All statuses</option><option value="planning">Planning</option><option value="active">Active</option><option value="on_hold">On Hold</option><option value="completed">Completed</option><option value="closed">Closed</option><option value="cancelled">Cancelled</option></select></div>
       <div className="project-list-summary"><span>{filtered.length} project(s)</span><span>Only approved, formally created projects are listed here.</span></div>
       {error && <div className="project-error">{error}</div>}
-      {loading ? <div className="project-empty">Loading projects…</div> : filtered.length ? <div className="project-list">{filtered.map(project => <button className="project-list-item" key={project.id} onClick={() => openProject(project.id)}><div className="project-list-main"><div className="project-list-title"><strong>{project.name}</strong><span className={`status-pill status-${project.status}`}>{projectStatusLabel(project.status)}</span></div><p>{project.objective || project.description || "No project objective recorded."}</p><div className="project-list-meta"><span>Priority: <b>{project.priority || "—"}</b></span><span>Updated: <b>{project.updated_at ? new Date(project.updated_at).toLocaleDateString() : "—"}</b></span></div></div><span className="project-open-indicator">View details →</span></button>)}</div> : <div className="project-empty"><div className="project-empty-icon">▤</div><strong>{projects.length ? "No matching projects" : "No projects yet"}</strong><p>{projects.length ? "Try changing the search term or status filter." : "Approved projects created by Main Agent will appear here. Start in Chat & Inquiry to discuss a project proposal."}</p></div>}
+      {loading ? <div className="project-empty">Loading projects…</div> : filtered.length ? <div className="project-list">{filtered.map(project => <button className="project-list-item" key={project.id} onClick={() => openProject(project.id)}><div className="project-list-main"><div className="project-list-title"><strong>{project.name}</strong><span className={`status-pill status-${project.status}`}>{projectStatusLabel(project.status)}</span></div><p>{project.objective || project.description || "No project objective recorded."}</p><div className="project-list-meta"><span>Priority: <b>{project.priority || "—"}</b></span><span>Tasks: <b>{project.completed_task_count || 0}/{project.task_count || 0}</b></span><span>Team: <b>{project.team_count || 0}</b></span><span>Chats: <b>{project.chat_count || 0}</b></span><span>Updated: <b>{project.updated_at ? new Date(project.updated_at).toLocaleDateString() : "—"}</b></span></div></div><span className="project-open-indicator">View details →</span></button>)}</div> : <div className="project-empty"><div className="project-empty-icon">▤</div><strong>{projects.length ? "No matching projects" : "No projects yet"}</strong><p>{projects.length ? "Try changing the search term or status filter." : "Approved projects created by Main Agent will appear here. Start in Chat & Inquiry to discuss a project proposal."}</p></div>}
     </section>
   </div>;
 }

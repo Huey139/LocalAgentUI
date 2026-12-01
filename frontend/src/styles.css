@@ -395,3 +395,945 @@ body { min-width: 360px; }
 .context-category-dot.system-dot { background: #64748b; }
 .context-category-dot.project-dot { background: #3b82f6; }
 .context-category-dot.dynamic-dot { background: #16a34a; }
+
+/* V2.9.0 Project-centric workspace foundation */
+.project-workspace-panel { margin: 16px 0 18px; padding: 18px 20px; border: 1px solid #e6eaf0; border-radius: 13px; background: #fff; }
+.project-workspace-heading { display:flex; align-items:center; justify-content:space-between; gap:16px; }
+.project-workspace-heading h2 { margin:4px 0 0; color:#263448; font-size:17px; }
+.project-workspace-heading p { margin:5px 0 0; color:#8993a2; font-size:10px; }
+.project-workspace-tabs { display:flex; gap:5px; overflow-x:auto; margin-top:16px; border-bottom:1px solid #e9edf2; }
+.project-workspace-tabs button { flex:0 0 auto; padding:10px 13px; border:0; border-bottom:2px solid transparent; background:transparent; color:#7b8796; font-size:10px; cursor:pointer; }
+.project-workspace-tabs button.active { border-bottom-color:#4d6fd1; color:#3456b6; font-weight:700; }
+.project-chat-workspace { display:grid; grid-template-columns:minmax(220px, 28%) minmax(0,1fr); min-height:250px; }
+.project-chat-list { padding:13px 13px 8px 0; border-right:1px solid #edf0f4; }
+.project-chat-list-header { display:flex; align-items:center; justify-content:space-between; padding:0 7px 9px; color:#5c6878; font-size:10px; }
+.project-chat-list-header span { color:#8d97a5; }
+.project-chat-list-item { display:flex; width:100%; flex-direction:column; gap:5px; padding:10px; margin:2px 0; border:1px solid transparent; border-radius:8px; background:transparent; text-align:left; cursor:pointer; }
+.project-chat-list-item:hover,.project-chat-list-item.current { border-color:#dce4f6; background:#f6f8fd; }
+.project-chat-list-item strong { overflow:hidden; color:#455267; font-size:11px; text-overflow:ellipsis; white-space:nowrap; }
+.project-chat-list-item small { color:#98a1ae; font-size:9px; }
+.project-chat-preview { display:flex; flex-direction:column; align-items:center; justify-content:center; padding:25px; text-align:center; }
+.project-chat-preview-icon { display:grid; place-items:center; width:38px; height:38px; margin-bottom:10px; border-radius:11px; background:#f0f3fa; color:#6278b5; font-size:18px; }
+.project-chat-preview strong { color:#4a5667; font-size:12px; }
+.project-chat-preview p,.project-tab-placeholder p { max-width:410px; color:#929baa; font-size:10px; line-height:1.6; }
+.project-chat-preview .secondary-action { margin-top:7px; }
+.project-tab-placeholder { min-height:140px; display:flex; flex-direction:column; align-items:center; justify-content:center; text-align:center; color:#586579; font-size:11px; }
+.project-list-meta { flex-wrap:wrap; }
+@media(max-width:700px) { .project-workspace-heading { align-items:flex-start; }.project-chat-workspace { grid-template-columns:1fr; }.project-chat-list { border-right:0; border-bottom:1px solid #edf0f4; padding-right:0; }.project-chat-preview { min-height:180px; }.project-workspace-panel { padding:14px; } }
+.project-chat-list-item { position:relative; display:flex; align-items:center; gap:6px; }
+.project-chat-open { display:flex; min-width:0; flex:1; flex-direction:column; gap:5px; padding:0; border:0; background:transparent; text-align:left; cursor:pointer; }
+.project-chat-open strong { overflow:hidden; color:#455267; font-size:11px; text-overflow:ellipsis; white-space:nowrap; }
+.project-chat-open small { color:#98a1ae; font-size:9px; }
+.project-chat-actions { display:flex; flex:0 0 auto; gap:3px; opacity:.55; }
+.project-chat-actions button { border:0; border-radius:5px; padding:4px 5px; background:#edf1f7; color:#667386; font-size:8px; cursor:pointer; }
+.project-chat-list-item:hover .project-chat-actions { opacity:1; }
+
+/* V2.9.1 — embedded Project Chat workspace */
+.project-workspace-panel { padding-bottom: 14px; }
+.project-chat-workspace-live { grid-template-columns: minmax(230px, 29%) minmax(0, 1fr); min-height: 570px; height: min(68vh, 760px); }
+.project-chat-list { min-height: 0; overflow-y: auto; }
+.project-chat-window { display: flex; min-width: 0; min-height: 0; flex-direction: column; padding-left: 14px; }
+.project-chat-window-header { flex: 0 0 auto; display: flex; align-items: center; justify-content: space-between; padding: 12px 14px; border-bottom: 1px solid #edf0f4; }
+.project-chat-window-header strong { display: block; color: #354052; font-size: 12px; }
+.project-chat-window-header small { display: block; margin-top: 4px; color: #929baa; font-size: 9px; }
+.project-chat-messages { flex: 1 1 auto; min-height: 0; overflow-y: auto; padding: 14px; }
+.project-chat-message { max-width: 92%; margin: 0 0 15px; padding: 10px 12px; border: 1px solid #e9edf3; border-radius: 10px; background: #fff; }
+.project-chat-message.user { margin-left: auto; border-color: #dce5fb; background: #f5f7fd; }
+.project-chat-message-role { margin-bottom: 5px; color: #8993a2; font-size: 9px; font-weight: 700; }
+.project-chat-message-content { color: #485467; font-size: 11px; line-height: 1.65; white-space: pre-wrap; overflow-wrap: anywhere; }
+.project-chat-message-content .failed { color: #c2410c; }
+.project-chat-typing { padding: 8px 12px; color: #8792a2; font-size: 10px; }
+.project-chat-composer { flex: 0 0 auto; display: flex; align-items: flex-end; gap: 8px; padding: 12px; border-top: 1px solid #edf0f4; }
+.project-chat-composer textarea { flex: 1; min-width: 0; resize: vertical; min-height: 54px; max-height: 150px; padding: 10px 11px; border: 1px solid #dfe5ed; border-radius: 8px; outline: none; color: #455267; font: inherit; font-size: 11px; }
+.project-chat-composer textarea:focus { border-color: #8da3e5; }
+.project-chat-composer button { min-height: 36px; padding: 0 13px; border: 0; border-radius: 7px; background: #496bd0; color: #fff; font-size: 10px; cursor: pointer; }
+.project-chat-composer button:disabled { opacity: .45; cursor: not-allowed; }
+.project-chat-actions { display: flex; flex-wrap: wrap; gap: 4px; }
+.project-chat-actions button { border: 0; background: transparent; color: #7d899a; font-size: 9px; cursor: pointer; }
+.project-chat-actions button:hover { color: #3659bd; }
+@media(max-width:760px) {
+  .project-chat-workspace-live { grid-template-columns: 1fr; height: auto; min-height: 0; }
+  .project-chat-list { max-height: 240px; border-right: 0; border-bottom: 1px solid #edf0f4; }
+  .project-chat-window { min-height: 420px; padding-left: 0; }
+  .project-chat-messages { max-height: 420px; }
+}
+
+
+/* V2.9.1 revision: compact Project header and keep the workspace above the fold. */
+.project-detail-heading {
+  align-items: center;
+  gap: 14px;
+  margin: 4px 0 12px;
+}
+.project-detail-heading .back-link {
+  margin-bottom: 5px;
+  font-size: 11px;
+  line-height: 1.25;
+}
+.project-detail-heading .eyebrow {
+  font-size: 8px;
+  letter-spacing: .12em;
+  margin: 0 0 3px;
+}
+.project-detail-heading h1 {
+  font-size: clamp(19px, 2.1vw, 26px);
+  line-height: 1.18;
+  margin: 2px 0 3px;
+  letter-spacing: -.035em;
+}
+.project-detail-heading p {
+  font-size: 11px;
+  line-height: 1.35;
+  margin: 0;
+}
+.project-detail-heading .status-pill {
+  font-size: 9px;
+  padding: 4px 8px;
+}
+.project-detail-heading + .project-error { margin-top: 8px; }
+.project-detail-heading ~ .project-workspace-panel {
+  margin-top: 10px;
+}
+.project-workspace-panel {
+  padding: 14px 16px;
+}
+.project-workspace-heading {
+  min-height: 26px;
+}
+.project-workspace-heading .detail-section-label {
+  font-size: 9px;
+  letter-spacing: .09em;
+}
+.project-workspace-tabs {
+  margin-top: 9px;
+}
+.project-chat-loading {
+  min-height: 120px;
+  display: grid;
+  place-items: center;
+  color: #8792a4;
+  font-size: 12px;
+}
+.chat-hierarchy .section-heading {
+  padding-top: 8px;
+  padding-bottom: 10px;
+}
+.chat-hierarchy .category-item {
+  min-height: 34px;
+  height: auto;
+  padding-top: 7px;
+  padding-bottom: 7px;
+}
+.chat-hierarchy .chat-list-title {
+  margin-top: 5px;
+  border-top: 1px solid #eef0f4;
+  padding-top: 11px;
+}
+@media (max-width: 900px) {
+  .project-detail-heading h1 { font-size: 20px; }
+  .project-workspace-panel { padding: 12px; }
+}
+
+
+/* V2.9.3.1 — hierarchical Chat navigation and row-level actions */
+.chat-hierarchy .category-tree-node { margin: 2px 0; }
+.chat-hierarchy .category-row { display:flex; align-items:center; position:relative; }
+.chat-hierarchy .category-row .category-item { flex:1; min-width:0; }
+.chat-hierarchy .tree-toggle {
+  flex:0 0 25px; width:25px; height:30px; border:0; background:transparent;
+  color:#929cad; font-size:17px; cursor:pointer; border-radius:6px;
+}
+.chat-hierarchy .tree-toggle:hover { background:#edf1f8; color:#425fbd; }
+.chat-hierarchy .category-tree-children {
+  margin:1px 0 6px 13px; padding:3px 0 3px 11px;
+  border-left:1px solid #e1e6ef;
+}
+.chat-hierarchy .project-tree-node { margin:2px 0; }
+.chat-hierarchy .project-tree-label {
+  width:100%; min-height:31px; display:flex; align-items:center; gap:7px;
+  padding:5px 7px; border:0; border-radius:6px; background:transparent;
+  color:#5e6879; text-align:left; font-size:11px; cursor:pointer;
+}
+.chat-hierarchy .project-tree-label:hover { background:#f1f4fa; color:#3158c7; }
+.chat-hierarchy .project-tree-caret { width:11px; color:#9aa4b4; font-size:15px; }
+.chat-hierarchy .project-tree-icon { color:#6c83ce; font-size:10px; }
+.chat-hierarchy .project-tree-name { min-width:0; flex:1; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.chat-hierarchy .project-tree-label em { font-style:normal; color:#9aa4b4; font-size:10px; }
+.chat-hierarchy .project-tree-chats { margin:1px 0 4px 19px; padding-left:8px; border-left:1px dashed #e1e6ef; }
+.chat-hierarchy .tree-chat-entry {
+  min-height:30px; padding:3px 5px; gap:6px; cursor:pointer;
+  border:1px solid transparent; user-select:none;
+}
+.chat-hierarchy .tree-chat-entry:hover { background:#f1f4fa; }
+.chat-hierarchy .tree-chat-entry:focus-visible,
+.project-chat-list-item:focus-visible { outline:2px solid #6d8ff0; outline-offset:1px; }
+.chat-hierarchy .tree-chat-entry.selected { background:#edf2ff; color:#3158c7; border-color:#dce5ff; }
+.chat-hierarchy .tree-chat-entry .chat-title { flex:1; min-width:0; }
+.chat-more-menu, .project-chat-more-menu { position:relative; flex:0 0 auto; }
+.chat-more-menu summary, .project-chat-more-menu summary {
+  list-style:none; cursor:pointer; border-radius:6px; width:25px; height:25px;
+  display:grid; place-items:center; color:#8e99aa; font-size:17px; line-height:1;
+}
+.chat-more-menu summary::-webkit-details-marker,
+.project-chat-more-menu summary::-webkit-details-marker { display:none; }
+.chat-more-menu summary:hover, .project-chat-more-menu summary:hover { background:#e7ecf6; color:#3c5fc0; }
+.chat-more-popover, .project-chat-more-popover {
+  position:absolute; z-index:30; right:0; top:calc(100% + 3px); min-width:116px;
+  display:flex; flex-direction:column; gap:2px; padding:5px;
+  background:#fff; border:1px solid #e1e6ef; border-radius:8px;
+  box-shadow:0 8px 24px rgba(26,39,67,.14);
+}
+.chat-more-popover button, .project-chat-more-popover button {
+  border:0; background:transparent; color:#4e596b; text-align:left;
+  padding:7px 9px; border-radius:5px; font-size:11px; cursor:pointer; white-space:nowrap;
+}
+.chat-more-popover button:hover, .project-chat-more-popover button:hover { background:#f0f3fa; color:#3158c7; }
+.chat-more-popover button.danger, .project-chat-more-popover button.danger { color:#bd5555; }
+.chat-list-recent { max-height:115px; }
+.recent-chat-link {
+  width:100%; display:flex; align-items:center; gap:7px; padding:6px 8px;
+  border:0; background:transparent; border-radius:6px; text-align:left;
+  color:#687385; font-size:11px; cursor:pointer; overflow:hidden; white-space:nowrap;
+}
+.recent-chat-link:hover, .recent-chat-link.selected { background:#eef2fb; color:#3158c7; }
+.recent-chat-link span { color:#aeb7c5; }
+
+/* The whole Project Chat card is the hit target; the overflow menu is independent. */
+.project-chat-list-item {
+  position:relative; display:flex; align-items:center; gap:8px;
+  width:100%; cursor:pointer; border-radius:10px; padding:10px 12px;
+}
+.project-chat-list-item:hover { background:#f5f7fc; }
+.project-chat-list-item.current { background:#f3f6ff; border-color:#d6e0ff; }
+.project-chat-open {
+  flex:1; min-width:0; width:auto; display:flex; flex-direction:column;
+  align-items:flex-start; gap:4px; padding:2px 4px; border:0;
+  background:transparent; text-align:left; cursor:pointer;
+}
+.project-chat-open strong { overflow-wrap:anywhere; }
+.project-chat-open small { color:#8c97a8; }
+.project-chat-more-menu { align-self:center; }
+.project-chat-more-popover { right:0; top:calc(100% + 4px); }
+.project-chat-more-popover button { border:0; background:transparent; text-align:left; padding:7px 10px; border-radius:5px; cursor:pointer; font-size:12px; }
+.project-chat-more-popover button:hover { background:#f0f3fa; }
+.project-chat-more-popover .danger { color:#bd5555; }
+
+.chat-hierarchy-heading-actions { display:flex; align-items:center; gap:3px; }
+.chat-hierarchy-heading-actions .icon-button { min-width:25px; width:25px; height:25px; }
+
+
+/* V2.9.4 — consistent Chat typography, fixed Project bucket and explicit create/move menus */
+.chat-hierarchy,
+.chat-hierarchy button,
+.chat-hierarchy select,
+.chat-hierarchy summary,
+.project-chat-list,
+.project-chat-list button,
+.project-chat-list summary {
+  font-family: inherit;
+}
+.chat-hierarchy .category-item { font-size:12px; line-height:1.25; }
+.chat-hierarchy .project-tree-label { font-size:12px; line-height:1.25; }
+.chat-hierarchy .tree-chat-entry {
+  font-size:12px; line-height:1.3; min-height:30px;
+}
+.chat-hierarchy .tree-chat-entry .chat-title {
+  display:block; min-width:0; flex:1; font-size:12px; line-height:1.3;
+  font-weight:400; color:inherit;
+}
+.chat-hierarchy .tree-chat-entry .chat-bullet { font-size:12px; line-height:1; flex:0 0 auto; }
+.chat-hierarchy .tree-chat-entry .chat-more-menu summary { font-size:15px; }
+.chat-hierarchy .project-tree-label em,
+.chat-hierarchy .category-item em { font-size:11px; line-height:1.2; }
+.chat-create-menu { position:relative; flex:0 0 auto; }
+.chat-create-menu > summary {
+  list-style:none; width:28px; height:28px; display:grid; place-items:center;
+  cursor:pointer; color:#8d98a9; border-radius:6px; font-size:23px; line-height:1;
+}
+.chat-create-menu > summary::-webkit-details-marker { display:none; }
+.chat-create-menu > summary:hover { background:#edf1f8; color:#3e61c5; }
+.chat-create-popover {
+  position:absolute; z-index:40; right:0; top:calc(100% + 5px); min-width:155px;
+  display:flex; flex-direction:column; gap:2px; padding:6px;
+  background:#fff; border:1px solid #e0e5ee; border-radius:9px;
+  box-shadow:0 10px 28px rgba(26,39,67,.16);
+}
+.chat-create-popover > button,
+.chat-create-projects > button {
+  width:100%; border:0; background:transparent; text-align:left;
+  color:#4f5b6d; border-radius:5px; padding:8px 9px; font-size:12px; cursor:pointer;
+}
+.chat-create-popover > button:hover,
+.chat-create-projects > button:hover { background:#f0f3fa; color:#3158c7; }
+.chat-create-projects { border-top:1px solid #edf0f5; margin-top:4px; padding-top:5px; }
+.chat-create-projects small {
+  display:block; padding:4px 9px; color:#929cad; font-size:10px;
+}
+.chat-more-popover { min-width:150px; max-height:65vh; overflow:auto; }
+.chat-more-popover .chat-move-label {
+  display:flex; flex-direction:column; gap:4px; padding:7px 9px;
+  color:#8a95a6; font-size:10px; white-space:nowrap;
+}
+.chat-more-popover .chat-move-label select {
+  width:100%; max-width:220px; min-width:125px; border:1px solid #e1e6ef;
+  border-radius:5px; padding:6px; background:#fff; color:#4e596b; font-size:11px;
+}
+.chat-more-popover > button { font-size:11px; }
+.project-chat-list-item,
+.project-chat-open,
+.project-chat-open strong,
+.project-chat-open small,
+.project-chat-more-popover button { font-family:inherit; }
+.project-chat-open strong { font-size:12px; line-height:1.3; font-weight:600; }
+.project-chat-open small { font-size:10px; line-height:1.3; }
+
+
+/* V2.9.4.1 — compact Project workspace and right-aligned Chat actions */
+.page-heading.project-detail-heading {
+  margin-top: 0;
+  margin-bottom: 12px;
+  gap: 12px;
+}
+.project-detail-heading .back-link { margin-bottom: 5px; }
+.project-detail-heading .eyebrow { margin: 3px 0 5px; }
+.project-detail-heading h1 {
+  margin: 0 0 5px;
+  font-size: clamp(24px, 2.1vw, 34px);
+  line-height: 1.15;
+}
+.project-detail-heading p { margin: 0; font-size: 13px; line-height: 1.35; }
+.project-workspace-panel {
+  margin-top: 8px;
+  margin-bottom: 10px;
+  padding: 12px 14px;
+}
+.project-workspace-heading { min-height: 32px; margin-bottom: 4px; }
+.project-workspace-tabs { min-height: 42px; }
+.project-chat-workspace-live {
+  min-height: 390px;
+  height: min(62vh, 650px);
+  max-height: calc(100vh - 290px);
+  grid-template-columns: minmax(220px, 29%) minmax(0, 1fr);
+  align-items: stretch;
+}
+.project-chat-list { min-height: 0; max-height: none; overflow-y: auto; }
+.project-chat-window {
+  min-height: 0;
+  height: 100%;
+  padding-left: 0;
+}
+.project-chat-window-header { padding: 9px 12px; }
+.project-chat-messages { min-height: 0; padding: 10px 12px; }
+.project-chat-composer {
+  margin: 0;
+  padding: 9px 12px 2px;
+  gap: 8px;
+}
+.project-chat-composer textarea { min-height: 42px; max-height: 110px; }
+.project-chat-list-item {
+  flex-direction: row !important;
+  align-items: center !important;
+  justify-content: space-between;
+  min-height: 58px;
+  padding: 9px 10px;
+}
+.project-chat-open {
+  flex: 1 1 auto;
+  min-width: 0;
+  width: auto;
+}
+.project-chat-open strong,
+.project-chat-open small { max-width: 100%; }
+.project-chat-more-menu {
+  display: block;
+  flex: 0 0 30px;
+  align-self: center !important;
+  margin-left: auto;
+}
+.project-chat-more-menu > summary {
+  width: 28px;
+  height: 28px;
+  display: grid;
+  place-items: center;
+  list-style: none;
+  cursor: pointer;
+}
+.project-chat-more-menu > summary::-webkit-details-marker { display: none; }
+.project-chat-more-popover {
+  right: 0;
+  top: calc(100% + 3px);
+  z-index: 60;
+}
+@media (max-height: 820px) {
+  .project-chat-workspace-live {
+    height: calc(100vh - 260px);
+    min-height: 340px;
+  }
+}
+@media (max-width: 900px) {
+  .project-chat-workspace-live { height: auto; max-height: none; min-height: 0; }
+  .project-chat-window { min-height: 420px; }
+}
+
+
+/* V2.9.4.2 — Project Workspace shows its Chats directly and creates them from the list */
+.project-chat-list-header {
+  display:flex;
+  align-items:center;
+  justify-content:space-between;
+  gap:10px;
+  padding:0 7px 10px;
+}
+.project-chat-list-heading {
+  display:flex;
+  align-items:center;
+  gap:9px;
+  min-width:0;
+  color:#5c6878;
+  font-size:12px;
+}
+.project-chat-list-heading span {
+  color:#98a2b2;
+  font-size:11px;
+  font-weight:500;
+}
+.project-chat-create-button {
+  display:inline-flex;
+  align-items:center;
+  justify-content:center;
+  gap:5px;
+  flex:0 0 auto;
+  min-height:29px;
+  padding:5px 10px;
+  border:1px solid #d8e1f5;
+  border-radius:7px;
+  background:#f5f7ff;
+  color:#365fc8;
+  font-family:inherit;
+  font-size:11px;
+  font-weight:600;
+  cursor:pointer;
+  transition:background .15s ease,border-color .15s ease;
+}
+.project-chat-create-button:hover {
+  background:#eaf0ff;
+  border-color:#b9cafa;
+}
+.project-chat-create-button:disabled {
+  opacity:.55;
+  cursor:not-allowed;
+}
+.project-chat-list-item { margin-bottom:4px; }
+.project-chat-preview p { max-width:360px; }
+
+
+/* V2.9.4.3 — unified Project Chat context controls and viewport-fitted workspace */
+.dashboard-page.project-detail-dashboard-page {
+  width: min(1440px, calc(100% - 48px));
+  height: calc(100vh - 55px);
+  min-height: 0;
+  margin: 0 auto;
+  padding: 8px 0 10px;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+.project-detail-dashboard-page .project-detail-heading {
+  flex: 0 0 auto;
+  margin: 0 0 8px;
+  gap: 12px;
+}
+.project-detail-dashboard-page .project-detail-heading .back-link {
+  margin-bottom: 3px;
+}
+.project-detail-dashboard-page .project-detail-heading .eyebrow {
+  margin: 1px 0 3px;
+}
+.project-detail-dashboard-page .project-detail-heading h1 {
+  margin: 0 0 3px;
+  font-size: clamp(22px, 2vw, 30px);
+  line-height: 1.12;
+}
+.project-detail-dashboard-page .project-detail-heading p {
+  font-size: 11px;
+  line-height: 1.25;
+}
+.project-detail-dashboard-page .project-workspace-panel {
+  position: relative;
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  margin: 0 0 2px;
+  padding: 10px 12px;
+  overflow: hidden;
+}
+.project-detail-dashboard-page .project-workspace-heading {
+  flex: 0 0 auto;
+  min-height: 25px;
+  margin: 0 0 2px;
+}
+.project-detail-dashboard-page .project-workspace-tabs {
+  flex: 0 0 auto;
+  min-height: 36px;
+  margin-top: 3px;
+}
+.project-detail-dashboard-page .project-chat-workspace-live {
+  flex: 1 1 auto;
+  min-height: 0;
+  height: auto;
+  max-height: none;
+  overflow: hidden;
+  grid-template-columns: minmax(220px, 26%) minmax(0, 1fr);
+}
+.project-detail-dashboard-page .project-chat-list {
+  min-height: 0;
+  max-height: none;
+  overflow-y: auto;
+}
+.project-detail-dashboard-page .project-chat-window {
+  min-height: 0;
+  height: 100%;
+  overflow: hidden;
+}
+.project-detail-dashboard-page .project-chat-window-header {
+  flex: 0 0 auto;
+  min-height: 42px;
+}
+.project-detail-dashboard-page .project-chat-messages {
+  flex: 1 1 auto;
+  min-height: 0;
+  max-height: none;
+  overflow-y: auto;
+}
+.project-detail-dashboard-page .project-chat-composer {
+  flex: 0 0 auto;
+  margin: 0;
+  padding: 8px 10px 2px;
+  background: #fff;
+  border-top: 1px solid #edf0f4;
+}
+.project-detail-dashboard-page .project-chat-composer textarea {
+  min-height: 42px;
+  max-height: 100px;
+}
+.project-context-toggle {
+  white-space: nowrap;
+  font-size: 10px;
+}
+.project-context-panel {
+  position: absolute;
+  z-index: 80;
+  top: 42px;
+  right: 14px;
+  width: min(390px, calc(100% - 28px));
+  max-height: min(72vh, 650px);
+  overflow-y: auto;
+  box-shadow: 0 18px 48px #24314b26;
+}
+@media (max-width: 900px) {
+  .dashboard-page.project-detail-dashboard-page {
+    width: calc(100% - 28px);
+    height: auto;
+    min-height: calc(100vh - 55px);
+    overflow: visible;
+    padding: 10px 0 12px;
+  }
+  .project-detail-dashboard-page .project-workspace-panel {
+    overflow: visible;
+  }
+  .project-detail-dashboard-page .project-chat-workspace-live {
+    height: auto;
+    min-height: 0;
+    overflow: visible;
+  }
+  .project-detail-dashboard-page .project-chat-window {
+    min-height: 440px;
+    overflow: visible;
+  }
+}
+
+/* V2.9.5 — category actions are isolated from category expand/collapse */
+.chat-hierarchy .category-row { gap: 3px; }
+.chat-hierarchy .category-row .category-item { flex: 1 1 auto; width: auto; }
+.category-actions-menu { position: relative; flex: 0 0 26px; align-self: center; }
+.category-actions-menu > summary { list-style: none; display: grid; place-items: center; width: 25px; height: 27px; border-radius: 6px; color: #8c96a6; font-size: 16px; cursor: pointer; }
+.category-actions-menu > summary::-webkit-details-marker { display: none; }
+.category-actions-menu > summary:hover, .category-actions-menu[open] > summary { background: #edf1f8; color: #405fbd; }
+.category-actions-popover { position: absolute; z-index: 45; top: calc(100% + 3px); right: 0; min-width: 112px; display: flex; flex-direction: column; gap: 2px; padding: 5px; background: #fff; border: 1px solid #e0e5ee; border-radius: 8px; box-shadow: 0 8px 22px rgba(26,39,67,.15); }
+.category-actions-popover button { border: 0; border-radius: 5px; background: transparent; padding: 7px 9px; text-align: left; color: #566174; font-size: 11px; cursor: pointer; }
+.category-actions-popover button:hover { background: #f1f4fa; }
+.category-actions-popover button.danger { color: #b35d5d; }
+.category-actions-popover button.danger:hover { background: #fff0ef; }
+.chat-create-popover { min-width: 145px; }
+
+/* V2.9.5 — persisted Project Team and member roster */
+.project-team-persisted { margin: 12px 0 20px; padding: 14px 16px; border: 1px solid #e3e9f2; border-radius: 10px; background: #fbfcfe; }
+.project-team-member { display: grid; grid-template-columns: minmax(120px,1fr) 110px minmax(160px,2fr) 70px; align-items: center; gap: 12px; padding: 9px 2px; border-top: 1px solid #edf0f5; color: #5c687a; font-size: 11px; }
+.project-team-member strong { color: #465366; }.project-team-member small { color: #8c96a6; }.project-team-member em { color: #6b8b7a; font-style: normal; text-align: right; }
+@media (max-width:760px) { .project-team-member { grid-template-columns: 1fr 1fr; }.project-team-member small { grid-column: 1 / -1; } }
+
+/* V2.9.5 — Task Plan review and Rolling Planning version history */
+.task-plan-analysis { display:flex; flex-wrap:wrap; gap:8px 18px; margin:12px 0; padding:10px 12px; border-radius:8px; background:#f7f9fc; color:#667286; font-size:10px; }
+.task-plan-versions { margin:14px 0; padding:12px; border:1px solid #e7ebf2; border-radius:9px; }
+.task-plan-versions > strong { display:block; margin-bottom:8px; color:#536073; font-size:11px; }
+.task-plan-versions > div { display:flex; align-items:center; gap:12px; min-height:34px; border-top:1px solid #edf0f5; color:#667286; font-size:10px; }
+.task-plan-versions em { font-style:normal; color:#7183b7; }.task-plan-versions small { flex:1; color:#929baa; }
+
+/* V2.9.5 — Project Prompt / Knowledge work areas remain navigable and actions stay visible */
+.project-detail-dashboard-page .project-workspace-panel { min-height: 0; }
+.project-detail-dashboard-page .project-workspace-tabs { position: sticky; top: 0; z-index: 12; background: var(--surface, #fff); }
+.project-detail-dashboard-page .project-task-section { min-height: 0; overflow-y: auto; overscroll-behavior: contain; padding-bottom: 18px; }
+.project-detail-dashboard-page .project-prompt-section { display: flex; flex-direction: column; min-height: 0; }
+.project-detail-dashboard-page .project-prompt-editor { position: relative; z-index: 0; flex: 1 1 auto; min-height: 320px; box-sizing: border-box; }
+.project-detail-dashboard-page .project-prompt-actions {
+  position: sticky;
+  bottom: 0;
+  z-index: 30;
+  flex: 0 0 auto;
+  width: 100%;
+  box-sizing: border-box;
+  margin-top: 12px;
+  padding: 14px 0 max(14px, env(safe-area-inset-bottom));
+  background-color: #fff;
+  background-image: none;
+  opacity: 1;
+  isolation: isolate;
+  border-top: 1px solid var(--border, #e5e8ee);
+  box-shadow: 0 -8px 18px rgba(25, 39, 66, 0.08);
+}
+.project-prompt-history { display: flex; flex-direction: column; gap: 6px; margin: 10px 0; }
+.project-prompt-history > div { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 7px 9px; border: 1px solid var(--border, #e5e8ee); border-radius: 8px; font-size: 11px; }
+.project-prompt-history small { flex: 1 1 180px; color: var(--muted, #778); }
+.project-knowledge-form { display: grid; grid-template-columns: minmax(130px, 180px) minmax(180px, 1fr); gap: 8px; margin: 12px 0 18px; }
+.project-knowledge-form textarea, .project-knowledge-form .page-actions { grid-column: 1 / -1; }
+.project-knowledge-form input, .project-knowledge-form select, .project-knowledge-form textarea { width: 100%; border: 1px solid var(--border, #dce1e9); border-radius: 8px; padding: 9px 10px; background: var(--surface, #fff); color: inherit; font: inherit; }
+.project-knowledge-item { position: relative; margin: 10px 0; padding: 12px; border: 1px solid var(--border, #e5e8ee); border-radius: 9px; }
+.project-knowledge-item > div { display: flex; align-items: center; gap: 8px; }
+.project-knowledge-item p { white-space: pre-wrap; line-height: 1.5; font-size: 12px; }
+.project-knowledge-item small { display: block; color: var(--muted, #778); margin-bottom: 8px; }
+@media (max-width: 700px) { .project-knowledge-form { grid-template-columns: 1fr; } .project-knowledge-form textarea, .project-knowledge-form .page-actions { grid-column: auto; } }
+.project-prompt-diff { margin: 8px 0 12px; border: 1px solid var(--border, #e5e8ee); border-radius: 8px; padding: 9px 11px; font-size: 11px; }
+.project-prompt-diff summary { cursor: pointer; font-weight: 650; }
+.project-prompt-diff pre { max-height: 260px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; padding: 9px; background: var(--surface-subtle, #f6f7fa); border-radius: 6px; font: 11px/1.5 ui-monospace, monospace; }
+
+.context-category-dot.retrieved-dot { background: #a855f7; }
+
+.chat-project-context-picker { display:flex; align-items:center; gap:7px; color:#748198; font-size:11px; font-weight:600; }
+.chat-project-context-picker select { max-width:220px; min-width:130px; height:34px; border:1px solid #dfe5ef; border-radius:8px; background:#fff; color:#44516a; padding:0 9px; font:inherit; }
+.chat-project-context-picker select:focus { outline:2px solid #dbe5ff; border-color:#7893e5; }
+@media(max-width:900px) { .chat-project-context-picker span { display:none; }.chat-project-context-picker select { max-width:145px; min-width:100px; } }
+
+
+/* V2.9.5.8 — Project workspace layout and context hierarchy */
+.project-detail-dashboard-page {
+  gap: 0;
+}
+.project-detail-dashboard-page .project-workspace-panel {
+  flex: 0 0 auto;
+  width: 100%;
+  margin: 0;
+  padding: 12px 16px 0;
+  border-radius: 12px 12px 0 0;
+  overflow: visible;
+  box-shadow: 0 2px 10px rgba(30, 48, 78, .035);
+}
+.project-detail-dashboard-page .project-workspace-panel.is-chat-tab {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+.project-detail-dashboard-page .project-workspace-panel.is-project-tab {
+  flex: 0 0 auto;
+  min-height: auto;
+  overflow: visible;
+}
+.project-detail-dashboard-page .project-workspace-heading {
+  min-height: 30px;
+  margin: 0;
+  align-items: center;
+}
+.project-detail-dashboard-page .project-workspace-heading-subtitle {
+  margin-top: 3px;
+  color: #9aa4b3;
+  font-size: 10px;
+  line-height: 1.3;
+}
+.project-detail-dashboard-page .project-workspace-tabs {
+  display: flex;
+  align-items: stretch;
+  min-height: 40px;
+  margin: 8px 0 0;
+  padding: 0 2px;
+  border-bottom: 1px solid #e8edf4;
+  background: #fff;
+  position: relative;
+  top: auto;
+}
+.project-detail-dashboard-page .project-workspace-tabs button {
+  min-height: 40px;
+  padding: 0 15px;
+  font-size: 11px;
+  line-height: 1;
+  border-bottom-width: 2px;
+}
+.project-detail-dashboard-page .project-context-overview {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 11px 2px 13px;
+  border-bottom: 1px solid #edf0f5;
+  background: #fff;
+}
+.project-context-overview-title {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+.project-context-overview-title > div {
+  display: flex;
+  align-items: baseline;
+  gap: 9px;
+  min-width: 0;
+}
+.project-context-overview-title strong {
+  color: #526078;
+  font-size: 11px;
+  font-weight: 700;
+}
+.project-context-overview-title small {
+  color: #9aa4b3;
+  font-size: 9px;
+}
+.project-context-overview-title > span {
+  flex: 0 0 auto;
+  color: #9aa5b5;
+  font-size: 8px;
+  font-weight: 700;
+  letter-spacing: .09em;
+}
+.project-context-overview-metrics {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+}
+.project-context-overview-metrics > div {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+  padding: 8px 11px;
+  border: 1px solid #edf0f5;
+  border-radius: 8px;
+  background: #fafbfd;
+}
+.project-context-overview-metrics > div > span {
+  color: #8994a5;
+  font-size: 9px;
+  font-weight: 600;
+}
+.project-context-overview-metrics strong {
+  color: #3f4d63;
+  font: 700 15px/1.2 Manrope, 'DM Sans', sans-serif;
+}
+.project-context-overview-metrics strong small {
+  color: #9aa4b3;
+  font: 400 9px 'DM Sans', sans-serif;
+}
+.project-context-overview-metrics em {
+  overflow: hidden;
+  color: #9aa4b3;
+  font-size: 8px;
+  font-style: normal;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.project-detail-dashboard-page > .project-task-section,
+.project-detail-dashboard-page > .project-detail-overview {
+  flex: 1 1 auto;
+  min-height: 0;
+  margin: 12px 0 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+.project-detail-dashboard-page > .project-task-section {
+  padding: 18px 20px 22px;
+}
+.project-detail-dashboard-page > .project-detail-overview {
+  padding: 20px 22px;
+}
+.project-detail-dashboard-page .project-prompt-section {
+  gap: 0;
+}
+.project-detail-dashboard-page .project-prompt-editor {
+  flex: 1 1 auto;
+  min-height: 260px;
+  max-height: none;
+  resize: vertical;
+}
+.project-detail-dashboard-page .project-prompt-actions {
+  position: sticky;
+  bottom: -22px;
+  z-index: 30;
+  margin: 12px -20px -22px;
+  padding: 12px 20px max(12px, env(safe-area-inset-bottom));
+  width: calc(100% + 40px);
+  background: #fff;
+  border-top: 1px solid #e8edf4;
+  box-shadow: 0 -6px 16px rgba(35, 49, 73, .06);
+}
+.project-detail-dashboard-page .project-task-section h2 {
+  margin: 0;
+  color: #344157;
+  font: 700 16px/1.3 Manrope, 'DM Sans', sans-serif;
+}
+.project-detail-dashboard-page .project-task-section .section-title-row p {
+  margin: 4px 0 0;
+  color: #8994a5;
+  font-size: 10px;
+  line-height: 1.45;
+}
+.project-detail-dashboard-page .project-task-section .section-title-row {
+  gap: 14px;
+  margin-bottom: 12px;
+}
+.project-detail-dashboard-page .project-task-row {
+  min-height: 46px;
+  font-size: 11px;
+}
+.project-detail-dashboard-page .project-task-header {
+  min-height: 34px;
+  font-size: 9px;
+}
+.project-detail-dashboard-page .project-prompt-meta {
+  margin: 10px 0;
+  padding: 9px 11px;
+  border-radius: 7px;
+  background: #f7f9fc;
+  color: #778397;
+  font-size: 10px;
+}
+.project-detail-dashboard-page .project-prompt-history {
+  margin: 8px 0 12px;
+}
+.project-detail-dashboard-page .project-prompt-editor {
+  width: 100%;
+  border-color: #e1e6ee;
+  border-radius: 9px;
+  background: #fcfdff;
+  font-size: 12px;
+  line-height: 1.6;
+}
+.project-detail-dashboard-page .project-knowledge-item {
+  padding: 14px 15px;
+  background: #fff;
+}
+@media (max-width: 900px) {
+  .project-context-overview-metrics { grid-template-columns: 1fr; }
+  .project-context-overview-title > div { align-items: flex-start; flex-direction: column; gap: 2px; }
+  .project-detail-dashboard-page > .project-task-section { padding: 14px; }
+  .project-detail-dashboard-page .project-prompt-actions {
+    margin-left: -14px;
+    margin-right: -14px;
+    width: calc(100% + 28px);
+    padding-left: 14px;
+    padding-right: 14px;
+  }
+}
+
+/* V2.9.5.9 — compact project breadcrumb, tab-specific context and readable plan history */
+.breadcrumb-link {
+  border: 0; padding: 0; background: transparent; color: #647cae; font: inherit; cursor: pointer;
+}
+.breadcrumb-link:hover { color: #3f61bd; text-decoration: underline; }
+.breadcrumb-current-project { max-width: min(48vw, 620px); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: #3f4b5e; }
+.topbar-project-status { margin-right: 10px; white-space: nowrap; }
+.dashboard-page.project-detail-dashboard-page { padding-top: 4px; }
+.project-detail-dashboard-page .project-workspace-panel { margin-top: 0; }
+.project-detail-dashboard-page .project-workspace-heading-subtitle { display: none; }
+.project-detail-dashboard-page .project-context-overview { margin-top: 0; }
+.project-detail-dashboard-page .project-task-section { margin-top: 10px; }
+.task-plan-versions-heading { display:flex; align-items:baseline; justify-content:space-between; gap:12px; margin-bottom:7px; }
+.task-plan-versions-heading > strong { margin:0; }
+.task-plan-versions-heading > small { color:#929baa; font-size:9px; }
+.task-plan-version-row { gap:8px !important; }
+.task-plan-version-view {
+  display:grid; grid-template-columns:46px 120px minmax(120px,1fr) auto; align-items:center; gap:10px;
+  flex:1 1 auto; min-width:0; min-height:34px; padding:3px 5px; border:0; border-radius:6px;
+  background:transparent; text-align:left; color:#667286; cursor:pointer;
+}
+.task-plan-version-view:hover { background:#f5f7fb; }
+.task-plan-version-view > span:first-child { font-weight:600; color:#526078; }
+.task-plan-version-view em { font-style:normal; color:#7183b7; text-transform:capitalize; }
+.task-plan-version-view small { overflow:hidden; color:#929baa; text-overflow:ellipsis; white-space:nowrap; }
+.task-plan-version-view .version-view-hint { color:#647cbd; font-size:9px; opacity:0; transition:opacity .15s; }
+.task-plan-version-view:hover .version-view-hint,
+.task-plan-version-view:focus-visible .version-view-hint { opacity:1; }
+.task-plan-version-backdrop { position:fixed; inset:0; z-index:300; display:grid; place-items:center; padding:24px; background:rgba(22,32,49,.42); }
+.task-plan-version-modal { display:flex; flex-direction:column; width:min(760px,96vw); max-height:min(82vh,820px); overflow:hidden; border:1px solid #e4e9f1; border-radius:13px; background:#fff; box-shadow:0 24px 70px rgba(20,31,50,.24); }
+.task-plan-version-modal > header { display:flex; align-items:flex-start; justify-content:space-between; gap:16px; padding:18px 20px 12px; border-bottom:1px solid #edf0f5; }
+.task-plan-version-modal > header span { color:#929baa; font-size:9px; font-weight:700; letter-spacing:.1em; }
+.task-plan-version-modal > header h2 { margin:4px 0; color:#344157; font-size:19px; }
+.task-plan-version-modal > header p { margin:0; color:#8b96a7; font-size:10px; text-transform:capitalize; }
+.task-plan-version-summary { padding:10px 20px; background:#f8f9fc; color:#657187; font-size:11px; }
+.task-plan-version-content { padding:14px 20px 18px; overflow:auto; }
+.task-plan-version-content h3 { margin:5px 0 9px; color:#526078; font-size:12px; }
+.task-plan-history-task { display:grid; grid-template-columns:minmax(0,1fr) 75px 100px; align-items:center; gap:12px; padding:9px 10px; border-bottom:1px solid #edf0f5; color:#68758a; font-size:10px; }
+.task-plan-history-task strong { display:block; color:#435169; font-size:11px; }
+.task-plan-history-task small { display:block; margin-top:3px; color:#929baa; font-size:9px; }
+.task-plan-history-dependency,.task-plan-history-empty { padding:7px 10px; color:#7f8a9c; font-size:10px; }
+.task-plan-version-modal > footer { display:flex; align-items:center; justify-content:space-between; gap:12px; padding:12px 20px; border-top:1px solid #edf0f5; background:#fff; }
+.task-plan-version-modal > footer span { color:#929baa; font-size:9px; }
+@media(max-width:760px) {
+ .breadcrumb-current-project { max-width:40vw; }
+ .task-plan-version-view { grid-template-columns:36px 90px minmax(0,1fr); }
+ .task-plan-version-view .version-view-hint { display:none; }
+ .task-plan-history-task { grid-template-columns:minmax(0,1fr) 60px; }
+ .task-plan-history-task > span:last-child { grid-column:2; }
+ .task-plan-version-modal > footer { align-items:flex-start; flex-direction:column; }
+}
+
+
+/* V2.9.5.10 — Project Prompt content is opened in a version dialog. */
+.project-prompt-history-list { display:flex; flex-direction:column; gap:0; }
+.project-prompt-history-hint { margin:4px 0 9px; color:#929baa; font-size:10px; }
+.project-prompt-version-row {
+  display:grid;
+  grid-template-columns:180px minmax(0,1fr) 92px;
+  align-items:center;
+  gap:12px;
+  width:100%;
+  min-height:42px;
+  padding:8px 11px;
+  border:1px solid #e5eaf1;
+  border-radius:8px;
+  background:#fff;
+  text-align:left;
+  cursor:pointer;
+  transition:background .15s,border-color .15s;
+}
+.project-prompt-version-row + .project-prompt-version-row { margin-top:6px; }
+.project-prompt-version-row:hover,.project-prompt-version-row:focus-visible { background:#f7f9fd; border-color:#cbd6ec; outline:none; }
+.project-prompt-version-name { color:#526078; font-size:11px; font-weight:700; text-transform:capitalize; }
+.project-prompt-version-row small { overflow:hidden; color:#929baa; font-size:10px; text-overflow:ellipsis; white-space:nowrap; }
+.project-prompt-version-open { color:#5976c8; font-size:10px; font-weight:600; text-align:right; }
+.project-prompt-policy-note { margin-top:12px; padding:10px 12px; border:1px solid #e8edf5; border-radius:8px; background:#f8fafd; color:#78859a; font-size:10px; line-height:1.55; }
+.project-prompt-policy-note strong { color:#526078; }
+.prompt-version-modal { width:min(1000px,96vw); max-height:min(88vh,900px); }
+.prompt-version-modal-meta { display:flex; justify-content:space-between; gap:12px; padding:10px 20px; background:#f8f9fc; color:#6e7b90; font-size:10px; }
+.prompt-version-modal-meta span { flex:0 0 auto; color:#5874c4; font-weight:700; text-transform:capitalize; }
+.prompt-version-modal-editor { flex:1 1 auto; min-height:260px; padding:14px 20px; overflow:auto; }
+.prompt-version-modal-editor textarea { display:block; width:100%; min-height:50vh; resize:vertical; box-sizing:border-box; padding:14px; border:1px solid #e1e6ee; border-radius:8px; background:#fcfdff; color:#344157; font:12px/1.65 ui-monospace,SFMono-Regular,Menlo,monospace; }
+.prompt-version-modal-actions { display:flex; align-items:center; justify-content:flex-end; flex-wrap:wrap; gap:8px; }
+.prompt-version-modal > footer { align-items:center; }
+@media(max-width:760px) {
+ .project-prompt-version-row { grid-template-columns:minmax(0,1fr) 80px; gap:5px 8px; }
+ .project-prompt-version-row small { grid-column:1 / -1; grid-row:2; }
+ .project-prompt-version-open { grid-column:2; grid-row:1; }
+ .prompt-version-modal-meta { flex-direction:column; }
+ .prompt-version-modal > footer { align-items:stretch; }
+ .prompt-version-modal-actions { justify-content:flex-start; }
+}

@@ -39,8 +39,9 @@ def assemble_runtime_prompt(
     agent_catalog: list[dict[str, str]] | None = None,
     project_catalog: list[dict[str, str]] | None = None,
     runtime_environment: dict[str, Any] | None = None,
+    compact_task_planning: bool = False,
 ) -> str:
-    """Build the canonical P0-P6 prompt for Main Agent or a Specialist Agent."""
+    """Build the canonical P0-P6 prompt; task planning can use a bounded profile."""
     session_context = session_context or {}
     p0 = _read("system/p0_platform_safety.md")
     p1 = _read("system/p1_system_core.md")
@@ -60,6 +61,32 @@ def assemble_runtime_prompt(
     if not project_id:
         p4 = "# P4 — Project Instructions\nThis request is not associated with a project."
         project_meta = {"project_id": None, "status": "not_applicable", "version": 0}
+
+    if compact_task_planning and agent_id == "main_agent":
+        compact_role = (
+            "You are the Main Agent acting as Project Planner. For an existing bound Project, "
+            "read its current tasks, then decompose the approved objective and scope into a "
+            "complete, actionable task plan. Each task needs a unique task_key, concise name, "
+            "description, deliverables, completion criteria, priority and estimated effort. "
+            "Define dependencies only where required and avoid cycles. Do not create a Proposal, "
+            "placeholder task, Team, Assignment or start execution. When the user explicitly asks to write the decomposed tasks to the Task table, that request itself authorises the batch save; do not ask for redundant confirmation. Call create_project_task_plan once with the complete task list and dependencies. "
+            "The backend supplies the trusted Project ID from this Chat. Report actual saved task "
+            "IDs and plan status only from the tool result. If no Project is bound, stop and ask "
+            "the user to open a Chat from the intended Project. Keep the plan concise."
+        )
+        p4 = p4[:7000] + ("\n[Project Prompt excerpt truncated for bounded task-planning context.]" if len(p4) > 7000 else "")
+        p5 = "# P5 — Task Planning Session\n" + " | ".join((
+            f"Chat={_safe_text(session_context.get('conversation_id'))}",
+            f"Project={_safe_text(project_id, 'none')}",
+            f"Model={_safe_text(session_context.get('model'), 'runtime-selected')}",
+            f"P4={project_meta.get('status', 'unknown')}@{project_meta.get('version', 0)}",
+        ))
+        p0_5 = "# P0.5 — Runtime\nUse only tools explicitly supplied in this request."
+        p2 = "# P2 — Main Agent Task Planning Role\n" + compact_role
+        layers = [p0, p0_5, p1, p2, p3, p4, p5]
+        if current_instruction is not None:
+            layers.append("# P6 — Current User Request / Task Instruction\n" + (current_instruction or "").strip())
+        return "\n\n---\n\n".join(layer for layer in layers if layer.strip())
 
     # P5 is compact metadata, not a second copy of project/agent prompts.
     p5_lines = [
@@ -115,6 +142,7 @@ def assemble_main_agent_prompt(
     project_id: str | None = None,
     project_catalog: list[dict[str, str]] | None = None,
     runtime_environment: dict[str, Any] | None = None,
+    compact_task_planning: bool = False,
 ) -> str:
     """Backward-compatible Main Agent wrapper around the canonical P0-P6 builder."""
     project_context = project_context or {}
@@ -133,4 +161,5 @@ def assemble_main_agent_prompt(
         agent_catalog=agent_catalog,
         project_catalog=project_catalog,
         runtime_environment=runtime_environment,
+        compact_task_planning=compact_task_planning,
     )

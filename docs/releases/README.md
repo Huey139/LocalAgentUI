@@ -4,9 +4,14 @@ This directory contains selected release-specific implementation notes. For the 
 
 ## Current release
 
+- **V2.9.1** — embedded Project Chat and completed five Project tabs. See [V2.9.1 release note](V2_9_1_EMBEDDED_PROJECT_CHAT.md).
+- **V2.9.0** — Project Workspace foundation. See [V2.9.0 release note](V2_9_0_PROJECT_WORKSPACE_FOUNDATION.md).
 - **V2.8.8** — project-initiation routing improvements. See the root [Changelog](../../CHANGELOG.md) for the exact fixes and tests.
 
 ## Selected release notes
+
+- [V2.9.1 — Embedded Project Chat and Complete Project Tabs](V2_9_1_EMBEDDED_PROJECT_CHAT.md)
+- [V2.9.0 — Project Workspace Foundation](V2_9_0_PROJECT_WORKSPACE_FOUNDATION.md)
 
 - [V2.8.7 — Work Modes and Main Agent Orchestration](../architecture/V2_8_7_WORK_MODES_AND_ORCHESTRATION.md)
 - [V2.8.0 — Context & Memory Foundation](V2_8_0_CONTEXT_MEMORY_FOUNDATION.md)

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import difflib
 import os
 import re
 import shutil
@@ -142,7 +143,19 @@ def get_project_prompt(project_id: str) -> dict[str, Any]:
         draft_path = _project_dir(project_id) / "drafts" / f"v{candidate_version:04d}.md"
         if draft_path.is_file():
             content = draft_path.read_text(encoding="utf-8")
-    return {**metadata, "content": content}
+    active_content = ""
+    active_version = metadata.get("active_version")
+    if active_version:
+        active_path = _project_dir(project_id) / "versions" / f"v{int(active_version):04d}.md"
+        if active_path.is_file():
+            active_content = active_path.read_text(encoding="utf-8")
+    diff = ""
+    if metadata.get("status") == "pending_review" and active_content:
+        diff = "".join(difflib.unified_diff(
+            active_content.splitlines(keepends=True), content.splitlines(keepends=True),
+            fromfile=f"active-v{active_version}", tofile=f"candidate-v{metadata.get('version', 0)}"
+        ))
+    return {**metadata, "content": content, "active_content": active_content, "diff": diff}
 
 
 def update_project_prompt(project_id: str, content: str, change_summary: str) -> dict[str, Any]:
@@ -152,12 +165,12 @@ def update_project_prompt(project_id: str, content: str, change_summary: str) ->
     if current["status"] == "missing":
         raise FileNotFoundError("Project prompt has not been initialised.")
     next_version = int(current.get("version", 0)) + 1
-    clean_content = content.strip() + "\\n"
+    clean_content = content.strip() + "\n"
     version_dir = _project_dir(project_id) / "versions"
     version_dir.mkdir(parents=True, exist_ok=True)
     _atomic_write(version_dir / f"v{next_version:04d}.md", clean_content)
 
-    metadata = {k: v for k, v in current.items() if k != "content"}
+    metadata = {k: v for k, v in current.items() if k not in {"content", "active_content", "diff"}}
     has_active_baseline = bool(metadata.get("active_version"))
     if has_active_baseline:
         # Keep the single canonical project_prompt.md unchanged until Product Owner activation.
@@ -181,23 +194,60 @@ def update_project_prompt(project_id: str, content: str, change_summary: str) ->
     return get_project_prompt(project_id)
 
 
-def activate_project_prompt(project_id: str) -> dict[str, Any]:
+def activate_project_prompt(project_id: str, version: int | None = None) -> dict[str, Any]:
+    """Activate exactly one immutable Project Prompt version.
+
+    The selected version becomes the sole active version. Any previously active
+    version is marked superseded. A newer, unapproved candidate remains pending
+    review and is kept separate from the canonical active P4 file.
+    """
     current = get_project_prompt(project_id)
     if current["status"] == "missing":
         raise FileNotFoundError("Project prompt has not been initialised.")
-    candidate_content = current.get("content", "").strip() + "\\n"
-    # project_prompt.md is the single canonical P4 file; activation atomically replaces it.
-    _atomic_write(_prompt_path(project_id), candidate_content)
-    metadata = {k: v for k, v in current.items() if k != "content"}
-    metadata["status"] = "active"
-    metadata["active_version"] = metadata.get("version", 0)
-    metadata["approved_at"] = _now()
-    metadata["updated_at"] = _now()
+
+    metadata = {k: v for k, v in current.items() if k not in {"content", "active_content", "diff"}}
+    selected_version = int(version if version is not None else metadata.get("version", 0))
+    if selected_version < 1:
+        raise ValueError("A valid Project Prompt version must be selected.")
+
+    version_content = read_project_prompt_version(project_id, selected_version)
+    if not version_content.strip():
+        raise ValueError(f"Project Prompt version {selected_version} is empty.")
+
+    # Canonical P4 always contains the selected active version.
+    _atomic_write(_prompt_path(project_id), version_content.strip() + "\\n")
+
+    approved_at = _now()
     versions = list(metadata.get("versions", []))
+    selected_found = False
     for item in versions:
-        if item.get("version") == metadata["active_version"]:
+        item_version = int(item.get("version", 0))
+        if item_version == selected_version:
             item["status"] = "active"
-            item["approved_at"] = metadata["approved_at"]
+            item["approved_at"] = approved_at
+            selected_found = True
+        elif item.get("status") == "active":
+            item["status"] = "superseded"
+            item["superseded_at"] = approved_at
+    if not selected_found:
+        versions.append({
+            "version": selected_version,
+            "status": "active",
+            "created_at": approved_at,
+            "approved_at": approved_at,
+            "change_summary": "Activated Project Prompt version."
+        })
+
+    latest_version = int(metadata.get("version", 0))
+    # Keep the latest candidate visible when activating an older historical version.
+    has_pending_candidate = any(
+        int(item.get("version", 0)) > selected_version and item.get("status") == "pending_review"
+        for item in versions
+    )
+    metadata["active_version"] = selected_version
+    metadata["status"] = "pending_review" if has_pending_candidate else "active"
+    metadata["approved_at"] = approved_at
+    metadata["updated_at"] = approved_at
     metadata["versions"] = versions
     _atomic_write(_metadata_path(project_id), json.dumps(metadata, ensure_ascii=False, indent=2))
     return get_project_prompt(project_id)
@@ -234,3 +284,22 @@ def load_project_prompt(project_id: str | None) -> tuple[str, dict[str, Any]]:
         "project_id": project_id, "status": status, "version": version,
         "candidate_version": metadata.get("version", 0), "active_version": active_version,
     }
+
+
+def list_project_prompt_versions(project_id: str) -> list[dict[str, Any]]:
+    metadata = _read_metadata(project_id)
+    versions = sorted(metadata.get("versions", []), key=lambda item: int(item.get("version", 0)), reverse=True)
+    return versions
+
+
+def read_project_prompt_version(project_id: str, version: int) -> str:
+    path = _project_dir(project_id) / "versions" / f"v{int(version):04d}.md"
+    if not path.is_file():
+        raise FileNotFoundError(f"Project Prompt version {version} does not exist.")
+    return path.read_text(encoding="utf-8")
+
+
+def rollback_project_prompt(project_id: str, version: int, change_summary: str = "Rollback to an earlier Project Prompt version.") -> dict[str, Any]:
+    # Rollback is recorded as a new candidate version; history remains immutable.
+    content = read_project_prompt_version(project_id, version)
+    return update_project_prompt(project_id, content, f"{change_summary} Source version: {version}.")

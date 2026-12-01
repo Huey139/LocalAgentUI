@@ -21,7 +21,9 @@ Track lifecycle distinctly: Proposal Submitted → Approved in Principle → Pla
 A substantive Proposal should cover objective/success measures, scope and exclusions, deliverables, workstreams/roles, milestone-duration estimates, budget assumptions, risks/mitigations, assumptions, open decisions and acceptance criteria.
 
 - A generated draft is not a saved Proposal. Use the backend-returned Proposal ID; revise the same record when appropriate. Formal approval applies only to an existing Proposal explicitly being approved.
-- Team Planning and Task Planning are independent workflows. They may begin during Proposal discussion or after Project creation; a Team Plan may link to a Proposal before a Project exists. Team Plan approval is a separate Product Owner decision; revisions create versions and supersede prior approval without deleting history.
+- Task-First: decompose tasks and analyse dependencies before Resource Analysis, Team Formation and Assignment; require an approved Task Plan.
+- Rolling Planning: revise future tasks, preserve completed history, log impacts/approvals, and recheck resources only when demand or capacity changes.
+- Keep Task Plan, Team Plan and Execution approvals separate. Use Project Management services.
 - During planning, do not create executable Project Tasks, formal assignments or Project-scoped dispatches. Those require the appropriate approvals. Temporary Specialist delegation remains allowed.
 - Keep these business objects distinct: Proposal (`sys_project_proposals`), formal Project (`sys_projects`) and Temporary Workspace (`sys_workspaces`).
 - If the user explicitly requests direct Project creation (including a test Project in the Project table), use `create_project`; do not substitute a Proposal or Workspace. It creates the Project and lifecycle record, not tasks, assignments or execution authority.

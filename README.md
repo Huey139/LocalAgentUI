@@ -6,7 +6,7 @@ LocalAgentUI is an experimental, local-first application for organising AI agent
 
 > **Project status: experimental / active development.** LocalAgentUI is primarily developed and tested on macOS. It is a personal software project, not a production-ready enterprise platform. Features, APIs and database schemas may change between releases.
 
-> **Documentation baseline: V2.8.8.** The capability and implementation descriptions in this README are aligned with the V2.8.8 source package.
+> **Documentation baseline: V2.9.5.** The capability and implementation descriptions in this README are aligned with the V2.9.5 source package.
 
 ## What the application does
 
@@ -34,6 +34,21 @@ An existing Project binding supplies context; it does not force every turn into 
 - Supports direct Project creation when explicitly requested, separately from Proposal drafting and temporary work.
 - Connects Chats with business context such as Proposals and Projects.
 - Provides Temporary, Project and Global workspaces, an Artifact Registry and execution evidence.
+
+### Project Workspace and embedded Chat
+
+- Project details provide five dedicated tabs: Workspace, Overview, Tasks, Team and Project Prompt.
+- Workspace uses a two-pane layout with a project-scoped Chat List and an embedded conversation window; selecting a Chat does not navigate away from the Project.
+- Project Chats retain independent histories and support New, Rename, Pin, Delete, history restoration and continued Main Agent conversations.
+- The Project Workspace reuses the existing Chat endpoints and persistence model. V2.9.5 adds migration v010 for Task Plan versions, Rolling Planning change logs, formal Teams and Team Members; existing Task and Agent assignment records are retained.
+
+### Task-First Project Management (V2.9.5)
+
+- Task decomposition and dependency analysis precede Resource Analysis, Team Formation and Task Assignment.
+- Supports Task Plan snapshots, approval state, Rolling Planning change logs and impact tracking for downstream tasks.
+- Adds formal Project Team and Team Member records; Task Assignments can reference a Team Member while retaining legacy Agent assignment compatibility.
+- Team formation requires an approved Task Plan and an owner-approved Team Plan. It does not authorize execution.
+- Task Plan analysis/version and Team/member APIs are available; the Tasks and Team tabs expose plan review and persisted team membership.
 
 ### Prompt, context and memory
 

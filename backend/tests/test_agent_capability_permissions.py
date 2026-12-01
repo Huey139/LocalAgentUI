@@ -37,7 +37,7 @@ class CapabilityPermissionResolutionTests(unittest.TestCase):
     def test_agent_registry_persists_capabilities_direct_and_denied_tools(self):
         with tempfile.TemporaryDirectory() as temp:
             config = Path(temp) / "agents.json"
-            role_dir = Path(__file__).parent / "prompts" / "roles"
+            role_dir = Path(__file__).parent.parent / "prompts" / "roles"
             registry = AgentRegistry(role_directory=role_dir, config_path=config)
             created = registry.create_custom({
                 "display_name": "Capability Test Agent",
