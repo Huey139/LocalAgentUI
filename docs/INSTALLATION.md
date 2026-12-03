@@ -116,7 +116,15 @@ Terminal 1, backend:
 ```bash
 PYTHON_BIN="${PYTHON_BIN:-python3}"
 "$PYTHON_BIN" -m pip install -r backend/requirements.txt
-"$PYTHON_BIN" -m uvicorn backend.main:app --host 127.0.0.1 --port 8000
+# Configure the same logging controls used by START_LOCAL_AGENT.command.
+export LOG_ENABLED=true
+export LOG_MODE=NORMAL
+export LOG_LEVEL=
+export LOG_ACCESS_ENABLED=true
+export LOG_RUNTIME_ENABLED=true
+export LOG_MAX_SIZE_MB=10
+export LOG_BACKUP_COUNT=10
+"$PYTHON_BIN" -m backend.run
 ```
 
 Terminal 2, frontend:

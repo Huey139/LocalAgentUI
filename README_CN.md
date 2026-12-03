@@ -168,3 +168,13 @@ data/          本地 SQLite 数据库（由 Git 忽略）
 ## 开源许可
 
 本项目采用 [Apache License 2.0](LICENSE) 许可证。
+
+
+## V2.10.0 — 自主项目执行基础
+
+V2.10.0 将项目执行授权、依赖感知的任务就绪判断、Specialist Agent 分配与串行派发、执行结果持久化及结果审查连接起来。详细 API、权限边界、数据库 Migration 和当前限制见 [V2.10.0 发布说明](docs/releases/V2.10.0.md)。
+
+
+## 结构化日志（V2.10.8.0）
+
+Backend 使用统一的 Structured JSON Logging。可在 `START_LOCAL_AGENT.command` 顶部的 Logging Configuration 区域设置日志开关、模式、级别、Access / Model Runtime 日志通道以及轮转参数。详细说明见 `docs/architecture/STRUCTURED_LOGGING.md`。

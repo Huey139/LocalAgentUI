@@ -4,7 +4,24 @@ set -Eeuo pipefail
 ROOT="$(cd "$(dirname "$0")" && pwd)"
 RUN_DIR="$ROOT/.local-agent-run"
 mkdir -p "$RUN_DIR"
-BACKEND_LOG="$RUN_DIR/backend.log"
+
+# ============================================================
+# Logging Configuration (edit these values before starting)
+# ============================================================
+LOG_ENABLED=true                 # true / false
+LOG_MODE="NORMAL"                # FULL / NORMAL / ERROR_ONLY / DISABLED
+LOG_LEVEL=""                     # Optional override: DEBUG / INFO / WARNING / ERROR / CRITICAL
+LOG_ACCESS_ENABLED=true          # HTTP access log channel
+LOG_RUNTIME_ENABLED=true         # Model Runtime log channel
+LOG_MAX_SIZE_MB=10               # Per-file rotation size
+LOG_BACKUP_COUNT=10              # Rotated files retained per channel
+
+export LOG_ENABLED LOG_MODE LOG_LEVEL
+export LOG_ACCESS_ENABLED LOG_RUNTIME_ENABLED
+export LOG_MAX_SIZE_MB LOG_BACKUP_COUNT
+export LOCAL_AGENT_RUN_DIR="$RUN_DIR"
+
+BACKEND_LOG="$RUN_DIR/backend-startup.stderr.log"
 FRONTEND_LOG="$RUN_DIR/frontend.log"
 
 say() { printf "\n[Local Agent] %s\n" "$1"; }
@@ -43,8 +60,8 @@ is_our_listener() {
 say "项目目录：$ROOT"
 say "检查并启动后端（端口 8000）..."
 if port_is_listening 8000; then
-  is_our_listener 8000 "$ROOT" "uvicorn backend.main:app" || fail "端口 8000 已被其他程序占用；为避免误操作，没有启动或关闭该进程。"
-  say "检测到本项目后端已经运行，不重复启动。"
+  is_our_listener 8000 "$ROOT" "backend.run" || fail "端口 8000 已被其他程序占用；为避免误操作，没有启动或关闭该进程。"
+  say "检测到本项目后端已经运行，不重复启动；日志配置变更需停止后重新启动才会生效。"
 else
   if [ ! -d "$ROOT/.venv" ]; then
     say "首次运行：创建 Python 虚拟环境并安装后端依赖..."
@@ -56,7 +73,7 @@ else
   fi
   (
     cd "$ROOT"
-    nohup "$ROOT/.venv/bin/python" -m uvicorn backend.main:app --host 127.0.0.1 --port 8000 >"$BACKEND_LOG" 2>&1 </dev/null &
+    nohup "$ROOT/.venv/bin/python" -m backend.run >/dev/null 2>>"$BACKEND_LOG" </dev/null &
     echo $! > "$RUN_DIR/backend.pid"
   )
 fi
@@ -81,6 +98,7 @@ sleep 3
 port_is_listening 8000 || { say "后端未能启动。最近日志："; tail -n 35 "$BACKEND_LOG" 2>/dev/null || true; fail "后端启动失败。"; }
 port_is_listening 5173 || { say "前端未能启动。最近日志："; tail -n 35 "$FRONTEND_LOG" 2>/dev/null || true; fail "前端启动失败。"; }
 
+say "日志模式：$([ "$LOG_ENABLED" = "true" ] && echo "$LOG_MODE" || echo "DISABLED")；日志目录：$RUN_DIR/logs"
 say "Local Agent 已启动。"
 say "前端：http://127.0.0.1:5173"
 say "后端：http://127.0.0.1:8000"

@@ -107,6 +107,16 @@ def initialise_project_prompt(project_id: str, project: dict[str, Any], proposal
 ## Assumptions
 {json.dumps(assumptions, ensure_ascii=False, indent=2) if assumptions else 'No assumptions recorded.'}
 
+## Data Requirements & Usage Policy
+- Define required business data, fields, scope, granularity, and quality expectations for this project.
+- Define the project-level data selection policy here (for example, use a rolling window of the latest 24 months).
+- Express relative date windows as policy, not hardcoded calendar dates. Resolve the actual start and end dates at runtime using the latest valid date available in the selected resource.
+- Do not assume that an uploaded file belongs exclusively to this project. Discover reusable resources in the Global Resource Registry and bind only resources selected for this project.
+- Separate the logical resource from its physical file/version. Record the selected resource and version for reproducibility when a task executes.
+- Do not silently widen or narrow the approved data window, substitute missing fields, or change the requested granularity. Report material data gaps to the Main Agent.
+- Before project approval, assess whether required data exists and is accessible. If requirements are not yet defined, mark data feasibility as not assessed rather than ready.
+- At task execution, convert this policy into an explicit data selection configuration and pass the resolved resource, version, schema, filters, and access reference through Task Context.
+
 ## Project-wide Instructions
 - All agents working on this project must follow this project prompt.
 - Do not silently change approved scope, deliverables, budget, timeline, or acceptance criteria.

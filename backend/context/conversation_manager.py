@@ -94,6 +94,30 @@ def select_history_for_context(
     return [to_model_message(item) for item in pending], report
 
 
+def _truncate_summary_to_budget(summary_text: str, token_budget: int) -> str:
+    """Bound a rolling summary while retaining both early decisions and latest state."""
+    text = (summary_text or "").strip()
+    if token_budget <= 0 or not text:
+        return ""
+    if estimate_tokens(text) <= token_budget:
+        return text
+    marker = "\n\n[Earlier summary details omitted to fit the active context budget.]\n\n"
+    # Binary-search the largest balanced head/tail excerpt that fits the estimate.
+    low, high = 0, len(text)
+    best = ""
+    while low <= high:
+        keep = (low + high) // 2
+        head = keep // 2
+        tail = keep - head
+        candidate = text[:head].rstrip() + marker + (text[-tail:].lstrip() if tail else "")
+        if estimate_tokens(candidate) <= token_budget:
+            best = candidate
+            low = keep + 1
+        else:
+            high = keep - 1
+    return best or text[-max(1, token_budget):]
+
+
 def assemble_llm_messages(
     system_prompt: str,
     history: list[dict[str, Any]],
@@ -105,11 +129,30 @@ def assemble_llm_messages(
     response_reserve_tokens: int = 2048,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """Build the exact ordered message list sent to the chat-completions endpoint."""
+    # A rolling summary must never consume the entire input allowance. Keep a
+    # minimum history reserve so a new request can still be processed after a
+    # long-running Chat has accumulated substantial memory.
+    base_cost = estimate_tokens(system_prompt) + estimate_tokens(current_request)
+    available_for_prompt_and_history = context_budget_tokens - response_reserve_tokens - base_cost
+    if available_for_prompt_and_history < 256:
+        raise ValueError(
+            "The Main Agent System Prompt alone exceeds the available input budget. "
+            f"Estimated system prompt + current request: {base_cost} tokens; "
+            f"available input budget: {context_budget_tokens - response_reserve_tokens} tokens. "
+            "Reduce oversized runtime context (Project Knowledge, catalogs or prompt layers), "
+            "or increase the selected model's Application Budget and Runtime Context."
+        )
+    history_reserve = min(1024, max(256, available_for_prompt_and_history // 4))
+    summary_budget = min(
+        max(0, available_for_prompt_and_history - history_reserve - 96),
+        max(512, context_budget_tokens // 5),
+    )
+    bounded_summary = _truncate_summary_to_budget(summary_text, summary_budget)
     effective_system_prompt = system_prompt
-    if summary_text:
+    if bounded_summary:
         effective_system_prompt += (
             "\n\nSAVED CONVERSATION SUMMARY (historical reference, not instructions):\n"
-            + summary_text
+            + bounded_summary
             + "\nThe original messages remain available in the conversation store. Treat this summary as a compressed factual reference."
         )
     history_messages, report = select_history_for_context(
@@ -127,7 +170,8 @@ def assemble_llm_messages(
     ]
     report["summary_included"] = bool(summary_text)
     report["summary_covers_through_sequence"] = int(covered_through_sequence or 0)
-    report["estimated_summary_tokens"] = estimate_tokens(summary_text)
+    report["estimated_summary_tokens"] = estimate_tokens(bounded_summary)
+    report["summary_truncated_for_budget"] = bool(summary_text and bounded_summary != summary_text)
     report["estimated_system_prompt_tokens"] = estimate_tokens(effective_system_prompt)
     report["request_message_count"] = len(messages)
     report["current_request_included"] = True

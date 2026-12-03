@@ -17,6 +17,7 @@ from ..tools.sqlite_operations import register_sqlite_operation_tools
 from ..tools.tool_registry import ToolRegistry
 from ..tools.file_management_tools import WorkspaceFileManager, register_file_tools
 from ..capability_catalog import resolve_agent_tool_permissions
+from ..core.ollama_native import ollama_native_chat
 from .agent_registry import AgentDefinition
 
 
@@ -177,20 +178,36 @@ class AgentRuntime:
                 {"role": "system", "content": system_prompt},
                 {"role": "user", "content": "# P6 — Main Agent Task Instruction\n" + task.strip()},
             ]
+            # All Specialist model calls must use the same per-model Runtime Profile
+            # as Main Agent. Import lazily to avoid the main app/router import cycle.
+            from ..main import _ensure_ollama_model_runtime, _get_model_runtime_config
+            runtime = await _ensure_ollama_model_runtime(selected_model)
+            runtime_profile = _get_model_runtime_config(selected_model)
+            if runtime.get("status") != "applied":
+                raise RuntimeError(
+                    f"Specialist model runtime configuration was not applied for {selected_model}: "
+                    f"{runtime.get('detail') or runtime.get('status')}"
+                )
+
             async with httpx.AsyncClient(timeout=httpx.Timeout(self.timeout_seconds, connect=10.0)) as client:
                 for _ in range(6):
                     body: dict[str, Any] = {"model": selected_model, "messages": messages, "stream": False}
                     schemas = tool_manager.schemas()
                     if schemas:
                         body["tools"] = schemas
-                        body["tool_choice"] = "auto"
-                    response = await client.post(
-                        f"{self.base_url}/chat/completions",
-                        headers={"Authorization": "Bearer ollama"},
-                        json=body,
+                    payload = await ollama_native_chat(
+                        client, self.base_url, body,
+                        num_ctx=int(runtime_profile["num_ctx"]),
                     )
-                    response.raise_for_status()
-                    payload = response.json()
+                    # Confirm the runtime still matches after this inference request.
+                    from ..main import _ollama_runtime_status
+                    live = await _ollama_runtime_status(selected_model)
+                    actual = live.get("actual_runtime_context")
+                    if not live.get("loaded") or actual is None or int(actual) != int(runtime_profile["num_ctx"]):
+                        raise RuntimeError(
+                            f"Ollama runtime context mismatch after Specialist inference: "
+                            f"expected {runtime_profile['num_ctx']}, got {actual!r}."
+                        )
                     choices = payload.get("choices") if isinstance(payload, dict) else None
                     message = choices[0].get("message", {}) if isinstance(choices, list) and choices else {}
                     if not isinstance(message, dict):

@@ -15,6 +15,7 @@ from .project_prompts import get_project_prompt, PROMPT_ROOT
 from .capability_catalog import list_system_capabilities
 from .context.runtime_environment import build_runtime_environment, format_runtime_environment
 from .tools.tool_registry import ToolRegistry
+from .core.ollama_native import ollama_native_chat
 
 router = APIRouter(prefix='/api/v1', tags=['Project Team Orchestration'])
 WORKSPACE = Path(os.getenv('AGENT_WORKSPACE', str(Path.home() / 'AgentWorkspace'))).expanduser()
@@ -163,11 +164,21 @@ Return exactly one JSON object with keys: project_summary, workstreams, risks, a
 Each workstream must contain: name, objective, required_capabilities, required_tools, candidate_agent_ids, rationale, confidence.
 For software/application/platform/system projects, include a distinct QA/testing workstream unless testing is explicitly out of scope. QA is a first-class delivery responsibility, not an optional afterthought.
 Use ONLY capability IDs, tool IDs/function names, and agent IDs present in the supplied catalogs. Never invent an Agent, Tool, capability, model, permission, or availability claim. candidate_agent_ids may contain multiple ranked candidates. required_tools must be genuinely necessary for the workstream; do not request tools speculatively. If no registered Specialist can cover the work, leave candidate_agent_ids empty and explain the gap. Distinguish assumptions from confirmed project facts. Do not authorize execution or create tasks.'''
+    # Team planning is another Main Agent model entry point. It must not bypass
+    # the selected model's persisted Runtime Profile.
+    from .main import _ensure_ollama_model_runtime, _get_model_runtime_config
+    runtime = await _ensure_ollama_model_runtime(model)
+    runtime_profile = _get_model_runtime_config(model)
+    if runtime.get("status") != "applied":
+        raise RuntimeError(
+            f"Team Planner model runtime configuration was not applied for {model}: "
+            f"{runtime.get('detail') or runtime.get('status')}"
+        )
+
     async with httpx.AsyncClient(timeout=httpx.Timeout(180.0, connect=10.0)) as client:
-        response = await client.post(
-            f'{OLLAMA_BASE_URL}/chat/completions',
-            headers={'Authorization': 'Bearer ollama'},
-            json={
+        body = await ollama_native_chat(
+            client, OLLAMA_BASE_URL,
+            {
                 'model': model,
                 'messages': [
                     {'role': 'system', 'content': system},
@@ -175,11 +186,16 @@ Use ONLY capability IDs, tool IDs/function names, and agent IDs present in the s
                 ],
                 'stream': False,
                 'response_format': {'type': 'json_object'},
-                'options': {'temperature': 0.1},
+                'temperature': 0.1,
             },
+            num_ctx=int(runtime_profile['num_ctx']),
         )
-        response.raise_for_status()
-    body = response.json()
+    from .main import _ollama_runtime_status
+    live = await _ollama_runtime_status(model)
+    actual = live.get('actual_runtime_context')
+    expected = int(runtime_profile['num_ctx'])
+    if not live.get('loaded') or actual is None or int(actual) != expected:
+        raise RuntimeError(f'Team Planner Ollama context mismatch: expected {expected}, got {actual!r}.')
     content = body.get('choices', [{}])[0].get('message', {}).get('content')
     if not isinstance(content, str) or not content.strip():
         raise ValueError('Main Agent returned an empty planning response.')
@@ -398,8 +414,8 @@ def get_team_plan(project_id: str):
     if not plan:
         with connect() as conn:
             plan = _latest_team_plan(conn, project_id=project_id)
-    if not plan:
-        raise HTTPException(404, 'Team plan has not been generated')
+    # A Project may legitimately exist before its Team Plan is generated.
+    # Return JSON null so the caller can ask MainAgent to create the plan.
     return plan
 
 

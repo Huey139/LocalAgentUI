@@ -89,3 +89,12 @@ Without the key, web search remains unconfigured; local chat and model execution
 | Runtime logs and PID files | `.local-agent-run/` |
 
 These locations can contain user data. Back them up before maintenance and do not commit them to a public repository.
+
+
+## Backend Logging
+
+Backend logging is configured in the `Logging Configuration` section near the
+top of `START_LOCAL_AGENT.command`. See
+[Structured Logging Architecture](architecture/STRUCTURED_LOGGING.md) for
+logging modes, channels, JSONL fields, rotation, and retention settings.
+Restart the backend for launcher changes to take effect.

@@ -47,3 +47,6 @@ global/outputs/
 # SQLite runtime files
 *.db-wal
 *.db-shm
+
+# Local database backups
+data/backups/

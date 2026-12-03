@@ -21,7 +21,7 @@ is_our_process() {
 
   case "$service" in
     backend)
-      [[ "$cwd" == "$ROOT" && "$cmd" == *"uvicorn backend.main:app"* ]]
+      [[ "$cwd" == "$ROOT" && "$cmd" == *"backend.run"* ]]
       ;;
     frontend)
       [[ "$cwd" == "$ROOT/frontend" ]] &&

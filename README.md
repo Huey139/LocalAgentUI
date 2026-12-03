@@ -168,3 +168,8 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for development setup, checks and contrib
 ## License
 
 This project is licensed under the [Apache License 2.0](LICENSE).
+
+
+## V2.10.0 — Autonomous Project Execution
+
+V2.10.0 adds a serial project execution workflow connecting dependency-aware task readiness, Specialist assignment, dispatch, persistent execution results, review actions, and project execution tracking. See [V2.10.0 Release Notes](docs/releases/V2.10.0.md) for API endpoints, governance checks, migration details, and current boundaries.

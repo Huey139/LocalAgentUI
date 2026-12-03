@@ -1,15 +1,20 @@
+- V2.10.8.2 — Streaming Message Persistence Fix (`V2.10.8.2.md`)
 # Release Notes
 
 This directory contains selected release-specific implementation notes. For the chronological user-visible change history, see the root [CHANGELOG](../../CHANGELOG.md).
 
 ## Current release
 
+- **V2.10.8.1** — native Ollama chat requests now enforce the saved `num_ctx` during inference and verify the live runner after completion. See [V2.10.8.1 release note](V2.10.8.1.md).
+- **V2.10.8.0** — centralized Structured JSON Logging, context propagation, log routing and rotation. See [V2.10.8.0 release note](V2.10.8.0.md).
 - **V2.9.1** — embedded Project Chat and completed five Project tabs. See [V2.9.1 release note](V2_9_1_EMBEDDED_PROJECT_CHAT.md).
 - **V2.9.0** — Project Workspace foundation. See [V2.9.0 release note](V2_9_0_PROJECT_WORKSPACE_FOUNDATION.md).
 - **V2.8.8** — project-initiation routing improvements. See the root [Changelog](../../CHANGELOG.md) for the exact fixes and tests.
 
 ## Selected release notes
 
+- [V2.10.8.1 — Enforce Runtime Context on Native Ollama Chat](V2.10.8.1.md)
+- [V2.10.8.0 — Centralized Structured JSON Logging](V2.10.8.0.md)
 - [V2.9.1 — Embedded Project Chat and Complete Project Tabs](V2_9_1_EMBEDDED_PROJECT_CHAT.md)
 - [V2.9.0 — Project Workspace Foundation](V2_9_0_PROJECT_WORKSPACE_FOUNDATION.md)
 

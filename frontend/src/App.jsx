@@ -4,10 +4,152 @@ const API = "http://127.0.0.1:8000/api";
 const DEFAULT_CATEGORIES = ["Project", "工作", "学习", "灵感"];
 
 async function request(path, options = {}) {
-  const response = await fetch(`${API}${path}`, options);
+  let response;
+  try {
+    response = await fetch(`${API}${path}`, options);
+  } catch (error) {
+    if (error instanceof TypeError) {
+      throw new Error(`无法连接 LocalAgent 后端（${API}）。请确认后端服务正在运行，并检查端口 8000。原始错误：${error.message}`);
+    }
+    throw error;
+  }
   const data = await response.json().catch(() => ({}));
-  if (!response.ok) throw new Error(data.detail || "请求失败");
+  if (!response.ok) throw new Error(data.detail || `请求失败（HTTP ${response.status}）`);
   return data;
+}
+
+function renderInlineMarkdown(text, keyPrefix = "md") {
+  const normalized = String(text ?? "").replace(/\\([*_`])/g, "$1");
+  const tokenPattern = /(\*\*[^*]+\*\*|__[^_]+__|`[^`]+`|\*[^*]+\*|_[^_]+_|\[[^\]]+\]\([^)]+\))/g;
+  const parts = normalized.split(tokenPattern);
+  return parts.map((part, index) => {
+    if (!part) return null;
+    if ((part.startsWith("**") && part.endsWith("**")) || (part.startsWith("__") && part.endsWith("__"))) return <strong key={`${keyPrefix}-${index}`}>{part.slice(2, -2)}</strong>;
+    if (part.startsWith("`") && part.endsWith("`")) return <code key={`${keyPrefix}-${index}`}>{part.slice(1, -1)}</code>;
+    if ((part.startsWith("*") && part.endsWith("*")) || (part.startsWith("_") && part.endsWith("_"))) return <em key={`${keyPrefix}-${index}`}>{part.slice(1, -1)}</em>;
+    const link = part.match(/^\[([^\]]+)\]\(([^)]+)\)$/);
+    if (link) return <a key={`${keyPrefix}-${index}`} href={link[2]} target="_blank" rel="noreferrer">{link[1]}</a>;
+    return part;
+  });
+}
+
+function MarkdownContent({ content }) {
+  const source = String(content ?? "").replace(/\r\n/g, "\n");
+  const lines = source.split("\n");
+  const blocks = [];
+  let paragraph = [];
+  let list = [];
+  let code = [];
+  let inCode = false;
+  const flushParagraph = () => {
+    if (paragraph.length) { blocks.push(<p key={`p-${blocks.length}`}>{renderInlineMarkdown(paragraph.join(" "), `p-${blocks.length}`)}</p>); paragraph = []; }
+  };
+  const flushList = () => {
+    if (list.length) { blocks.push(<ul key={`ul-${blocks.length}`}>{list.map((item, index) => <li key={index}>{renderInlineMarkdown(item, `li-${blocks.length}-${index}`)}</li>)}</ul>); list = []; }
+  };
+  lines.forEach((line, index) => {
+    if (line.trim().startsWith("```")) {
+      flushParagraph(); flushList();
+      if (inCode) { blocks.push(<pre key={`code-${blocks.length}`}><code>{code.join("\n")}</code></pre>); code = []; inCode = false; }
+      else inCode = true;
+      return;
+    }
+    if (inCode) { code.push(line); return; }
+    const heading = line.match(/^(#{1,6})\s+(.+)$/);
+    const bullet = line.match(/^\s*[-*+]\s+(.+)$/);
+    const numbered = line.match(/^\s*\d+[.)]\s+(.+)$/);
+    if (heading) {
+      flushParagraph(); flushList();
+      const level = Math.min(heading[1].length, 4);
+      const Heading = `h${level}`;
+      blocks.push(<Heading key={`h-${index}`}>{renderInlineMarkdown(heading[2], `h-${index}`)}</Heading>);
+    } else if (bullet || numbered) {
+      flushParagraph(); list.push((bullet || numbered)[1]);
+    } else if (!line.trim()) {
+      flushParagraph(); flushList();
+    } else {
+      flushList(); paragraph.push(line.trim());
+    }
+  });
+  flushParagraph(); flushList();
+  if (inCode) blocks.push(<pre key="code-open"><code>{code.join("\n")}</code></pre>);
+  return <div className="markdown-content">{blocks}</div>;
+}
+
+async function recoverChatTurn(chatId, requestId, onRecoveredChat) {
+  // SSE is a transport, not the source of truth. The backend persists accepted
+  // turns; poll their durable state if the browser stream closes before `done`.
+  for (let attempt = 0; attempt < 60; attempt += 1) {
+    const response = await fetch(`${API}/chats/${chatId}/turns/${encodeURIComponent(requestId)}`, {
+      headers: { "Accept": "application/json" },
+    });
+    if (response.ok) {
+      const state = await response.json();
+      if (state.status === "completed") {
+        if (state.chat && onRecoveredChat) onRecoveredChat(state.chat);
+        return state.result || { type: "done", chat: state.chat };
+      }
+      if (state.status === "failed") {
+        throw new Error("后台任务执行失败。请查看后端日志或重新发送消息。");
+      }
+    } else if (response.status !== 404) {
+      throw new Error(`无法恢复消息状态（HTTP ${response.status}）。`);
+    }
+    await new Promise(resolve => setTimeout(resolve, 1000));
+  }
+  throw new Error("流式连接中断，后台任务状态仍未确认。请刷新 Chat 查看是否已保存结果。");
+}
+
+async function consumeSSE(response, onDelta, recover) {
+  if (!response.ok) {
+    const errData = await response.json().catch(() => ({}));
+    throw new Error(errData.detail || `流式请求失败（HTTP ${response.status}）`);
+  }
+  if (!response.body) throw new Error("当前浏览器不支持流式响应。");
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+  let completed = false;
+  let result = null;
+  const handle = (raw) => {
+    let eventType = "message";
+    const dataLines = [];
+    raw.split("\n").forEach(line => {
+      if (line.startsWith("event:")) eventType = line.slice(6).trim();
+      else if (line.startsWith("data:")) dataLines.push(line.slice(5).trim());
+    });
+    if (!dataLines.length) return;
+    const payload = JSON.parse(dataLines.join("\n"));
+    if (eventType === "delta" || payload.type === "delta") onDelta(payload.content || "");
+    else if (eventType === "done" || payload.type === "done") { completed = true; result = payload; }
+    else if (eventType === "error" || payload.type === "error") throw new Error(payload.message || "Main Agent 流式响应失败。");
+  };
+  while (true) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true }).replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+    let boundary;
+    while ((boundary = buffer.indexOf("\n\n")) >= 0) {
+      const raw = buffer.slice(0, boundary);
+      buffer = buffer.slice(boundary + 2);
+      handle(raw);
+    }
+  }
+  buffer += decoder.decode().replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+  let finalBoundary;
+  while ((finalBoundary = buffer.indexOf("\n\n")) >= 0) {
+    handle(buffer.slice(0, finalBoundary));
+    buffer = buffer.slice(finalBoundary + 2);
+  }
+  if (buffer.trim()) handle(buffer);
+  if (!completed) {
+    if (recover) {
+      const recovered = await recover();
+      if (recovered) return recovered;
+    }
+    throw new Error("流式连接提前结束，已显示的部分内容保留。");
+  }
+  return result;
 }
 
 function formatActivity(action) {
@@ -89,7 +231,8 @@ function App() {
   const [categoryFilter, setCategoryFilter] = useState("全部对话");
   const [expandedChatCategories, setExpandedChatCategories] = useState({});
   const [expandedChatProjects, setExpandedChatProjects] = useState({});
-  const fileInputRef = useRef(null);
+  const fileInputRef = useRef(null); // Workspace file manager upload
+  const chatFileInputRef = useRef(null); // Chat attachment upload
   const conversationAreaRef = useRef(null);
   const composerTextareaRef = useRef(null);
   const [showScrollBottom, setShowScrollBottom] = useState(false);
@@ -432,14 +575,19 @@ function App() {
 
   async function sendMessage(event) {
     event?.preventDefault();
-    if (!message.trim() || busy) return;
-    const content = message.trim();
+    if ((!message.trim() && !contextFiles.length) || busy) return;
+    const content = message.trim() || "请分析附件";
+    const submittedContextFiles = [...contextFiles];
     setMessage("");
+    setContextFiles([]);
     setBusy(true);
     setError("");
-    setNotice(content.startsWith("/搜索") ? "正在搜索相关资料…" : "Main Agent 正在理解你的问题…");
+    setNotice(content.startsWith("/搜索") ? "正在搜索相关资料…" : "Main Agent 正在处理…");
+    let targetChat = activeChat;
+    const userLocalId = `pending-user-${Date.now()}`;
+    const assistantLocalId = `streaming-assistant-${Date.now()}`;
+    let streamedText = "";
     try {
-      let targetChat = activeChat;
       if (!targetChat) {
         targetChat = await request("/chats", {
           method: "POST",
@@ -447,41 +595,41 @@ function App() {
           body: JSON.stringify({ category: categoryFilter === "全部对话" ? "工作" : categoryFilter }),
         });
         setActiveChatId(targetChat.id);
-        setChats((current) => [targetChat, ...current]);
+        setChats(current => [targetChat, ...current]);
       }
-      // Optimistically render the user's message before waiting for model inference.
-      // The server response will replace this temporary message with the persisted chat history.
-      const optimisticMessage = {
-        role: "user",
-        content,
-        created_at: new Date().toISOString(),
-        _local_id: `pending-${Date.now()}`,
-        pending: true,
-      };
-      setChats((current) => current.map((chat) =>
-        chat.id === targetChat.id
-          ? { ...chat, messages: [...(chat.messages || []), optimisticMessage] }
-          : chat
-      ));
-
-      // Keep this ID stable for transport retries of this exact user submission.
+      const optimisticUser = { role: "user", content, context_files: submittedContextFiles, created_at: new Date().toISOString(), _local_id: userLocalId };
+      const streamingAssistant = { role: "assistant", content: "", created_at: new Date().toISOString(), _local_id: assistantLocalId, streaming: true };
+      setChats(current => current.map(chat => chat.id === targetChat.id
+        ? { ...chat, messages: [...(chat.messages || []), optimisticUser, streamingAssistant] }
+        : chat));
       const requestId = globalThis.crypto?.randomUUID?.() || `turn-${Date.now()}-${Math.random().toString(16).slice(2)}`;
-      const data = await request(`/chats/${targetChat.id}/messages`, {
+      const response = await fetch(`${API}/chats/${targetChat.id}/messages/stream`, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ content, context_files: contextFiles, request_id: requestId }),
+        headers: { "Content-Type": "application/json", "Accept": "text/event-stream" },
+        body: JSON.stringify({ content, context_files: submittedContextFiles, request_id: requestId }),
       });
-      setChats((current) => current.map((chat) => chat.id === data.chat.id ? data.chat : chat));
+      const result = await consumeSSE(response, delta => {
+        streamedText += delta;
+        setChats(current => current.map(chat => chat.id === targetChat.id
+          ? { ...chat, messages: (chat.messages || []).map(item => item._local_id === assistantLocalId ? { ...item, content: streamedText } : item) }
+          : chat));
+      }, () => recoverChatTurn(targetChat.id, requestId, recoveredChat => {
+        setChats(current => current.map(chat => chat.id === recoveredChat.id ? recoveredChat : chat));
+      }));
+      if (result?.chat) setChats(current => current.map(chat => chat.id === result.chat.id ? result.chat : chat));
     } catch (err) {
-      setChats((current) => current.map((chat) => ({
-        ...chat,
-        messages: (chat.messages || []).map((item) => item.pending
-          ? { ...item, pending: false, failed: true }
-          : item),
-      })));
+      setContextFiles(current => [...new Set([...current, ...submittedContextFiles])]);
+      setChats(current => current.map(chat => ({ ...chat, messages: (chat.messages || []).map(item =>
+        item._local_id === assistantLocalId ? { ...item, streaming: false, failed: true, content: streamedText || "响应中断，尚未收到完整回复。" } : item
+      ) })));
       setError(err.message);
+    } finally {
+      setChats(current => current.map(chat => ({ ...chat, messages: (chat.messages || []).map(item =>
+        item._local_id === assistantLocalId ? { ...item, streaming: false } : item
+      ) })));
+      setBusy(false);
+      setNotice("");
     }
-    finally { setBusy(false); setNotice(""); }
   }
 
   async function executeChatAction(action) {
@@ -524,17 +672,60 @@ function App() {
     } catch (err) { setError(err.message); }
   }
 
+  async function uploadChatAttachments(list) {
+    const chosen = Array.from(list || []);
+    if (!chosen.length) return;
+    setError("");
+    setNotice(`正在接收 ${chosen.length} 个附件…`);
+    try {
+      let targetChat = activeChat;
+      if (!targetChat) {
+        targetChat = await createChat("工作");
+        if (!targetChat) throw new Error("无法创建 Chat，附件未上传。");
+      }
+      const uploaded = [];
+      const failures = [];
+      for (const file of chosen) {
+        setNotice(`正在上传：${file.name}`);
+        const form = new FormData();
+        form.append("file", file, file.name);
+        try {
+          const result = await request(`/chats/${targetChat.id}/attachments`, { method: "POST", body: form });
+          uploaded.push(result);
+        } catch (err) {
+          failures.push(`${file.name}: ${err.message}`);
+        }
+      }
+      if (uploaded.length) {
+        const eligible = uploaded.filter(item => item.context_eligible);
+        setContextFiles(current => [...new Set([...current, ...eligible.map(item => item.path)])]);
+        const unsupported = uploaded.filter(item => !item.context_eligible);
+        setNotice(`已收到 ${uploaded.length} 个附件并登记到全局资源库；${eligible.length} 个可加入本轮文本上下文${unsupported.length ? `；${unsupported.length} 个已保存，但当前文本上下文不支持其格式` : ""}`);
+        await refreshFiles();
+      }
+      if (failures.length) setError(`部分附件上传失败：${failures.join("；")}`);
+      if (!uploaded.length && failures.length) setNotice("");
+    } catch (err) {
+      setError(err.message);
+      setNotice("");
+    }
+  }
+
   async function uploadFiles(list, folder = selectedFolder) {
     const chosen = Array.from(list || []);
     if (!chosen.length) return;
     try {
+      const results = [];
       for (const file of chosen) {
         const form = new FormData();
         form.append("folder", folder);
         form.append("file", file);
-        await request("/files/upload", { method: "POST", body: form });
+        results.push(await request("/files/upload", { method: "POST", body: form }));
       }
-      setNotice(`已复制 ${chosen.length} 个文件到工作区`);
+      const registered = results.filter(item => item.resource_id && item.resource_status === "inspected").length;
+      const unsupported = results.filter(item => item.resource_status === "unsupported").length;
+      const failed = results.filter(item => item.resource_status === "failed" || item.resource_status === "registration_failed").length;
+      setNotice(`已接收 ${results.length} 个文件；${registered} 个资源已检查并登记${unsupported ? `；${unsupported} 个格式暂不支持数据检查` : ""}${failed ? `；${failed} 个检查/登记失败` : ""}`);
       await refreshFiles();
       window.setTimeout(() => setNotice(""), 2200);
     } catch (err) { setError(err.message); }
@@ -653,6 +844,7 @@ function App() {
   return (
     <div className={`app-shell ${activeSection === "chat" ? "chat-layout" : ""}`}>
       <input ref={fileInputRef} type="file" multiple hidden onChange={(event) => { uploadFiles(event.target.files); event.target.value = ""; }} />
+      <input ref={chatFileInputRef} type="file" multiple hidden onChange={(event) => { uploadChatAttachments(event.target.files); event.target.value = ""; }} />
       <nav className="primary-nav">
         <div className="primary-brand"><div className="primary-brand-mark">LA</div><strong>Local Agent</strong></div>
         <div className="primary-nav-group">
@@ -741,7 +933,7 @@ function App() {
       </aside>}
 
       <main className="main-panel">
-        <header className="topbar"><div className="breadcrumbs"><span>Local Agent</span><b>/</b>{activeSection === "dashboard" && projectBreadcrumb ? <><button className="breadcrumb-link" onClick={() => { setProjectBreadcrumb(null); setProjectBackSignal(value => value + 1); }}>Projects</button><b>/</b><strong className="breadcrumb-current-project">{projectBreadcrumb.name}</strong></> : <strong>{activeSection === "dashboard" ? "Projects" : activeSection === "chat" ? (activeChat?.project_id ? `Project · ${activeChat.project_name || activeChat.project_id}` : (activeChat?.category || "Chat & Inquiry")) : activeSection === "workspace" ? "Workspace" : activeSection === "agents" ? "Agent Management" : activeSection === "tools" ? "Tool Management" : activeSection === "capabilities" ? "System Capabilities" : "Settings"}</strong>}</div><div className="top-actions">{activeSection === "dashboard" && projectBreadcrumb?.status && <span className={`status-pill status-${projectBreadcrumb.status} topbar-project-status`}>{projectStatusLabel(projectBreadcrumb.status)}</span>}<span className="connection"><i /> Ollama local</span>{activeSection === "chat" && <><label className="chat-project-context-picker" title="为当前 Chat 选择项目上下文"><span>Project</span><select aria-label="当前 Chat 项目上下文" value={activeChat?.project_id || ""} onFocus={() => request("/v1/projects").then(data => setChatProjects(Array.isArray(data) ? data : [])).catch(err => setError(`无法加载项目列表：${err.message}`))} onChange={event => bindActiveChatToProject(event.target.value || null)}><option value="">Global Chat</option>{chatProjects.map(project => <option key={project.id} value={project.id}>{project.name}</option>)}</select></label><button className="quiet-button" onClick={() => { setShowContext((show) => !show); }}>Context {Number(currentRequestEstimate || 0).toLocaleString()} / {Number(contextBudgetDisplay || 0).toLocaleString()} <span className="context-count">{contextFiles.length + recentMessages.length}</span></button></>}</div></header>
+        <header className="topbar"><div className="breadcrumbs"><span>Local Agent</span><b>/</b>{activeSection === "dashboard" && projectBreadcrumb ? <><button className="breadcrumb-link" onClick={() => { setProjectBreadcrumb(null); setProjectBackSignal(value => value + 1); }}>Projects</button><b>/</b><strong className="breadcrumb-current-project">{projectBreadcrumb.name}</strong></> : <strong>{activeSection === "dashboard" ? "Projects" : activeSection === "chat" ? (activeChat?.project_id ? `Project · ${activeChat.project_name || activeChat.project_id}` : (activeChat?.category || "Chat & Inquiry")) : activeSection === "workspace" ? "Workspace" : activeSection === "agents" ? "Agent Management" : activeSection === "tools" ? "Tool Management" : activeSection === "capabilities" ? "System Capabilities" : "Settings"}</strong>}</div><div className="top-actions">{activeSection === "dashboard" && projectBreadcrumb?.status && <span className={`status-pill status-${projectBreadcrumb.status} topbar-project-status`}>{projectStatusLabel(projectBreadcrumb.status)}</span>}<span className="connection"><i /> Ollama local</span>{activeSection === "chat" && <><button className="quiet-button" onClick={() => { setShowContext((show) => !show); }}>Context {Number(currentRequestEstimate || 0).toLocaleString()} / {Number(contextBudgetDisplay || 0).toLocaleString()} <span className="context-count">{contextFiles.length + recentMessages.length}</span></button></>}</div></header>
 
         {activeSection === "dashboard" ? <Dashboard onChatsChanged={async (chatId) => { await refreshChats(chatId); setCategoryFilter("Project"); }} onProjectSelection={setProjectBreadcrumb} projectBackSignal={projectBackSignal} /> : activeSection === "workspace" ? <WorkspacePage files={files} workspace={workspace} renderTree={renderTree} onUpload={() => fileInputRef.current?.click()} onCreateFolder={() => addFolder("")} /> : activeSection === "agents" ? <AgentManagementPage models={models} modelsLoading={modelsLoading} modelsError={modelsError} onRefreshModels={refreshModels} /> : activeSection === "tools" ? <ToolManagementPage /> : activeSection === "capabilities" ? <CapabilitiesPage /> : activeSection === "settings" ? <SettingsPage models={models} modelsLoading={modelsLoading} modelsError={modelsError} onRefreshModels={refreshModels} projectSettings={projectSettings} projectPathDraft={projectPathDraft} setProjectPathDraft={setProjectPathDraft} updateProjectSettings={updateProjectSettings} searchReady={searchReady} /> : <>
 
@@ -784,7 +976,8 @@ function App() {
                   {item.role === "assistant" && <div className="assistant-avatar">LA</div>}
                   <div className={`message-bubble ${item.role}`}>
                     {item.role === "assistant" && <div className="message-author">Local Agent</div>}
-                    <div className="message-content">{item.content}</div>
+                    <div className="message-content"><MarkdownContent content={item.content} /></div>
+                    {item.context_files?.length > 0 && <div className="message-attachments">{item.context_files.map(path => <a key={path} href={`${API}/attachments/download?path=${encodeURIComponent(path)}`} target="_blank" rel="noreferrer" title="打开或下载附件">▤ {path.split(/[\\\\/]/).pop()}</a>)}</div>}
                     {item.ui_confirmation?.kind === "proposal_confirmation" && <ProposalConfirmationCard confirmation={item.ui_confirmation} actions={item.ui_actions || []} busy={busy} onAction={executeChatAction} />}
                     {!item.ui_confirmation && item.ui_actions?.length > 0 && <div className="chat-action-panel"><div className="chat-action-heading">可执行操作</div>{item.ui_actions.map((action, actionIndex) => <button key={`${action.type}-${actionIndex}`} className={`chat-action-button ${action.type === "proposal.formal_approve" ? "primary" : ""}`} disabled={busy} onClick={() => executeChatAction(action)}>{action.label}</button>)}</div>}
                     {item.pending && <div className="message-delivery-status">已发送 · 等待 Main Agent 回复</div>}
@@ -805,10 +998,11 @@ function App() {
         {showScrollBottom && <button className="scroll-bottom-button" title="滚动到最新消息（⌘↓）" onClick={() => { const area = conversationAreaRef.current; area?.scrollTo({ top: area.scrollHeight, behavior: "smooth" }); }}>↓</button>}
         <div className="composer-wrap">
           {error && <div className="error-banner">{error}</div>}
-          {contextFiles.length > 0 && <div className="attached-context">本轮包含 {contextFiles.length} 个文件：{contextFiles.map((path) => <span key={path}>{path.split("/").pop()} <button onClick={() => toggleContext(path)}>×</button></span>)}</div>}
+
           <form className="composer" onSubmit={sendMessage}>
+            {contextFiles.length > 0 && <div className="attached-context">本轮包含 {contextFiles.length} 个文件：{contextFiles.map((path) => <span key={path}>{path.split("/").pop()} <button type="button" onClick={() => toggleContext(path)}>×</button></span>)}</div>}
             <textarea ref={composerTextareaRef} value={message} onChange={(event) => setMessage(event.target.value)} onKeyDown={(event) => { if (event.key === "Enter" && !event.shiftKey && !event.metaKey && !event.ctrlKey && !event.nativeEvent.isComposing) { event.preventDefault(); sendMessage(); } }} placeholder="向 Main Agent 描述问题或工作目标…（Enter 发送，Shift + Enter 换行）" rows={2} />
-            <div className="composer-toolbar"><div className="tool-buttons"><button type="button" className="tool-chip" onClick={() => addToolPrefix("/搜索")} title={searchReady ? "插入 /搜索 工具命令" : "配置 SerpApi key 后可用"}><span className="tool-icon search-icon">⌕</span>搜索{!searchReady && <small>未配置</small>}</button><button type="button" className={`tool-chip ${contextFiles.length ? "tool-active" : ""}`} onClick={() => fileInputRef.current?.click()}><span className="tool-icon">＋</span>添加文件</button><button type="button" className="tool-chip context-tool" onClick={() => setShowContext((show) => !show)}>上下文管理</button></div><button type="submit" className="send-button" disabled={busy || !message.trim()}><span>↑</span></button></div>
+            <div className="composer-toolbar"><div className="tool-buttons"><button type="button" className="tool-chip" onClick={() => addToolPrefix("/搜索")} title={searchReady ? "插入 /搜索 工具命令" : "配置 SerpApi key 后可用"}><span className="tool-icon search-icon">⌕</span>搜索{!searchReady && <small>未配置</small>}</button><button type="button" className={`tool-chip ${contextFiles.length ? "tool-active" : ""}`} onClick={() => chatFileInputRef.current?.click()}><span className="tool-icon">＋</span>添加文件</button><button type="button" className="tool-chip context-tool" onClick={() => setShowContext((show) => !show)}>上下文管理</button></div><button type="submit" className="send-button" disabled={busy || (!message.trim() && !contextFiles.length)}><span>↑</span></button></div>
           </form>
           <div className="composer-foot"><span>{notice || error || "本地运行 · 内容保存在此设备"}</span><span>模型可能会出错，请检查重要结果</span></div>
         </div>
@@ -846,6 +1040,8 @@ function Dashboard({ onChatsChanged, onProjectSelection, projectBackSignal }) {
   const [lastOpenedChatId, setLastOpenedChatId] = useState(null);
   const [selectedProjectChat, setSelectedProjectChat] = useState(null);
   const [projectChatDraft, setProjectChatDraft] = useState("");
+  const [projectChatAttachments, setProjectChatAttachments] = useState([]);
+  const projectChatFileInputRef = useRef(null);
   const [projectChatBusy, setProjectChatBusy] = useState(false);
   const [showProjectContext, setShowProjectContext] = useState(false);
   const [projectContextConfig, setProjectContextConfig] = useState(null);
@@ -853,6 +1049,7 @@ function Dashboard({ onChatsChanged, onProjectSelection, projectBackSignal }) {
   const [projectCompactionResult, setProjectCompactionResult] = useState(null);
   const projectChatMessagesRef = useRef(null);
   const projectChatSelectionRequestRef = useRef(0);
+  useEffect(() => { setProjectChatAttachments([]); }, [selectedProjectChat?.id]);
   const [workspaceTab, setWorkspaceTab] = useState("workspace");
   const [teamPlan, setTeamPlan] = useState(null);
   const [teamPlanBusy, setTeamPlanBusy] = useState(false);
@@ -862,6 +1059,8 @@ function Dashboard({ onChatsChanged, onProjectSelection, projectBackSignal }) {
   const [selectedTaskPlanVersion, setSelectedTaskPlanVersion] = useState(null);
   const [taskPlanVersionLoading, setTaskPlanVersionLoading] = useState(false);
   const [taskPlanBusy, setTaskPlanBusy] = useState(false);
+  const [executionOverview, setExecutionOverview] = useState(null);
+  const [executionBusy, setExecutionBusy] = useState(false);
   const [teamFormationBusy, setTeamFormationBusy] = useState(false);
   const [capabilityGaps, setCapabilityGaps] = useState([]);
   const [search, setSearch] = useState("");
@@ -923,6 +1122,7 @@ function Dashboard({ onChatsChanged, onProjectSelection, projectBackSignal }) {
         request(`/v1/projects/${id}`), request(`/v1/projects/${id}/tasks`), request(`/v1/projects/${id}/chats`)
       ]);
       setProjectDetail(detail); setProjectTasks(Array.isArray(tasks) ? tasks : []);
+      try { setExecutionOverview(await request(`/v1/projects/${id}/execution/overview`)); } catch { setExecutionOverview(null); }
       try {
         const [analysis, versions] = await Promise.all([request(`/v1/projects/${id}/task-plan/analysis`), request(`/v1/projects/${id}/task-plan/versions`)]);
         setTaskPlanAnalysis(analysis); setTaskPlanVersions(Array.isArray(versions) ? versions : []);
@@ -932,8 +1132,17 @@ function Dashboard({ onChatsChanged, onProjectSelection, projectBackSignal }) {
       setWorkspaceTab("workspace");
       const preferredChatId = chatWorkspace.last_opened_chat_id || chatWorkspace.chats?.[0]?.id;
       if (preferredChatId) await selectProjectChat(preferredChatId, id);
-      try { const plan = await request(`/v1/projects/${id}/team-plan`); setTeamPlan(plan); }
-      catch { setTeamPlan(null); }
+      try {
+        let plan = await request(`/v1/projects/${id}/team-plan`);
+        if (!plan) {
+          // MainAgent's team-planning capability fills a missing plan on demand.
+          plan = await request(`/v1/projects/${id}/team-plan/analyze`, { method: "POST" });
+        }
+        setTeamPlan(plan || null);
+      } catch (planError) {
+        console.warn("Team Plan could not be loaded or generated:", planError);
+        setTeamPlan(null);
+      }
       try { const team = await request(`/v1/projects/${id}/team`); setProjectTeam(team); }
       catch { setProjectTeam(null); }
       try { const gaps = await request(`/v1/capability-requests?project_id=${encodeURIComponent(id)}`); setCapabilityGaps(Array.isArray(gaps) ? gaps : []); }
@@ -1016,22 +1225,87 @@ function Dashboard({ onChatsChanged, onProjectSelection, projectBackSignal }) {
     finally { setProjectChatBusy(false); }
   }
 
+  async function uploadProjectChatAttachments(list) {
+    const chosen = Array.from(list || []);
+    if (!chosen.length || !selectedProjectChat?.id) return;
+    setError("");
+    const uploaded = [];
+    const failures = [];
+    for (const file of chosen) {
+      const form = new FormData();
+      form.append("file", file, file.name);
+      try {
+        const result = await request(`/chats/${selectedProjectChat.id}/attachments`, { method: "POST", body: form });
+        uploaded.push(result);
+      } catch (err) {
+        failures.push(`${file.name}: ${err.message}`);
+      }
+    }
+    const eligible = uploaded.filter(item => item.context_eligible);
+    if (eligible.length) {
+      setProjectChatAttachments(current => {
+        const byPath = new Map(current.map(item => [item.path, item]));
+        eligible.forEach(item => byPath.set(item.path, item));
+        return Array.from(byPath.values());
+      });
+    }
+    if (uploaded.length) {
+      setNotice(`已上传 ${uploaded.length} 个附件并登记到全局资源库；${eligible.length} 个可用于当前 Chat 上下文`);
+    }
+    if (failures.length) setError(`部分附件上传失败：${failures.join("；")}`);
+  }
+
   async function sendProjectChatMessage(event) {
     event?.preventDefault();
     if (!selectedProjectChat || !projectChatDraft.trim() || projectChatBusy) return;
     const content = projectChatDraft.trim();
-    setProjectChatDraft(""); setProjectChatBusy(true); setError("");
-    const optimistic = { role: "user", content, created_at: new Date().toISOString(), pending: true };
-    setSelectedProjectChat(current => ({ ...current, messages: [...(current?.messages || []), optimistic] }));
+    const chatId = selectedProjectChat.id;
+    const attachmentPaths = projectChatAttachments.map(item => item.path);
+    const userLocalId = `project-user-${Date.now()}`;
+    const assistantLocalId = `project-stream-${Date.now()}`;
+    let streamedText = "";
+    setProjectChatDraft("");
+    setProjectChatAttachments([]);
+    setProjectChatBusy(true);
+    setError("");
+    setSelectedProjectChat(current => ({ ...current, messages: [
+      ...(current?.messages || []),
+      { role: "user", content, context_files: attachmentPaths, created_at: new Date().toISOString(), _local_id: userLocalId },
+      { role: "assistant", content: "", created_at: new Date().toISOString(), _local_id: assistantLocalId, streaming: true },
+    ] }));
     try {
       const requestId = globalThis.crypto?.randomUUID?.() || `turn-${Date.now()}`;
-      const data = await request(`/chats/${selectedProjectChat.id}/messages`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ content, context_files: [], request_id: requestId }) });
-      setSelectedProjectChat(data.chat);
+      const response = await fetch(`${API}/chats/${chatId}/messages/stream`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "Accept": "text/event-stream" },
+        body: JSON.stringify({ content, context_files: attachmentPaths, request_id: requestId }),
+      });
+      const result = await consumeSSE(response, delta => {
+        streamedText += delta;
+        setSelectedProjectChat(current => current?.id === chatId ? {
+          ...current,
+          messages: (current.messages || []).map(item => item._local_id === assistantLocalId ? { ...item, content: streamedText } : item),
+        } : current);
+      }, () => recoverChatTurn(chatId, requestId, recoveredChat => {
+        setSelectedProjectChat(recoveredChat);
+      }));
+      if (result.chat) setSelectedProjectChat(result.chat);
       await refreshProjectChats();
     } catch (err) {
       setError(`消息发送失败：${err.message}`);
-      setSelectedProjectChat(current => ({ ...current, messages: (current?.messages || []).map(item => item.pending ? { ...item, pending: false, failed: true } : item) }));
-    } finally { setProjectChatBusy(false); }
+      setSelectedProjectChat(current => current?.id === chatId ? {
+        ...current,
+        messages: (current.messages || []).map(item => item._local_id === assistantLocalId
+          ? { ...item, content: streamedText || "响应中断，尚未收到完整回复。", streaming: false, failed: true }
+          : item),
+      } : current);
+      setProjectChatAttachments(current => [...current, ...attachmentPaths.map(path => ({ path, name: path.split("/").pop() }))]);
+    } finally {
+      setProjectChatBusy(false);
+      setSelectedProjectChat(current => current?.id === chatId ? {
+        ...current, messages: (current.messages || []).map(item => item._local_id === assistantLocalId ? { ...item, streaming: false } : item),
+      } : current);
+    }
   }
 
   async function renameProjectChat(chat) {
@@ -1075,6 +1349,38 @@ function Dashboard({ onChatsChanged, onProjectSelection, projectBackSignal }) {
       await onChatsChanged?.(selectedProjectChat.id);
     } catch (err) { setError(`Context compaction failed: ${err.message}`); }
     finally { setProjectCompacting(false); }
+  }
+
+  async function refreshExecutionOverview() {
+    if (!selectedProjectId) return;
+    const data = await request(`/v1/projects/${selectedProjectId}/execution/overview`);
+    setExecutionOverview(data);
+    const tasks = await request(`/v1/projects/${selectedProjectId}/tasks`);
+    setProjectTasks(Array.isArray(tasks) ? tasks : []);
+  }
+
+  async function runExecutionAction(path, body = {}) {
+    if (!selectedProjectId) return;
+    setExecutionBusy(true); setError("");
+    try {
+      await request(path, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+      await refreshExecutionOverview();
+    } catch (err) { setError(`Execution action failed: ${err.message}`); }
+    finally { setExecutionBusy(false); }
+  }
+
+  async function executeProjectTask(taskId) {
+    setExecutionBusy(true); setError("");
+    try {
+      await request(`/v1/tasks/${taskId}/execute`, { method: "POST" });
+      await refreshExecutionOverview();
+    } catch (err) { setError(`Task execution failed: ${err.message}`); }
+    finally { setExecutionBusy(false); }
+  }
+
+  async function reviewProjectTask(taskId, decision) {
+    const comment = decision === "accept" ? "Accepted by Main Agent review." : "Revision required. Review the result and address the outstanding acceptance criteria.";
+    await runExecutionAction(`/v1/tasks/${taskId}/review`, { decision, comment });
   }
 
   async function refreshTaskPlan() {
@@ -1292,7 +1598,7 @@ function Dashboard({ onChatsChanged, onProjectSelection, projectBackSignal }) {
           <div className="context-compact-row"><div><strong>Compact to Minimum</strong><small>Summarize older messages and preserve the original chat history.</small></div><button className="primary-button compact-action" disabled={projectCompacting || !(selectedProjectChat.messages?.length)} onClick={compactProjectChat}>{projectCompacting ? "Compacting…" : "Compact to Minimum"}</button></div>
           {projectCompactionResult && <div className="context-compact-result"><strong>{projectCompactionResult.status === "already_minimized" ? "Context is already at minimum" : projectCompactionResult.status === "no_savings" ? "No further token reduction" : `Compaction complete · Summary V${projectCompactionResult.summary_version}`}</strong><span>{Number(projectCompactionResult.tokens_before || 0).toLocaleString()} → {Number(projectCompactionResult.tokens_after || 0).toLocaleString()} estimated tokens</span></div>}
         </div>}
-        <div className="project-workspace-tabs">{[["workspace","Workspace"],["overview","Overview"],["tasks","Tasks"],["team","Team"],["prompt","Project Prompt"],["knowledge","Knowledge"]].map(([key,label]) => <button key={key} className={workspaceTab === key ? "active" : ""} onClick={() => setWorkspaceTab(key)}>{label}</button>)}</div>
+        <div className="project-workspace-tabs">{[["workspace","Workspace"],["overview","Overview"],["tasks","Tasks"],["execution","Execution"],["team","Team"],["prompt","Project Prompt"],["knowledge","Knowledge"]].map(([key,label]) => <button key={key} className={workspaceTab === key ? "active" : ""} onClick={() => setWorkspaceTab(key)}>{label}</button>)}</div>
         {["overview", "prompt", "knowledge"].includes(workspaceTab) && <div className="project-context-overview" aria-label="Project context overview">
           <div className="project-context-overview-title"><div><strong>Project Context</strong><small>Project-level knowledge and instructions · not a Chat request budget</small></div><span>PROJECT LEVEL</span></div>
           <div className="project-context-overview-metrics">
@@ -1315,8 +1621,12 @@ function Dashboard({ onChatsChanged, onProjectSelection, projectBackSignal }) {
           <section className="project-chat-window">
             {!selectedProjectChat ? <div className="project-chat-preview"><div className="project-chat-preview-icon">▤</div><strong>{projectChats.length ? "Select a chat to continue" : "No project chats yet"}</strong><p>Choose a chat from the list, or use New Chat on the left to start a conversation in this Project.</p></div> : <>
               <div className="project-chat-window-header"><div><strong>{selectedProjectChat.title}</strong><small>{selectedProjectChat.messages?.length || 0} messages · Project conversation</small></div></div>
-              <div className="project-chat-messages" ref={projectChatMessagesRef}>{selectedProjectChat.loading ? <div className="project-chat-loading">Loading conversation…</div> : (selectedProjectChat.messages || []).filter(item => item.role !== "tool" && !(item.role === "assistant" && item.tool_calls?.length)).map((item, index) => <div key={`${item.created_at || index}-${index}`} className={`project-chat-message ${item.role}`}><div className="project-chat-message-role">{item.role === "assistant" ? "Local Agent" : "You"}</div><div className="project-chat-message-content">{item.content}{item.pending && <small> · Sending…</small>}{item.failed && <small className="failed"> · Failed to send</small>}</div>{item.ui_confirmation?.kind === "proposal_confirmation" && <ProposalConfirmationCard confirmation={item.ui_confirmation} actions={item.ui_actions || []} busy={projectChatBusy} onAction={executeProjectChatAction} />}{!item.ui_confirmation && item.ui_actions?.length > 0 && <div className="chat-action-panel">{item.ui_actions.map((action, actionIndex) => <button key={`${action.type}-${actionIndex}`} className="chat-action-button" disabled={projectChatBusy} onClick={() => executeProjectChatAction(action)}>{action.label}</button>)}</div>}{item.artifacts?.length > 0 && <div className="chat-artifacts"><strong>Generated files</strong>{item.artifacts.map(artifact => <div className="chat-artifact" key={artifact.artifact_id}><div><b>{artifact.artifact_name}</b><small>{artifact.artifact_type?.toUpperCase()} · {Number(artifact.file_size || 0).toLocaleString()} bytes</small></div><a href={`http://127.0.0.1:8000${artifact.download_url}`} target="_blank" rel="noreferrer">Download</a></div>)}</div>}</div>)}{projectChatBusy && <div className="project-chat-typing">Main Agent is responding…</div>}</div>
-              <form className="project-chat-composer" onSubmit={sendProjectChatMessage}><textarea value={projectChatDraft} onChange={event => setProjectChatDraft(event.target.value)} onKeyDown={event => { if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) { event.preventDefault(); sendProjectChatMessage(); } }} placeholder="Message Main Agent about this Project…" rows={2} /><button type="submit" disabled={projectChatBusy || !projectChatDraft.trim()}>Send ↑</button></form>
+              <div className="project-chat-messages" ref={projectChatMessagesRef}>{selectedProjectChat.loading ? <div className="project-chat-loading">Loading conversation…</div> : (selectedProjectChat.messages || []).filter(item => item.role !== "tool" && !(item.role === "assistant" && item.tool_calls?.length)).map((item, index) => <div key={`${item.created_at || index}-${index}`} className={`project-chat-message ${item.role}`}><div className="project-chat-message-role">{item.role === "assistant" ? "Local Agent" : "You"}</div><div className="project-chat-message-content"><MarkdownContent content={item.content} />{item.context_files?.length > 0 && <div className="message-attachments">{item.context_files.map(path => <a key={path} href={`${API}/attachments/download?path=${encodeURIComponent(path)}`} target="_blank" rel="noreferrer">▤ {path.split(/[\\/]/).pop()}</a>)}</div>}{item.streaming && <small> · Main Agent 正在生成…</small>}{item.failed && <small className="failed"> · Failed to send</small>}</div>{item.ui_confirmation?.kind === "proposal_confirmation" && <ProposalConfirmationCard confirmation={item.ui_confirmation} actions={item.ui_actions || []} busy={projectChatBusy} onAction={executeProjectChatAction} />}{!item.ui_confirmation && item.ui_actions?.length > 0 && <div className="chat-action-panel">{item.ui_actions.map((action, actionIndex) => <button key={`${action.type}-${actionIndex}`} className="chat-action-button" disabled={projectChatBusy} onClick={() => executeProjectChatAction(action)}>{action.label}</button>)}</div>}{item.artifacts?.length > 0 && <div className="chat-artifacts"><strong>Generated files</strong>{item.artifacts.map(artifact => <div className="chat-artifact" key={artifact.artifact_id}><div><b>{artifact.artifact_name}</b><small>{artifact.artifact_type?.toUpperCase()} · {Number(artifact.file_size || 0).toLocaleString()} bytes</small></div><a href={`http://127.0.0.1:8000${artifact.download_url}`} target="_blank" rel="noreferrer">Download</a></div>)}</div>}</div>)}{projectChatBusy && <div className="project-chat-typing">Main Agent is responding…</div>}</div>
+              <form className="project-chat-composer" onSubmit={sendProjectChatMessage}>
+                <input ref={projectChatFileInputRef} type="file" multiple hidden onChange={event => { uploadProjectChatAttachments(event.target.files); event.target.value = ""; }} />
+                {projectChatAttachments.length > 0 && <div className="project-chat-attached-context">附件：{projectChatAttachments.map(item => <span key={item.path}>{item.filename || item.name || item.path.split(/[\\\\/]/).pop()} <button type="button" aria-label="移除附件" onClick={() => setProjectChatAttachments(current => current.filter(file => file.path !== item.path))}>×</button></span>)}</div>}
+                <div className="project-chat-composer-row"><button type="button" className="project-chat-attach" onClick={() => projectChatFileInputRef.current?.click()} title="添加附件">＋ 附件</button><textarea value={projectChatDraft} onChange={event => setProjectChatDraft(event.target.value)} onKeyDown={event => { if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) { event.preventDefault(); sendProjectChatMessage(); } }} placeholder="Message Main Agent about this Project…" rows={2} /><button type="submit" disabled={projectChatBusy || !projectChatDraft.trim()}>Send ↑</button></div>
+              </form>
             </>}
           </section>
         </div>}
@@ -1347,6 +1657,16 @@ function Dashboard({ onChatsChanged, onProjectSelection, projectBackSignal }) {
         {taskPlanAnalysis && <div className="task-plan-analysis"><span>{taskPlanAnalysis.task_count} tasks</span><span>{taskPlanAnalysis.dependency_count} dependencies</span><span>{taskPlanAnalysis.has_dependency_cycle ? "Dependency cycle detected" : "Dependency graph valid"}</span><span>{taskPlanAnalysis.unassigned_task_ids?.length || 0} unassigned</span></div>}
         {taskPlanVersions.length > 0 && <div className="task-plan-versions"><div className="task-plan-versions-heading"><strong>Task Plan Versions</strong><small>Version history · select a version to inspect its saved snapshot</small></div>{taskPlanVersions.map(version => <div className="task-plan-version-row" key={version.id}><button type="button" className="task-plan-version-view" onClick={() => viewTaskPlanVersion(version.id)} disabled={taskPlanVersionLoading}><span>v{version.version}</span><em className={`plan-version-status status-${version.status}`}>{version.status.replaceAll("_", " ")}</em><small>{version.change_summary || "—"}</small><span className="version-view-hint">View details →</span></button>{["draft", "pending_approval"].includes(version.status) && <button className="secondary-action" disabled={taskPlanBusy} onClick={() => approveTaskPlanVersion(version.id)}>Approve</button>}</div>)}</div>}
         {projectTasks.length ? <div className="project-task-table"><div className="project-task-row project-task-header"><span>Task</span><span>Assigned Agent</span><span>Priority</span><span>Status</span><span>Due</span></div>{projectTasks.map(task => <div className="project-task-row" key={task.id}><div className="task-name-cell"><strong>{task.name}</strong>{task.description && <small>{task.description}</small>}</div><span>{task.assigned_agent || "Unassigned"}</span><span className={`priority-text priority-${task.priority}`}>{task.priority || "—"}</span><span><i className={`task-status-dot task-${task.status}`} />{taskStatusLabel(task.status)}</span><span>{task.planned_due || task.forecast_due || "—"}</span></div>)}</div> : <div className="project-empty compact">No tasks have been added to this project yet.</div>}
+      </section>}
+      {workspaceTab === "execution" && <section className="project-task-section project-execution-section">
+        <div className="section-title-row"><div><h2>Autonomous Project Execution</h2><p>Main Agent orchestration · serial Specialist dispatch · result review</p></div><button className="secondary-action" onClick={refreshExecutionOverview} disabled={executionBusy}>Refresh</button></div>
+        <div className="task-plan-analysis"><span>{executionOverview?.execution_authorized ? "Execution authorised" : "Execution not authorised"}</span><span>{executionOverview?.task_total ?? projectTasks.length} tasks</span><span>{executionOverview?.completed_tasks ?? 0} completed</span><span>{executionOverview?.progress_percent ?? 0}% progress</span><span>Single-model · Serial</span></div>
+        {!executionOverview?.active_project_prompt && <div className="project-error"><strong>Project Prompt (P4) is not active.</strong><p>Activate a Project Prompt version before starting execution. Formal project approval plus the Start command records the one-time execution authorisation.</p></div>}
+        <div className="page-actions"><button className="primary-action" disabled={executionBusy || !executionOverview?.active_project_prompt || !["formal_project_approved", "execution_authorized", "in_progress"].includes(executionOverview?.lifecycle_status)} onClick={() => runExecutionAction(`/v1/projects/${selectedProjectId}/execution/start`)}>{executionBusy ? "Working…" : executionOverview?.active_run ? "Continue Project Execution" : "Start & Dispatch First Task"}</button><button className="secondary-action" disabled={executionBusy || !executionOverview?.execution_authorized} onClick={() => runExecutionAction(`/v1/projects/${selectedProjectId}/execution/plan-assignments`)}>Auto-assign Specialists</button><button className="secondary-action" disabled={executionBusy || !executionOverview?.active_run} onClick={() => runExecutionAction(`/v1/projects/${selectedProjectId}/execution/advance`)}>Run Next Ready Task</button><button className="secondary-action" disabled={executionBusy} onClick={refreshExecutionOverview}>Refresh Status</button></div>
+        <h3>Ready Tasks</h3>
+        {(executionOverview?.ready_tasks || []).length ? <div className="project-task-table"><div className="project-task-row project-task-header"><span>Task</span><span>Assigned Specialist</span><span>Priority</span><span>Status</span><span>Action</span></div>{executionOverview.ready_tasks.map(task => <div className="project-task-row" key={task.id}><div className="task-name-cell"><strong>{task.name}</strong><small>{task.description || task.completion_criteria}</small></div><span>{task.assigned_agent_name || task.assigned_agent_id || "Unassigned"}</span><span>{task.priority}</span><span>{task.status}</span><span><button className="primary-action" disabled={executionBusy || !task.assigned_agent_id} onClick={() => executeProjectTask(task.id)}>Execute</button></span></div>)}</div> : <div className="project-empty compact">No dependency-ready tasks are currently available. Check task dependencies, assignments, and execution status.</div>}
+        <h3>Recent Specialist Executions</h3>
+        {(executionOverview?.recent_executions || []).length ? <div className="project-execution-results">{executionOverview.recent_executions.map(item => <article className="project-task-row" key={item.execution_id}><div><strong>{projectTasks.find(task => task.id === item.task_id)?.name || item.task_id}</strong><small>Attempt {item.attempt_number} · {item.execution_status} · {item.started_at}</small>{item.result_text && <p>{item.result_text}</p>}{item.error_message && <small className="project-error-text">{item.error_message}</small>}{item.review_comment && <small>{item.review_comment}</small>}</div><span>{item.agent_id || "Agent unavailable"}</span><span>{item.review_status || "—"}</span>{item.review_status === "pending" && <div className="page-actions"><button className="primary-action" disabled={executionBusy} onClick={() => reviewProjectTask(item.task_id, "accept")}>Accept</button><button className="secondary-action" disabled={executionBusy} onClick={() => reviewProjectTask(item.task_id, "revise")}>Request Revision</button><button className="secondary-action" disabled={executionBusy} onClick={() => reviewProjectTask(item.task_id, "reject")}>Reject</button></div>}</article>)}</div> : <div className="project-empty compact">No Specialist execution records yet.</div>}
       </section>}
       {selectedTaskPlanVersion && <div className="task-plan-version-backdrop" role="presentation" onClick={() => setSelectedTaskPlanVersion(null)}><section className="task-plan-version-modal" role="dialog" aria-modal="true" aria-label={`Task Plan version ${selectedTaskPlanVersion.version}`} onClick={event => event.stopPropagation()}><header><div><span>HISTORICAL TASK PLAN</span><h2>Version {selectedTaskPlanVersion.version}</h2><p>{selectedTaskPlanVersion.status} · {selectedTaskPlanVersion.created_at || ""}</p></div><button className="icon-button" onClick={() => setSelectedTaskPlanVersion(null)} aria-label="Close">×</button></header><div className="task-plan-version-summary">{selectedTaskPlanVersion.change_summary || "No change summary"}</div><div className="task-plan-version-content"><h3>Tasks ({selectedTaskPlanVersion.snapshot?.tasks?.length || 0})</h3>{(selectedTaskPlanVersion.snapshot?.tasks || []).map((task, index) => <article className="task-plan-history-task" key={task.id || index}><div><strong>{task.name || "Untitled task"}</strong><small>{task.description || task.completion_criteria || "No description recorded"}</small></div><span>{task.priority || "medium"}</span><span>{task.status || "not_started"}</span></article>)}<h3>Dependencies ({selectedTaskPlanVersion.snapshot?.dependencies?.length || 0})</h3>{(selectedTaskPlanVersion.snapshot?.dependencies || []).length ? (selectedTaskPlanVersion.snapshot.dependencies).map((edge, index) => { const tasks = selectedTaskPlanVersion.snapshot.tasks || []; const from = tasks.find(task => task.id === edge.task_id)?.name || edge.task_id; const to = tasks.find(task => task.id === edge.depends_on_task_id)?.name || edge.depends_on_task_id; return <div className="task-plan-history-dependency" key={edge.id || index}>{from} depends on {to}</div>; }) : <p className="task-plan-history-empty">No dependencies in this version.</p>}</div><footer><span>This is a read-only historical snapshot. It does not change the active task list.</span><button className="secondary-action" onClick={() => setSelectedTaskPlanVersion(null)}>Close</button></footer></section></div>}
       {workspaceTab === "prompt" && <section className="project-task-section project-prompt-section">
@@ -1395,53 +1715,139 @@ function CapabilitiesPage() {
 }
 
 function SettingsPage({ models, modelsLoading, modelsError, onRefreshModels, projectSettings, projectPathDraft, setProjectPathDraft, updateProjectSettings, searchReady }) {
-  const [mainModel, setMainModel] = useState("");
+  const [selectedModel, setSelectedModel] = useState("");
   const [runtimeConfig, setRuntimeConfig] = useState(null);
   const [runtimeStatus, setRuntimeStatus] = useState(null);
   const [draft, setDraft] = useState(null);
+  const [loadingRuntime, setLoadingRuntime] = useState(false);
   const [saving, setSaving] = useState(false);
   const [notice, setNotice] = useState("");
   const [error, setError] = useState("");
-  useEffect(() => {
-    request("/agents").then(data => setMainModel(data.main_agent?.model || "" )).catch(err => setError(err.message));
-  }, []);
+
   const loadRuntime = useCallback(async (model) => {
     if (!model) return;
+    setLoadingRuntime(true);
+    setError("");
+    setNotice("");
     try {
       const data = await request(`/ollama-runtime-config?model=${encodeURIComponent(model)}`);
-      setRuntimeConfig(data); setRuntimeStatus(data.runtime);
+      setRuntimeConfig(data);
+      setRuntimeStatus(data.runtime);
       setDraft(data.config);
-    } catch (err) { setError(err.message); }
+    } catch (err) {
+      setError(err.message);
+      setRuntimeConfig(null);
+      setRuntimeStatus(null);
+      setDraft(null);
+    } finally {
+      setLoadingRuntime(false);
+    }
   }, []);
-  useEffect(() => { if (mainModel) loadRuntime(mainModel); }, [mainModel, loadRuntime]);
-  async function saveRuntime(event) {
-    event.preventDefault(); if (!draft || !mainModel) return;
-    setSaving(true); setError(""); setNotice("");
-    try {
-      const data = await request("/ollama-runtime-config", { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ ...draft, model: mainModel, num_ctx: Number(draft.num_ctx), application_budget_tokens: Number(draft.application_budget_tokens), output_reserve_tokens: Number(draft.output_reserve_tokens), warning_threshold_percent: Number(draft.warning_threshold_percent), recovery_threshold_percent: Number(draft.recovery_threshold_percent), apply: true }) });
-      setRuntimeConfig(data); setRuntimeStatus(data.runtime); setDraft(data.config);
-      setNotice(data.runtime?.status === "applied" ? "Configuration saved and model runtime verified." : data.runtime?.status === "reload_failed" ? "Configuration saved, but model reload failed. See runtime status." : "Configuration saved; runtime verification is pending.");
-    } catch (err) { setError(err.message); }
-    finally { setSaving(false); }
+
+  function openModelConfig(model) {
+    setSelectedModel(model);
+    setDraft(null);
+    setRuntimeConfig(null);
+    setRuntimeStatus(null);
+    loadRuntime(model);
   }
+
+  async function saveRuntime(event) {
+    event.preventDefault();
+    if (!draft || !selectedModel) return;
+    setSaving(true);
+    setError("");
+    setNotice("");
+    try {
+      const data = await request("/ollama-runtime-config", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          ...draft,
+          model: selectedModel,
+          num_ctx: Number(draft.num_ctx),
+          application_budget_tokens: Number(draft.application_budget_tokens),
+          output_reserve_tokens: Number(draft.output_reserve_tokens),
+          warning_threshold_percent: Number(draft.warning_threshold_percent),
+          recovery_threshold_percent: Number(draft.recovery_threshold_percent),
+          keep_alive: String(draft.keep_alive || "10m"),
+          apply: true
+        })
+      });
+      setRuntimeConfig(data);
+      setRuntimeStatus(data.runtime);
+      setDraft(data.config);
+      if (data.runtime?.status === "applied") {
+        setNotice("Configuration saved. Ollama runtime parameters verified.");
+      } else if (data.runtime?.status === "verification_mismatch") {
+        setNotice("Configuration saved, but actual runtime context does not match the target.");
+      } else if (data.runtime?.status === "reload_failed") {
+        setNotice("Configuration saved, but model reload failed.");
+      } else {
+        setNotice("Configuration saved; runtime verification is pending.");
+      }
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setSaving(false);
+    }
+  }
+
   const update = (key, value) => setDraft(current => ({ ...current, [key]: value }));
-  return <div className="standard-page"><div className="page-heading"><div><div className="eyebrow">CONFIGURATION</div><h1>Settings</h1><p>管理本地模型、Token 上下文预算、项目访问权限和系统连接。</p></div></div>
-    <section className="settings-card"><div className="section-title-row"><div><h2>Installed Models</h2><p>本机已安装的模型列表。Main Agent 模型分配请前往 Agent Management。</p></div><button className="secondary-action" onClick={onRefreshModels} disabled={modelsLoading}>{modelsLoading ? "Refreshing…" : "Refresh models"}</button></div><div className="model-inventory-list">{models.map(item => <div className="model-inventory-row" key={item}><span className="model-inventory-dot"/><strong>{item}</strong><span className="model-inventory-status">Installed</span></div>)}{!models.length && <div className="settings-info">{modelsLoading ? "Loading installed Ollama models…" : "No local models detected."}</div>}</div>{modelsError && <div className="error-banner">{modelsError}</div>}<div className="settings-info">{models.length} local model(s) detected</div></section>
-    <section className="settings-card"><h2>Model & Context</h2><p>Context 配置按 Main Agent 当前使用的模型独立保存。页面直接读取本地配置文件，不需要等待 Ollama 加载模型。</p>
-      {draft && <form onSubmit={saveRuntime} className="context-settings-grid">
-        <div className="settings-field"><span>Main Agent Model</span><div className="settings-info strong-info">{mainModel || "Not configured"}</div></div>
-        <label className="settings-field">Target Runtime Context<input type="number" min="2048" max="262144" step="1024" value={draft.num_ctx} onChange={e => update("num_ctx", e.target.value)}/><small>保存后自动卸载并按新的 num_ctx 重新加载当前模型。</small></label>
-        <label className="settings-field">Application Token Budget<input type="number" min="1024" step="256" value={draft.application_budget_tokens} onChange={e => update("application_budget_tokens", e.target.value)}/></label>
-        <label className="settings-field">Output Token Reserve<input type="number" min="0" step="256" value={draft.output_reserve_tokens} onChange={e => update("output_reserve_tokens", e.target.value)}/></label>
-        <label className="settings-field">Warning Threshold (%)<input type="number" min="51" max="95" value={draft.warning_threshold_percent} onChange={e => update("warning_threshold_percent", e.target.value)}/></label>
-        <label className="settings-field">Recovery Threshold (%)<input type="number" min="50" max="94" value={draft.recovery_threshold_percent} onChange={e => update("recovery_threshold_percent", e.target.value)}/></label>
-        <div className="settings-field"><span>Actual Runtime Context</span><div className="settings-info strong-info">{runtimeStatus?.actual_runtime_context ? `${Number(runtimeStatus.actual_runtime_context).toLocaleString()} Tokens` : runtimeStatus?.status_source === "model_not_loaded" ? "Model not loaded" : "Not verified"}</div><small>只读状态，通过 Ollama /api/ps 验证。</small></div>
-        <div className="settings-field"><span>Runtime Status</span><div className="settings-info">{runtimeStatus?.status || (runtimeStatus?.loaded ? "Loaded" : "Not loaded / pending verification")}</div></div>
-        <div className="context-settings-actions"><button className="primary-action" type="submit" disabled={saving}>{saving ? "Saving & Reloading…" : "Save & Apply Runtime Configuration"}</button>{notice && <span className="settings-success">{notice}</span>}{error && <span className="error-banner">{error}</span>}</div>
-      </form>}{!draft && <div className="settings-info">{error || "Loading Main Agent runtime configuration…"}</div>}
+  const targetContext = Number(draft?.num_ctx || 0);
+  const actualContext = Number(runtimeStatus?.actual_runtime_context || 0);
+  const contextMismatch = Boolean(runtimeStatus?.loaded && actualContext && targetContext && actualContext !== targetContext);
+  const runtimeLabel = contextMismatch ? "Context Mismatch" : (runtimeStatus?.status || (runtimeStatus?.loaded ? "Loaded" : "Not Loaded"));
+  const runtimeTone = contextMismatch || ["verification_mismatch", "reload_failed", "verification_failed"].includes(runtimeStatus?.status) ? "status-pending" : runtimeStatus?.status === "applied" ? "status-done" : "status-pending";
+
+  return <div className="standard-page">
+    <div className="page-heading"><div><div className="eyebrow">CONFIGURATION</div><h1>Settings</h1><p>管理本地模型、Token 上下文预算、项目访问权限和系统连接。</p></div></div>
+    <section className="settings-card">
+      <div className="section-title-row"><div><h2>Installed Models</h2><p>本机已安装的 Ollama 模型。点击模型查看和配置独立运行参数。</p></div><button className="secondary-action" onClick={onRefreshModels} disabled={modelsLoading}>{modelsLoading ? "Refreshing…" : "Refresh models"}</button></div>
+      <div className="model-inventory-list">
+        {models.map(item => <button type="button" className="model-inventory-row model-inventory-button" key={item} onClick={() => openModelConfig(item)} aria-label={`Configure ${item}`}>
+          <span className="model-inventory-dot"/><strong>{item}</strong><span className="model-inventory-status">Installed</span><span className="model-inventory-chevron">›</span>
+        </button>)}
+        {!models.length && <div className="settings-info">{modelsLoading ? "Loading installed Ollama models…" : "No local models detected."}</div>}
+      </div>
+      {modelsError && <div className="error-banner">{modelsError}</div>}
+      <div className="settings-info">{models.length} local model(s) detected</div>
     </section>
+
+    {selectedModel && <div className="runtime-modal-backdrop" role="presentation" onMouseDown={event => { if (event.target === event.currentTarget && !saving) setSelectedModel(""); }}>
+      <section className="runtime-modal" role="dialog" aria-modal="true" aria-labelledby="runtime-modal-title">
+        <div className="runtime-modal-header">
+          <div><h2 id="runtime-modal-title">Model &amp; Context</h2><p>Model Runtime Configuration</p></div>
+          <button type="button" className="runtime-modal-close" onClick={() => setSelectedModel("")} disabled={saving} aria-label="Close">×</button>
+        </div>
+        {loadingRuntime ? <div className="settings-info">Loading {selectedModel} configuration…</div> : draft ? <form onSubmit={saveRuntime} className="context-settings-grid runtime-modal-form">
+          <div className="runtime-model-name"><span>Model Name</span><strong>{selectedModel}</strong><small>该配置仅应用于此模型，不影响其他模型或 Agent 分配。</small></div>
+          <label className="settings-field">Target Runtime Context<input type="number" min="2048" max="262144" step="1024" value={draft.num_ctx} onChange={e => update("num_ctx", e.target.value)}/></label>
+          <label className="settings-field">Application Token Budget<input type="number" min="1024" step="256" value={draft.application_budget_tokens} onChange={e => update("application_budget_tokens", e.target.value)}/></label>
+          <label className="settings-field">Output Token Reserve<input type="number" min="0" step="256" value={draft.output_reserve_tokens} onChange={e => update("output_reserve_tokens", e.target.value)}/></label>
+          <label className="settings-field">Warning Threshold (%)<input type="number" min="51" max="95" value={draft.warning_threshold_percent} onChange={e => update("warning_threshold_percent", e.target.value)}/></label>
+          <label className="settings-field">Recovery Threshold (%)<input type="number" min="50" max="94" value={draft.recovery_threshold_percent} onChange={e => update("recovery_threshold_percent", e.target.value)}/></label>
+          <label className="settings-field">Keep Alive<input value={draft.keep_alive || "10m"} onChange={e => update("keep_alive", e.target.value)} placeholder="10m"/><small>例如 10m、5m 或 0（按 Ollama 支持的格式）。</small></label>
+          <div className="runtime-status-panel">
+            <h3>Runtime Status</h3>
+            <div className="runtime-status-grid">
+              <div><span>Target Context</span><strong>{targetContext ? targetContext.toLocaleString() : "—"}</strong></div>
+              <div><span>Actual Runtime Context</span><strong>{actualContext ? actualContext.toLocaleString() : runtimeStatus?.status_source === "model_not_loaded" ? "Not loaded" : "Not verified"}</strong></div>
+              <div><span>Runtime State</span><strong className={runtimeTone}>{runtimeLabel}</strong></div>
+              <div><span>Assigned Agents</span><strong>Managed in Agent Management</strong></div>
+            </div>
+            <small>实际运行状态来自 Ollama /api/ps。保存后会按此模型的配置重新加载并验证。</small>
+          </div>
+          {notice && <div className={contextMismatch ? "error-banner" : "settings-success"}>{notice}</div>}
+          {error && <div className="error-banner">{error}</div>}
+          <div className="context-settings-actions"><button type="button" className="secondary-action" onClick={() => setSelectedModel("")} disabled={saving}>Cancel</button><button className="primary-action" type="submit" disabled={saving}>{saving ? "Saving & Applying…" : "Save & Apply"}</button></div>
+        </form> : <div className="error-banner">{error || "Could not load this model's runtime configuration."}</div>}
+      </section>
+    </div>}
+
     <section className="settings-card"><h2>Project Access</h2><p>限制现有聊天文件工具可访问的项目目录。</p>{projectSettings ? <><label className="settings-field">Project root<input value={projectPathDraft} onChange={event => setProjectPathDraft(event.target.value)} /></label><button className="primary-action" onClick={() => updateProjectSettings({ project_root: projectPathDraft })}>Save project path</button><label className="settings-checkbox"><input type="checkbox" checked={projectSettings.read_enabled} onChange={event => updateProjectSettings({ read_enabled: event.target.checked })}/> Allow reading project files</label><label className="settings-checkbox"><input type="checkbox" checked={projectSettings.write_enabled} disabled={!projectSettings.read_enabled} onChange={event => updateProjectSettings({ write_enabled: event.target.checked })}/> Allow modifying project files</label></> : <div className="settings-info">Project access settings unavailable.</div>}</section>
-    <section className="settings-card"><h2>Services</h2><div className="service-line"><span>Ollama</span><span className="status-pill status-done">Local service</span></div><div className="service-line"><span>Web search</span><span className={`status-pill ${searchReady ? "status-done" : "status-pending"}`}>{searchReady ? "Configured" : "Not configured"}</span></div></section></div>;
+    <section className="settings-card"><h2>Services</h2><div className="service-line"><span>Ollama</span><span className="status-pill status-done">Local service</span></div><div className="service-line"><span>Web search</span><span className={`status-pill ${searchReady ? "status-done" : "status-pending"}`}>{searchReady ? "Configured" : "Not configured"}</span></div></section>
+  </div>;
 }
 
 function AgentManagementPage({ models, modelsLoading, modelsError, onRefreshModels }) {

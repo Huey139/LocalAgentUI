@@ -2,6 +2,10 @@
 
 This document combines the current V2.8.8 responsibility model with the implemented code boundaries. Diagrams show logical relationships; they do not imply that every box is a separate service or that every planned workflow is complete.
 
+## Logging and runtime diagnostics
+
+The backend uses a centralized Structured JSON Logging layer. See [Structured Logging Architecture](STRUCTURED_LOGGING.md) for logger routing, request/Agent context propagation, launcher controls, rotation and retention.
+
 ## 1. Overall system architecture
 
 ```mermaid

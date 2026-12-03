@@ -11,6 +11,8 @@ EXPECTED_TABLES = {
     "sys_business_contexts", "sys_workspaces", "sys_artifacts", "sys_execution_evidence", "sys_project_workspace_state",
     "sys_chats", "sys_chat_messages", "sys_chat_summaries", "sys_memory_items",
     "sys_project_plan_versions", "sys_plan_change_logs", "sys_teams", "sys_team_members",
+    "sys_resources", "sys_resource_versions", "sys_project_resource_requirements",
+    "sys_project_resource_bindings", "sys_task_resource_bindings", "sys_resource_access",
 }
 
 

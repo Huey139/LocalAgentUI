@@ -4,10 +4,10 @@ import hashlib
 import sqlite3
 import time
 
-from .migrations import v001_initial_schema, v002_project_lifecycle, v003_independent_team_plans, v004_context_workspaces_artifacts, v005_data_imports, v006_conversation_memory, v007_context_memory_management, v008_chat_turn_idempotency, v009_project_workspace, v010_task_first_project_management, v011_project_knowledge
+from .migrations import v001_initial_schema, v002_project_lifecycle, v003_independent_team_plans, v004_context_workspaces_artifacts, v005_data_imports, v006_conversation_memory, v007_context_memory_management, v008_chat_turn_idempotency, v009_project_workspace, v010_task_first_project_management, v011_project_knowledge, v012_autonomous_project_execution, v013_persistent_workflow_orchestration, v014_global_resource_registry
 from ..database import now_iso
 
-MIGRATIONS = [v001_initial_schema, v002_project_lifecycle, v003_independent_team_plans, v004_context_workspaces_artifacts, v005_data_imports, v006_conversation_memory, v007_context_memory_management, v008_chat_turn_idempotency, v009_project_workspace, v010_task_first_project_management, v011_project_knowledge]
+MIGRATIONS = [v001_initial_schema, v002_project_lifecycle, v003_independent_team_plans, v004_context_workspaces_artifacts, v005_data_imports, v006_conversation_memory, v007_context_memory_management, v008_chat_turn_idempotency, v009_project_workspace, v010_task_first_project_management, v011_project_knowledge, v012_autonomous_project_execution, v013_persistent_workflow_orchestration, v014_global_resource_registry]
 
 
 def _execute_script_transactionally(conn: sqlite3.Connection, script: str) -> None:

@@ -20,20 +20,26 @@ from typing import Any, Literal
 import httpx
 from dotenv import load_dotenv
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
+from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
+from backend.core.ollama_native import ollama_native_chat
 
 
 logger = logging.getLogger("local_agent")
+runtime_logger = logging.getLogger("local_agent.runtime")
 
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 load_dotenv(PROJECT_ROOT / ".env")
 
+from .core.logging_context import get_log_context, log_context
+from .core.request_middleware import RequestContextMiddleware
 from .database import initialize_database, connect
 from .version import APP_VERSION
 from .team_orchestration_api import router as team_orchestration_router, analyze_proposal_team_plan
 from .workspace_api import router as workspace_management_router, register_workspace_tools, register_business_context_tool
+from .orchestration.project_orchestrator import router as project_execution_router, recover_interrupted_executions, start_or_resume_project_workflow
 from .project_api import (
     router as project_management_router,
     TaskCreate, TaskUpdate, AssignmentCreate, DependencyCreate,
@@ -48,6 +54,7 @@ from .tools.tool_manager import ToolManager
 from .intent_router import classify_intent
 from .tools.database_tools import register_database_tools
 from .services.database_import_service import register_database_import_tool
+from .services.resource_registry import register_file as register_global_resource, list_resources as list_global_resources, bind_resource_to_project, project_data_readiness, create_project_requirement, bind_resource_to_task
 from .tools.sqlite_operations import register_sqlite_operation_tools
 from .tools.chat_history_tools import register_chat_history_tools
 from .tools.file_management_tools import WorkspaceFileManager, register_file_tools
@@ -95,15 +102,20 @@ async def lifespan(_: FastAPI):
     # Database bootstrap and validation must finish before the API accepts traffic.
     # Any migration or validation error intentionally aborts application startup.
     initialize_database()
+    recovery = recover_interrupted_executions()
+    if recovery.get("recovered"):
+        logger.warning("Recovered %s interrupted Specialist task executions (%s blocked at retry limit).", recovery["recovered"], recovery["blocked"])
     _migrate_legacy_chats_file()
     yield
 
 
 app = FastAPI(title="Local Agent", lifespan=lifespan)
+app.add_middleware(RequestContextMiddleware)
 app.include_router(project_management_router)
 app.include_router(team_orchestration_router)
 app.include_router(proposal_management_router)
 app.include_router(workspace_management_router)
+app.include_router(project_execution_router)
 
 app.add_middleware(
     CORSMiddleware,
@@ -111,6 +123,7 @@ app.add_middleware(
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
+    expose_headers=["X-Request-ID", "X-Correlation-ID"],
 )
 
 
@@ -510,18 +523,29 @@ async def _maybe_compact_chat_history(chat: dict[str, Any], model: str, system_p
         f"PREVIOUS SUMMARY:\n{prior_summary or '(none)'}\n\nNEW MESSAGES:\n" + "\n\n".join(transcript_lines)
     )
     try:
+        # Rolling-summary generation is also an Ollama model invocation. Keep it
+        # on the same per-model Runtime Profile path as ordinary Main Agent turns.
+        await _ensure_ollama_model_runtime(model)
+        runtime_profile = _get_model_runtime_config(model)
         async with httpx.AsyncClient(timeout=httpx.Timeout(180.0, connect=10.0)) as client:
-            response = await client.post(
-                f"{OLLAMA_BASE_URL}/chat/completions",
-                headers={"Authorization": "Bearer ollama"},
-                json={"model": model, "messages": [
+            payload = await ollama_native_chat(
+                client, OLLAMA_BASE_URL,
+                {"model": model, "messages": [
                     {"role": "system", "content": summariser_system},
                     {"role": "user", "content": summariser_user},
                 ], "stream": False, "temperature": 0.1},
+                num_ctx=int(runtime_profile["num_ctx"]),
             )
-            response.raise_for_status()
-            payload = response.json()
             content = payload["choices"][0]["message"].get("content", "").strip()
+        live = await _ollama_runtime_status(model)
+        actual = live.get("actual_runtime_context")
+        expected = int(runtime_profile["num_ctx"])
+        if not live.get("loaded") or actual is None or int(actual) != expected:
+            runtime_logger.error(
+                "[MODEL_RUNTIME] model=%s phase=summary_post_inference_verification_failed target_num_ctx=%s actual_num_ctx=%s status=%s",
+                model, expected, actual, live,
+            )
+            raise RuntimeError(f"Ollama runtime context mismatch after summary inference: expected {expected}, got {actual!r}.")
         if not content:
             logger.warning("Conversation summary model returned empty content for chat_id=%s", chat["id"])
             return existing
@@ -705,7 +729,8 @@ def _workspace_path(relative_path: str) -> Path:
     raw = Path(relative_path or ".")
     if raw.is_absolute() or ".." in raw.parts:
         raise HTTPException(status_code=400, detail="Only safe relative paths within AgentWorkspace can be accessed.")
-    cursor = WORKSPACE
+    workspace_root = WORKSPACE.resolve()
+    cursor = workspace_root
     for part in raw.parts:
         if part in {"", "."}:
             continue
@@ -715,7 +740,7 @@ def _workspace_path(relative_path: str) -> Path:
         if cursor.is_symlink():
             raise HTTPException(status_code=403, detail="Symbolic links are not accessible through Workspace.")
     candidate = cursor.resolve()
-    if candidate != WORKSPACE and WORKSPACE not in candidate.parents:
+    if candidate != workspace_root and workspace_root not in candidate.parents:
         raise HTTPException(status_code=400, detail="Only files within AgentWorkspace can be accessed.")
     if candidate == STATE_DIR or STATE_DIR in candidate.parents:
         raise HTTPException(status_code=400, detail="The Agent internal state directory cannot be accessed.")
@@ -1047,40 +1072,166 @@ async def _ollama_runtime_status(model_name: str) -> dict[str, Any]:
         return {"loaded": False, "actual_runtime_context": None, "status_source": "unavailable", "detail": str(exc)}
 
 
-async def _reload_ollama_model(model_name: str, config: dict[str, Any]) -> dict[str, Any]:
+async def _reload_ollama_model(model_name: str, config: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Load an Ollama model using its persisted Runtime Profile and verify the live context."""
+    lock = _OLLAMA_RELOAD_LOCKS.setdefault(model_name, asyncio.Lock())
+    async with lock:
+        # The persisted model profile is authoritative. Re-read it inside the lock
+        # so queued requests cannot apply stale settings.
+        latest_config = _get_model_runtime_config(model_name)
+        if config:
+            persisted = _read_ollama_runtime_config().get("models", {}).get(model_name)
+            if not isinstance(persisted, dict):
+                latest_config.update(config)
+        target = int(latest_config["num_ctx"])
+        keep_alive = str(latest_config.get("keep_alive") or "10m")
+        ollama_root = OLLAMA_BASE_URL.removesuffix("/v1")
+
+        async with httpx.AsyncClient(timeout=httpx.Timeout(300.0, connect=10.0)) as client:
+            for attempt in range(1, 3):
+                before = await _ollama_runtime_status(model_name)
+                runtime_logger.info(
+                    "[MODEL_RUNTIME] model=%s phase=prepare attempt=%s target_num_ctx=%s "
+                    "actual_num_ctx=%s loaded=%s keep_alive=%s",
+                    model_name, attempt, target, before.get("actual_runtime_context"),
+                    before.get("loaded"), keep_alive,
+                )
+
+                # Explicitly unload any existing runner before applying a different
+                # profile. Wait until /api/ps confirms it has disappeared; otherwise
+                # Ollama may reuse the old runner and retain its previous context.
+                if before.get("loaded"):
+                    unload = await client.post(
+                        f"{ollama_root}/api/generate",
+                        json={"model": model_name, "prompt": "", "keep_alive": 0, "stream": False},
+                    )
+                    unload.raise_for_status()
+                    unloaded = False
+                    for _ in range(40):
+                        after_unload = await _ollama_runtime_status(model_name)
+                        if not after_unload.get("loaded"):
+                            unloaded = True
+                            break
+                        await asyncio.sleep(0.25)
+                    if not unloaded:
+                        runtime_logger.error(
+                            "[MODEL_RUNTIME] model=%s phase=unload_failed target_num_ctx=%s status=%s",
+                            model_name, target, after_unload,
+                        )
+                        return {
+                            "status": "unload_failed",
+                            **after_unload,
+                            "target_runtime_context": target,
+                            "detail": "Ollama did not unload the previous model runner; refusing to preload with uncertain settings.",
+                        }
+
+                # Ollama applies num_ctx when the runner is created. An explicit
+                # empty prompt makes this a load request rather than relying on an
+                # implicit/default request body.
+                preload_body = {
+                    "model": model_name,
+                    "prompt": "",
+                    "options": {"num_ctx": target},
+                    "keep_alive": keep_alive,
+                    "stream": False,
+                }
+                runtime_logger.info(
+                    "[MODEL_RUNTIME] model=%s phase=preload attempt=%s request_options=%s keep_alive=%s",
+                    model_name, attempt, json.dumps(preload_body["options"]), keep_alive,
+                )
+                preload = await client.post(f"{ollama_root}/api/generate", json=preload_body)
+                preload.raise_for_status()
+                preload_payload = preload.json() if preload.content else {}
+                runtime_logger.info(
+                    "[MODEL_RUNTIME] model=%s phase=preload_response attempt=%s done=%s",
+                    model_name, attempt, preload_payload.get("done"),
+                )
+
+                # Runner startup can be asynchronous. Poll /api/ps rather than
+                # treating HTTP 200 from /api/generate as proof of the requested ctx.
+                verified: dict[str, Any] = {}
+                for _ in range(40):
+                    verified = await _ollama_runtime_status(model_name)
+                    actual = verified.get("actual_runtime_context")
+                    if verified.get("loaded") and actual is not None:
+                        if int(actual) == target:
+                            runtime_logger.info(
+                                "[MODEL_RUNTIME] model=%s phase=verified target_num_ctx=%s actual_num_ctx=%s",
+                                model_name, target, actual,
+                            )
+                            return {"status": "applied", **verified, "target_runtime_context": target}
+                        # Give Ollama a short settling period before deciding to retry.
+                    await asyncio.sleep(0.25)
+
+                actual = verified.get("actual_runtime_context")
+                runtime_logger.warning(
+                    "[MODEL_RUNTIME] model=%s phase=verification_failed attempt=%s target_num_ctx=%s actual_num_ctx=%s status=%s",
+                    model_name, attempt, target, actual, verified,
+                )
+                if attempt == 1:
+                    continue
+
+                return {
+                    "status": "verification_mismatch" if actual is not None else "verification_failed",
+                    **verified,
+                    "target_runtime_context": target,
+                    "detail": f"Requested num_ctx={target}, but Ollama reported {actual!r} after two load attempts.",
+                }
+
+        return {
+            "status": "verification_failed",
+            "loaded": False,
+            "actual_runtime_context": None,
+            "target_runtime_context": target,
+            "detail": "Ollama model runtime verification did not complete.",
+        }
+
+
+async def _unload_ollama_model_runtime(model_name: str, reason: str = "turn_completed") -> dict[str, Any]:
+    """Unload an idle Ollama model after its owning execution segment completes."""
     lock = _OLLAMA_RELOAD_LOCKS.setdefault(model_name, asyncio.Lock())
     async with lock:
         ollama_root = OLLAMA_BASE_URL.removesuffix("/v1")
-        async with httpx.AsyncClient(timeout=httpx.Timeout(300.0, connect=10.0)) as client:
-            status = await _ollama_runtime_status(model_name)
-            if status.get("loaded"):
-                unload = await client.post(f"{ollama_root}/api/generate", json={"model": model_name, "keep_alive": 0})
-                unload.raise_for_status()
-            preload = await client.post(f"{ollama_root}/api/generate", json={
-                "model": model_name,
-                "options": {"num_ctx": int(config["num_ctx"])},
-                "keep_alive": str(config.get("keep_alive") or "10m"),
-                "stream": False,
-            })
-            preload.raise_for_status()
-        verified = await _ollama_runtime_status(model_name)
-        actual = verified.get("actual_runtime_context")
-        target = int(config["num_ctx"])
-        if actual is not None and actual != target:
-            return {"status": "verification_mismatch", **verified, "target_runtime_context": target}
-        if actual is None:
-            return {"status": "verification_pending", **verified, "target_runtime_context": target}
-        return {"status": "applied", **verified, "target_runtime_context": target}
+        try:
+            async with httpx.AsyncClient(timeout=httpx.Timeout(60.0, connect=10.0)) as client:
+                response = await client.post(
+                    f"{ollama_root}/api/generate",
+                    json={"model": model_name, "prompt": "", "keep_alive": 0, "stream": False},
+                )
+                response.raise_for_status()
+            for _ in range(40):
+                status = await _ollama_runtime_status(model_name)
+                if not status.get("loaded"):
+                    runtime_logger.info("[MODEL_RUNTIME] model=%s phase=unloaded reason=%s", model_name, reason)
+                    return {"status": "unloaded", **status}
+                await asyncio.sleep(0.25)
+            runtime_logger.warning("[MODEL_RUNTIME] model=%s phase=unload_timeout reason=%s status=%s", model_name, reason, status)
+            return {"status": "unload_timeout", **status}
+        except Exception as exc:
+            runtime_logger.exception("[MODEL_RUNTIME] model=%s phase=unload_error reason=%s", model_name, reason)
+            return {"status": "unload_error", "detail": str(exc)}
 
 
 async def _ensure_ollama_model_runtime(model_name: str) -> dict[str, Any]:
+    """Ensure a cold-started model always uses the latest saved runtime settings."""
     config = _get_model_runtime_config(model_name)
-    status = await _ollama_runtime_status(model_name)
     target = int(config["num_ctx"])
+    status = await _ollama_runtime_status(model_name)
     actual = status.get("actual_runtime_context")
-    if not status.get("loaded") or actual is None or int(actual) != target:
-        return await _reload_ollama_model(model_name, config)
-    return {"status": "applied", **status, "target_runtime_context": target}
+    runtime_logger.info(
+        "[MODEL_RUNTIME] model=%s phase=ensure target_num_ctx=%s actual_num_ctx=%s loaded=%s",
+        model_name, target, actual, status.get("loaded"),
+    )
+    if status.get("loaded") and actual is not None and int(actual) == target:
+        return {"status": "applied", **status, "target_runtime_context": target}
+
+    runtime = await _reload_ollama_model(model_name)
+    if runtime.get("status") != "applied":
+        raise RuntimeError(
+            "Ollama runtime configuration could not be applied: "
+            + str(runtime.get("detail") or runtime.get("status"))
+        )
+    return runtime
 
 
 @app.get("/api/ollama-runtime-config")
@@ -1090,6 +1241,17 @@ async def get_ollama_runtime_config(model: str | None = None) -> dict[str, Any]:
         selected = OLLAMA_MODEL
     config = _get_model_runtime_config(selected)
     status = await _ollama_runtime_status(selected)
+    target_context = int(config.get("num_ctx") or 0)
+    actual_context = status.get("actual_runtime_context")
+    status["target_runtime_context"] = target_context
+    if status.get("loaded") and actual_context is not None and int(actual_context) != target_context:
+        status["status"] = "context_mismatch"
+    elif status.get("loaded") and actual_context is not None:
+        status["status"] = "applied"
+    elif status.get("status_source") == "model_not_loaded":
+        status["status"] = "not_loaded"
+    else:
+        status["status"] = "unavailable"
     return {"config": config, "runtime": status, "config_file": str(OLLAMA_RUNTIME_CONFIG_FILE)}
 
 
@@ -1309,15 +1471,15 @@ def _is_explicit_direct_project_creation(user_text: str) -> bool:
 def _needs_management_mutations(user_text: str) -> bool:
     text = (user_text or "").lower()
     english = (
-        r"\b(create|add|assign|update|delete|remove|change|insert|write)\b.{0,60}\b"
+        r"\b(create|add|assign|update|delete|remove|change|insert|write|start|begin|resume|continue)\b.{0,60}\b"
         r"(projects?|project table|tasks?|agents?|specialists?)\b|\b"
         r"(projects?|project table|tasks?|agents?|specialists?)\b.{0,60}\b"
-        r"(create|add|assign|update|delete|remove|change|insert|write)\b"
+        r"(create|add|assign|update|delete|remove|change|insert|write|start|begin|resume|continue)\b"
     )
     chinese = (
-        r"(创建|新建|建立|新增|分配|更新|修改|删除|写入|插入|写|立项|拆分|分解|制定|规划).{0,25}"
+        r"(创建|新建|建立|新增|分配|更新|修改|删除|写入|插入|写|立项|拆分|分解|制定|规划|启动|开始|继续).{0,25}"
         r"(项目|项目表|任务|task|agent|提案)|(项目|项目表|任务|task|agent|提案).{0,25}"
-        r"(创建|新建|建立|新增|分配|更新|修改|删除|写入|插入|写|立项|拆分|分解|制定|规划|确认)"
+        r"(创建|新建|建立|新增|分配|更新|修改|删除|写入|插入|写|立项|拆分|分解|制定|规划|确认|启动|开始|继续)"
     )
     return bool(re.search(english, text, re.IGNORECASE) or re.search(chinese, text, re.IGNORECASE))
 
@@ -1325,15 +1487,15 @@ def _needs_management_mutations(user_text: str) -> bool:
 def _needs_management_tools(user_text: str) -> bool:
     text = (user_text or "").lower()
     english = (
-        r"\b(list|show|find|create|add|assign|update|check|write|insert)\b.{0,60}\b"
+        r"\b(list|show|find|create|add|assign|update|check|write|insert|start|begin|resume|continue)\b.{0,60}\b"
         r"(projects?|project table|proposals?|tasks?|agents?|specialists?)\b|\b"
         r"(projects?|project table|proposals?|tasks?|agents?|specialists?)\b.{0,60}\b"
-        r"(list|show|find|create|add|assign|update|check|write|insert)\b"
+        r"(list|show|find|create|add|assign|update|check|write|insert|start|begin|resume|continue)\b"
     )
     chinese = (
-        r"(列出|查询|查看|显示|创建|新建|建立|新增|分配|更新|修改|删除|写入|插入|写|检查|拆分|分解|制定|规划|确认).{0,25}"
+        r"(列出|查询|查看|显示|创建|新建|建立|新增|分配|更新|修改|删除|写入|插入|写|检查|拆分|分解|制定|规划|确认|启动|开始|继续|安排).{0,25}"
         r"(项目|项目表|提案|项目提案|任务|task|agent)|(项目|项目表|提案|项目提案|任务|task|agent).{0,25}"
-        r"(列表|清单|查询|查看|创建|新建|建立|新增|分配|更新|修改|删除|写入|插入|拆分|分解|计划|确认)"
+        r"(列表|清单|查询|查看|创建|新建|建立|新增|分配|更新|修改|删除|写入|插入|拆分|分解|计划|确认|启动|开始|继续|安排)"
     )
     return bool(re.search(english, text, re.IGNORECASE) or re.search(chinese, text, re.IGNORECASE))
 
@@ -1353,6 +1515,7 @@ def _management_tool_schemas(*, include_mutations: bool = True) -> list[dict[str
     if not include_mutations:
         return read_tools
     return read_tools + [
+        fn("start_or_resume_project_execution", "Start or resume the persistent execution workflow for the formal Project bound to the current Chat. Use only when the Product Owner explicitly asks to begin or continue execution. The backend validates project approval, execution authorisation and active P4 Project Prompt, persists a Workflow Run, reuses an existing active run, performs safe assignment/dispatch through the execution orchestrator, and returns the actual workflow state. Do not claim execution started unless this tool returns success.", {}),
         fn("create_project", "Main Agent only: directly create a formal Project record in sys_projects when the Product Owner explicitly asks to create/write a Project directly (for example, a test project). This does not create a Proposal or Workspace, create tasks, or authorise execution. Use the Proposal workflow only when the user asks for a Proposal or proposal planning.", {
             "name": {"type": "string"},
             "description": {"type": "string"},
@@ -1881,7 +2044,7 @@ def _needs_project_tools(user_text: str) -> bool:
     action_zh = r"查看|看下|看看|检查|浏览|列出|读取|打开|分析|修改|调整|优化|编辑|重写|创建|新建|删除|修复|重构|开发|实现|测试|运行"
     # A generic mention of 项目 is not a repository/file request. Require a
     # concrete artefact or code reference before exposing project-directory tools.
-    subject_zh = r"代码|源码|文件|目录|文件夹|程序|应用|前端|后端|app|frontend|backend"
+    subject_zh = r"项目文件|代码|源码|目录|文件夹|程序|应用|前端|后端|项目根目录|工作区|app|frontend|backend"
     action_en = r"review|inspect|list|read|open|edit|modify|rewrite|create|delete|fix|refactor|implement|test|run|analyze"
     subject_en = r"repo|code|file|folder|directory|app|frontend|backend"
     return bool(
@@ -1893,8 +2056,20 @@ def _needs_project_tools(user_text: str) -> bool:
 
 
 def _needs_workspace_file_tools(user_text: str) -> bool:
-    text = (user_text or "").lower()
-    return bool(re.search(r"\b(file|files|folder|folders|directory|directories|workspace|document|documents)\b.{0,50}\b(list|read|open|create|write|edit|modify|move|rename|delete|copy)\b|\b(list|read|open|create|write|edit|modify|move|rename|delete|copy)\b.{0,50}\b(file|files|folder|folders|directory|directories|workspace|document|documents)\b|文件|文件夹|目录", text))
+    """Activate Workspace/project filesystem tools only for explicit path operations.
+
+    A casual request to explain or analyse an attached file is a temporary data
+    task and must use attachment context, not Project Root file operations.
+    """
+    text = (user_text or "").strip().lower()
+    if not text:
+        return False
+    explicit_workspace = bool(re.search(r"(项目目录|项目根目录|工作区|workspace|project root|project directory|relative to (?:the )?project)", text))
+    explicit_file_operation = bool(re.search(
+        r"(列出|浏览|读取|打开|创建|写入|编辑|修改|重命名|移动|删除|复制).{0,24}(项目文件|目录|文件夹|源码|代码文件)|(项目文件|目录|文件夹|源码|代码文件).{0,24}(列出|浏览|读取|打开|创建|写入|编辑|修改|重命名|移动|删除|复制)|\b(list|read|open|create|write|edit|modify|move|rename|delete|copy)\b.{0,50}\b(file|files|folder|folders|directory|directories|workspace)\b",
+        text, re.IGNORECASE,
+    ))
+    return explicit_workspace or explicit_file_operation
 
 
 def _tool_activity_label(name: str, arguments: dict[str, Any], envelope_json: str) -> str:
@@ -2546,11 +2721,50 @@ def _context_category_breakdown(final_system_prompt: str, prompt_content: str, m
     }
 
 
+
+
+async def _stream_ollama_chat_completion(client: httpx.AsyncClient, request_body: dict[str, Any], on_delta=None) -> dict[str, Any]:
+    """Call Ollama's native /api/chat endpoint with the persisted context profile.
+
+    Ollama's OpenAI-compatible /v1/chat/completions endpoint does not expose
+    per-request context sizing. Native /api/chat is required for options.num_ctx.
+    """
+    model_name = str(request_body.get("model") or _main_agent_config()["model"])
+    runtime_profile = _get_model_runtime_config(model_name)
+    target_num_ctx = int(runtime_profile["num_ctx"])
+    runtime_logger.info(
+        "[MODEL_RUNTIME] model=%s phase=inference_request endpoint=/api/chat request_options=%s",
+        model_name, json.dumps({"num_ctx": target_num_ctx}),
+    )
+    payload = await ollama_native_chat(
+        client, OLLAMA_BASE_URL, request_body,
+        num_ctx=target_num_ctx, on_delta=on_delta,
+    )
+    # Verify again after inference: the live runner must still match the profile
+    # used in the native request. Never report a successful turn on a mismatch.
+    live = await _ollama_runtime_status(model_name)
+    actual = live.get("actual_runtime_context")
+    if not live.get("loaded") or actual is None or int(actual) != target_num_ctx:
+        runtime_logger.error(
+            "[MODEL_RUNTIME] model=%s phase=post_inference_verification_failed target_num_ctx=%s actual_num_ctx=%s status=%s",
+            model_name, target_num_ctx, actual, live,
+        )
+        raise RuntimeError(
+            f"Ollama runtime context mismatch after inference for {model_name}: "
+            f"expected {target_num_ctx}, got {actual!r}."
+        )
+    runtime_logger.info(
+        "[MODEL_RUNTIME] model=%s phase=post_inference_verified target_num_ctx=%s actual_num_ctx=%s",
+        model_name, target_num_ctx, actual,
+    )
+    return payload
+
+
 _chat_turn_locks: dict[str, asyncio.Lock] = {}
 
 
 @app.post("/api/chats/{chat_id}/messages")
-async def send_message(chat_id: str, payload: SendMessage) -> dict[str, Any]:
+async def send_message(chat_id: str, payload: SendMessage, event_callback=None) -> dict[str, Any]:
     """Serialize turns per Chat and make transport retries idempotent."""
     request_id = (payload.request_id or uuid.uuid4().hex).strip()
     if not request_id or len(request_id) > 128:
@@ -2583,9 +2797,30 @@ async def send_message(chat_id: str, payload: SendMessage) -> dict[str, Any]:
             # request can be associated with the same logical User Turn.
             _, before_chat = _get_chat(chat_id)
             before_sequence = max((int(item.get("sequence", 0)) for item in before_chat.get("messages", [])), default=0)
-            result = await _send_message_impl(
-                chat_id, payload.model_copy(update={"request_id": request_id})
-            )
+            project_id = before_chat.get("project_id")
+            with log_context(
+                request_id=request_id,
+                correlation_id=get_log_context().get("correlation_id") or request_id,
+                execution_id=request_id,
+                chat_id=chat_id,
+                project_id=project_id,
+                agent_id="main_agent",
+            ):
+                logger.info(
+                    "Chat turn started",
+                    extra={"event": "chat_turn_started", "chat_id": chat_id,
+                           "project_id": project_id, "execution_id": request_id},
+                )
+                result = await _send_message_impl(
+                    chat_id,
+                    payload.model_copy(update={"request_id": request_id}),
+                    event_callback=event_callback,
+                )
+                logger.info(
+                    "Chat turn completed",
+                    extra={"event": "chat_turn_completed", "chat_id": chat_id,
+                           "project_id": project_id, "execution_id": request_id},
+                )
             chats_after, chat_after = _get_chat(chat_id)
             for turn_message in chat_after.get("messages", []):
                 if int(turn_message.get("sequence", 0)) > before_sequence:
@@ -2598,6 +2833,16 @@ async def send_message(chat_id: str, payload: SendMessage) -> dict[str, Any]:
                 )
             return result
         except Exception:
+            with log_context(
+                request_id=request_id,
+                correlation_id=get_log_context().get("correlation_id") or request_id,
+                execution_id=request_id, chat_id=chat_id, agent_id="main_agent",
+            ):
+                logger.exception(
+                    "Chat turn failed",
+                    extra={"event": "chat_turn_failed", "chat_id": chat_id,
+                           "execution_id": request_id},
+                )
             with connect() as conn:
                 conn.execute(
                     "UPDATE sys_chat_turn_requests SET status='failed',updated_at=? WHERE chat_id=? AND request_id=? AND status='in_progress'",
@@ -2606,7 +2851,153 @@ async def send_message(chat_id: str, payload: SendMessage) -> dict[str, Any]:
             raise
 
 
-async def _send_message_impl(chat_id: str, payload: SendMessage) -> dict[str, Any]:
+@app.get("/api/chats/{chat_id}/turns/{request_id}")
+async def get_chat_turn_status(chat_id: str, request_id: str):
+    """Return the durable state of a Chat turn so clients can recover after SSE disconnects."""
+    _get_chat(chat_id)
+    with connect() as conn:
+        row = conn.execute(
+            "SELECT status,response_json,updated_at FROM sys_chat_turn_requests WHERE chat_id=? AND request_id=?",
+            (chat_id, request_id),
+        ).fetchone()
+    if not row:
+        raise HTTPException(status_code=404, detail="Turn not found")
+    _, chat = _get_chat(chat_id)
+    result = json.loads(row["response_json"]) if row["response_json"] else None
+    return {
+        "request_id": request_id,
+        "status": row["status"],
+        "updated_at": row["updated_at"],
+        "result": result,
+        "chat": chat if row["status"] == "completed" else None,
+    }
+
+
+@app.post("/api/chats/{chat_id}/messages/stream")
+async def stream_chat_message(chat_id: str, payload: SendMessage):
+    """Stream Main Agent text deltas as Server-Sent Events."""
+    queue: asyncio.Queue = asyncio.Queue()
+    stream_payload = payload.model_copy(update={"request_id": payload.request_id or uuid.uuid4().hex})
+    partial_text = ""
+    last_partial_persist = 0.0
+
+    def persist_partial():
+        if not partial_text:
+            return
+        try:
+            chats, chat = _get_chat(chat_id)
+            messages = chat.setdefault("messages", [])
+            partial = next((item for item in messages if item.get("stream_request_id") == stream_payload.request_id), None)
+            if partial is None:
+                partial = {"role": "assistant", "content": partial_text, "created_at": _now(), "streaming": True, "stream_request_id": stream_payload.request_id}
+                messages.append(partial)
+            else:
+                partial["content"] = partial_text
+                partial["streaming"] = True
+            chat["updated_at"] = _now()
+            _write_chats(chats)
+        except Exception:
+            logger.exception("Unable to persist partial streamed output for chat_id=%s", chat_id)
+
+    async def publish(event: dict[str, Any]):
+        nonlocal partial_text, last_partial_persist
+        if event.get("type") == "delta":
+            partial_text += str(event.get("content") or "")
+            now = asyncio.get_running_loop().time()
+            if now - last_partial_persist >= 0.75:
+                persist_partial()
+                last_partial_persist = now
+        await queue.put(event)
+
+    async def run_turn():
+        try:
+            result = await send_message(chat_id, stream_payload, event_callback=publish)
+            await queue.put({"type": "done", "chat": result.get("chat"), "answer": result.get("answer"), "context_report": result.get("context_report")})
+        except asyncio.CancelledError:
+            persist_partial()
+            raise
+        except Exception as exc:
+            persist_partial()
+            await queue.put({"type": "error", "message": str(exc)})
+
+    async def event_stream():
+        task = asyncio.create_task(run_turn())
+        try:
+            yield "event: status\ndata: " + json.dumps({"type": "status", "status": "started"}, ensure_ascii=False) + "\n\n"
+            while True:
+                try:
+                    event = await asyncio.wait_for(queue.get(), timeout=15)
+                except asyncio.TimeoutError:
+                    if task.done():
+                        # run_turn always queues a terminal event; give the queue one
+                        # final non-blocking chance before treating the stream as ended.
+                        try:
+                            event = queue.get_nowait()
+                        except asyncio.QueueEmpty:
+                            break
+                    else:
+                        yield ": keep-alive\n\n"
+                        continue
+                event_type = event.get("type", "message")
+                yield f"event: {event_type}\ndata: {json.dumps(event, ensure_ascii=False, default=str)}\n\n"
+                if event_type in {"done", "error"}:
+                    break
+            await task
+        finally:
+            # Do not cancel an accepted turn merely because the browser disconnected.
+            # The orchestrator continues and persists its final assistant message;
+            # a reconnect can reload the Chat history.
+            if task.done():
+                try:
+                    task.result()
+                except Exception:
+                    logger.exception("Detached streaming Chat turn failed")
+
+    return StreamingResponse(event_stream(), media_type="text/event-stream", headers={
+        "Cache-Control": "no-cache, no-transform",
+        "X-Accel-Buffering": "no",
+        "Connection": "keep-alive",
+    })
+
+
+def _resolve_chat_context_files(chat: dict[str, Any], user_text: str, current_paths: list[str] | None = None) -> list[str]:
+    """Resolve current or explicitly referenced prior Chat attachments safely.
+
+    A filename mentioned in prose is never treated as a workspace/project path.
+    Prior attachments are reused only when the user refers to a file and the
+    stored attachment still exists inside AgentWorkspace.
+    """
+    paths = list(current_paths or [])
+    if paths:
+        candidates = paths
+    else:
+        text = (user_text or '').strip().lower()
+        refers_to_file = bool(re.search(
+            r'(这个文件|该文件|此文件|刚才的文件|之前的文件|上一个文件|附件|这个 csv|该 csv|this file|the file|that file|attached file|\.(csv|txt|md|json|yaml|yml|toml)\b)',
+            text, re.IGNORECASE,
+        ))
+        if not refers_to_file:
+            return []
+        candidates = []
+        for message in reversed(chat.get('messages') or []):
+            if message.get('role') != 'user':
+                continue
+            stored = message.get('context_files') or []
+            if stored:
+                candidates = list(stored)
+                break
+    resolved: list[str] = []
+    for relative in candidates:
+        try:
+            path = _workspace_path(str(relative))
+        except HTTPException:
+            continue
+        if path.is_file() and path.suffix.lower() in TEXT_EXTENSIONS and str(relative) not in resolved:
+            resolved.append(str(relative))
+    return resolved
+
+
+async def _send_message_impl(chat_id: str, payload: SendMessage, event_callback=None) -> dict[str, Any]:
     chats, chat = _get_chat(chat_id)
     chat["project_id"] = _resolve_persisted_chat_project(chat)
     text = payload.content.strip()
@@ -2616,6 +3007,8 @@ async def _send_message_impl(chat_id: str, payload: SendMessage) -> dict[str, An
     chat.pop("last_context_report", None)
     user_message = {"role": "user", "content": text, "created_at": _now(), "context_files": list(payload.context_files)}
     chat["messages"].append(user_message)
+    effective_context_files = _resolve_chat_context_files(chat, text, payload.context_files)
+    user_message["context_files"] = effective_context_files
     chat["updated_at"] = _now()
     # Persist the incoming message before model execution so a restart or model error cannot erase it.
     _write_chats(chats)
@@ -2805,7 +3198,10 @@ async def _send_message_impl(chat_id: str, payload: SendMessage) -> dict[str, An
                 database_modify_mode = _needs_database_modify(text)
                 search_mode = _needs_search_tools(text)
                 workspace_file_mode = _needs_workspace_file_tools(text)
-                workspace_output_mode = bool(re.search(r"导出|输出文件|生成文件|下载|excel|xlsx|csv|spreadsheet|export|save (?:as|to)|generate (?:a )?(?:file|report|document)", text, re.IGNORECASE))
+                workspace_output_mode = bool(re.search(
+                    r"导出|输出文件|生成文件|下载|(?:export|save (?:as|to)|generate (?:a )?(?:file|report|document)).{0,40}(?:excel|xlsx|csv|spreadsheet|file|report)|(?:excel|xlsx|csv|spreadsheet).{0,40}(?:export|导出|生成|输出)",
+                    text, re.IGNORECASE,
+                ))
                 prompt_update_requested = bool(re.search(
                     r"(project prompt|p4|项目提示词|项目指令).{0,30}(update|revise|change|修改|更新|调整)|(update|revise|change|修改|更新|调整).{0,30}(project prompt|p4|项目提示词|项目指令)",
                     text,
@@ -2872,6 +3268,36 @@ async def _send_message_impl(chat_id: str, payload: SendMessage) -> dict[str, An
                 if intent.allow_agent_delegation and enabled_specialists and not proposal_mode:
                     project_tools.append(dispatch_schema)
                 if chat.get("project_id"):
+                    project_tools.extend([
+                        {
+                            "type": "function", "function": {
+                                "name": "discover_global_resources",
+                                "description": "Search the reusable Global Resource Registry. Resources are not owned by a Project; inspect resource type, schema, row count, inspection and access status before recommending a binding.",
+                                "parameters": {"type": "object", "properties": {"resource_type": {"type": "string", "enum": ["file", "dataset", "database", "document", "code", "other"]}}, "required": []}
+                            }
+                        },
+                        {
+                            "type": "function", "function": {
+                                "name": "get_project_data_readiness",
+                                "description": "Check the current bound Project's data requirements, selected resources and readiness status. Do not claim data readiness without this evidence.",
+                                "parameters": {"type": "object", "properties": {}, "required": []}
+                            }
+                        },
+                        {
+                            "type": "function", "function": {
+                                "name": "bind_global_resource_to_project",
+                                "description": "Bind an existing reusable Global Resource to the current Project after matching it against the active P4 data policy. This does not transfer ownership or move the file.",
+                                "parameters": {"type": "object", "properties": {"resource_id": {"type": "string"}, "purpose": {"type": "string"}, "selection": {"type": "object", "description": "Project-specific selection policy, e.g. rolling time window or field mapping."}}, "required": ["resource_id", "purpose"]}
+                            }
+                        },
+                        {
+                            "type": "function", "function": {
+                                "name": "define_project_data_requirement",
+                                "description": "Record a project-level data requirement derived from business and analysis requirements. The backend binds it to the current Project.",
+                                "parameters": {"type": "object", "properties": {"requirement_name": {"type": "string"}, "requirement": {"type": "object", "description": "Required fields, time window policy, granularity and quality rules."}}, "required": ["requirement_name", "requirement"]}
+                            }
+                        }
+                    ])
                     project_tools.append({
                         "type": "function",
                         "function": {
@@ -2978,6 +3404,22 @@ async def _send_message_impl(chat_id: str, payload: SendMessage) -> dict[str, An
                         handler = lambda args, n=tool_name: _execute_proposal_tool(n, _normalise_proposal_payload(args))
                     elif tool_name == "revise_project_proposal":
                         handler = lambda args: _execute_proposal_update_tool(args)
+                    elif tool_name == "discover_global_resources":
+                        handler = lambda args: {"resources": list_global_resources(args.get("resource_type"))}
+                    elif tool_name == "get_project_data_readiness":
+                        handler = lambda args, pid=chat.get("project_id"): project_data_readiness(pid) if pid else {"status": "not_assessed", "message": "Chat is not bound to a Project."}
+                    elif tool_name == "bind_global_resource_to_project":
+                        def bind_current_project_resource(args, pid=chat.get("project_id")):
+                            if not pid:
+                                return {"success": False, "error": "Chat is not bound to a Project."}
+                            return {"success": True, "binding": bind_resource_to_project(pid, str(args.get("resource_id", "")), str(args.get("purpose", "")), args.get("selection") or {})}
+                        handler = bind_current_project_resource
+                    elif tool_name == "define_project_data_requirement":
+                        def define_current_project_requirement(args, pid=chat.get("project_id")):
+                            if not pid:
+                                return {"success": False, "error": "Chat is not bound to a Project."}
+                            return {"success": True, "requirement": create_project_requirement(pid, str(args.get("requirement_name", "")), args.get("requirement") or {})}
+                        handler = define_current_project_requirement
                     elif tool_name == "propose_project_prompt_update":
                         handler = lambda args, pid=chat.get("project_id"): update_project_prompt(
                             pid, str(args.get("content", "")), str(args.get("change_summary", "Proposed by Main Agent"))
@@ -3016,6 +3458,12 @@ async def _send_message_impl(chat_id: str, payload: SendMessage) -> dict[str, An
                             task_payload["project_id"] = pid
                             return {"success": True, "task": create_task(TaskCreate.model_validate(task_payload)), "message": "Task added to the current Project. Existing tasks were preserved."}
                         handler = create_bound_single_task
+                    elif tool_name == "start_or_resume_project_execution":
+                        async def start_bound_project_workflow(args, pid=chat.get("project_id"), cid=chat_id, request_text=text):
+                            if not pid:
+                                return {"success": False, "error": "当前 Chat 未绑定正式 Project。请先选择目标 Project。"}
+                            return await start_or_resume_project_workflow(pid, {"conversation_id": cid, "request_summary": request_text[:2000]})
+                        handler = start_bound_project_workflow
                     elif tool_name in {"list_projects", "list_project_proposals", "list_available_agents", "list_project_tasks", "create_project", "assign_task_agent", "update_project_task", "add_task_dependency"}:
                         handler = lambda args, n=tool_name: _execute_management_tool(n, args)
                     else:
@@ -3023,7 +3471,7 @@ async def _send_message_impl(chat_id: str, payload: SendMessage) -> dict[str, An
                     tool_manager.register_schema(schema, handler)
 
                 context_parts = []
-                for relative in payload.context_files:
+                for relative in effective_context_files:
                     path = _workspace_path(relative)
                     if not path.is_file() or path.suffix.lower() not in TEXT_EXTENSIONS:
                         continue
@@ -3036,7 +3484,7 @@ async def _send_message_impl(chat_id: str, payload: SendMessage) -> dict[str, An
                 prompt_content = text
                 if context_parts:
                     user_message["context_snapshot"] = "".join(context_parts)
-                    user_message["context_files"] = list(payload.context_files)
+                    user_message["context_files"] = list(effective_context_files)
                     _write_chats(chats)
                     prompt_content += "\n\nThe following files were added to the context for this turn:" + "".join(context_parts)
                 prompt_content = "# P6 — Current User Request\n\n" + prompt_content
@@ -3085,23 +3533,27 @@ async def _send_message_impl(chat_id: str, payload: SendMessage) -> dict[str, An
                         text, re.IGNORECASE,
                     )
                 )
+                is_project_chat = bool(chat.get("project_id"))
                 base_system_prompt = assemble_main_agent_prompt(
                     compact_task_planning=task_decomposition_request,
-                    project_context={
+                    project_context=({
                         "project_root": project_settings["project_root"],
                         "read_enabled": project_settings["read_enabled"],
                         "write_enabled": project_settings["write_enabled"],
-                    },
+                    } if is_project_chat else None),
                     session_context=build_session_context(
                         conversation_id=chat_id,
                         model=selected_model,
-                        context_files=payload.context_files,
+                        context_files=effective_context_files,
                         project_id=chat.get("project_id"),
                         work_mode=intent.work_mode,
                     ),
-                    agent_catalog=agent_registry.list_agents(),
+                    # Global Chat uses a lightweight prompt profile. Specialist
+                    # catalogs and Project catalogs are loaded only in Project Chat;
+                    # task-specific tools remain available through ToolManager.
+                    agent_catalog=agent_registry.list_agents() if is_project_chat else None,
                     project_id=chat.get("project_id"),
-                    project_catalog=None if chat.get("project_id") else available_projects,
+                    project_catalog=None,
                     runtime_environment=runtime_environment,
                 ) + ("" if task_decomposition_request else business_context_prompt)
                 base_system_prompt += (
@@ -3136,7 +3588,7 @@ async def _send_message_impl(chat_id: str, payload: SendMessage) -> dict[str, An
                     f"\nConnected project directory: {project_settings['project_root']}. "
                     f"Read access: {'enabled' if project_settings['read_enabled'] else 'disabled'}; "
                     f"Write access: {'enabled' if project_settings['write_enabled'] else 'disabled'}. "
-                    "When a user selects a specific Proposal/Project from a query result, resolve the exact database ID and call bind_business_context before proceeding; do not rely on chat-history text alone. Use only tools supplied in this turn. For one-off exports or generated text files without a formal Project, call create_task_workspace first, then write_workspace_output; this creates and registers a real downloadable Artifact. For formal Project work, the workspace tool binds to the current Project. Do not claim a file exists until write_workspace_output returns success. Read relevant files before editing. Report success only when a tool confirms it. "
+                    "When a user selects a specific Proposal/Project from a query result, resolve the exact database ID and call bind_business_context before proceeding; do not rely on chat-history text alone. When the user explicitly says to start or continue the bound formal Project, call start_or_resume_project_execution; do not merely emit a JSON tool-call example. This tool persists/resumes a Workflow Run and performs governed execution; use its returned result as evidence. Use only tools supplied in this turn. For one-off exports or generated text files without a formal Project, call create_task_workspace first, then write_workspace_output; this creates and registers a real downloadable Artifact. For formal Project work, the workspace tool binds to the current Project. Do not claim a file exists until write_workspace_output returns success. Read relevant files before editing. Report success only when a tool confirms it. "
                     "For task decomposition of an existing formal Project, do NOT create a Proposal. Derive project identity only from the trusted current Chat project binding, never use placeholders such as P4 and ignore any project_id in model arguments. First inspect existing tasks. For a request to add one task, call create_project_task only; never resend the whole existing plan. For a full decomposition, call create_project_task_plan. Include task_key and name; if a local model omits name, backend falls back to task_key. Existing same-name tasks are reused without duplication. An explicit request to write tasks authorises the write; do not ask for redundant confirmation. This does not authorise Agent assignment or execution. Match task content language to the user's request. "
                     "Keep Proposal, formal Project and Temporary Workspace as separate business objects. When the Product Owner explicitly asks to directly create a Project or write a test Project into the Project table, call create_project; do not call prepare_project_proposal or create_task_workspace. A direct Project creation writes sys_projects and its lifecycle record, but does not create tasks or authorise execution. Use prepare_project_proposal only when the user asks for a Proposal or project proposal planning. Create a Temporary Workspace only when the user requests a temporary workspace or downloadable output. "
                     "Do not run terminal commands or assume unavailable tools. If standard tool_calls are unavailable, request a tool using a single-line JSON object with the exact tool name and complete arguments object."
@@ -3248,18 +3700,13 @@ async def _send_message_impl(chat_id: str, payload: SendMessage) -> dict[str, An
                     await _ensure_ollama_model_runtime(selected_model)
                     async with httpx.AsyncClient(timeout=httpx.Timeout(600.0, connect=10.0)) as client:
                         for _ in range(6):
-                            request_body = {"model": selected_model, "messages": _serialize_tool_calls_for_openai(model_messages), "stream": False}
+                            request_body = {"model": selected_model, "messages": _serialize_tool_calls_for_openai(model_messages), "stream": True}
                             available_tool_schemas = tool_manager.schemas()
                             if available_tool_schemas:
                                 request_body["tools"] = available_tool_schemas
-                                request_body["tool_choice"] = "auto"
-                            response = await client.post(
-                                f"{OLLAMA_BASE_URL}/chat/completions",
-                                headers={"Authorization": "Bearer ollama"},
-                                json=request_body,
+                            response_payload = await _stream_ollama_chat_completion(
+                                client, request_body, on_delta=event_callback
                             )
-                            response.raise_for_status()
-                            response_payload = response.json()
                             usage_data = response_payload.get("usage") if isinstance(response_payload, dict) else None
                             if isinstance(usage_data, dict):
                                 runtime_prompt_tokens += int(usage_data.get("prompt_tokens") or 0)
@@ -3341,15 +3788,48 @@ async def _send_message_impl(chat_id: str, payload: SendMessage) -> dict[str, An
                                                     specialist_context += "\n\nREAD-ONLY PROJECT CONTEXT (provided by Main Agent):\n" + json.dumps({"project": _as_plain_data(project_snapshot), "tasks": _as_plain_data(task_snapshot)}, ensure_ascii=False, default=str)[:18000]
                                                 except Exception as context_error:
                                                     logger.warning("Could not attach read-only project context to Specialist: %s", context_error)
-                                            dispatch_result = await agent_dispatcher.dispatch(
-                                                agent_id=str(arguments.get("agent_id", "")),
-                                                task=str(arguments.get("task", "")),
-                                                context=specialist_context,
-                                                project_id=dispatch_project_id,
-                                                conversation_id=chat_id,
+                                            # Main Agent is waiting while the Specialist runs: release its GPU model.
+                                            # The next Main Agent reasoning iteration re-enters _ensure_ollama_model_runtime.
+                                            await _unload_ollama_model_runtime(selected_model, reason="main_waiting_for_specialist")
+                                            specialist_agent_id = str(arguments.get("agent_id", ""))
+                                            specialist_execution_id = uuid.uuid4().hex
+                                            with log_context(
+                                                agent_id=specialist_agent_id,
                                                 task_id=requested_task_id if task_scope == "project" else None,
-                                                execution_scope=task_scope,
-                                            )
+                                                project_id=dispatch_project_id,
+                                                execution_id=specialist_execution_id,
+                                            ):
+                                                logger.info(
+                                                    "Specialist dispatch started",
+                                                    extra={"event": "specialist_dispatch_started",
+                                                           "agent_id": specialist_agent_id,
+                                                           "task_id": requested_task_id,
+                                                           "project_id": dispatch_project_id},
+                                                )
+                                                dispatch_result = await agent_dispatcher.dispatch(
+                                                    agent_id=specialist_agent_id,
+                                                    task=str(arguments.get("task", "")),
+                                                    context=specialist_context,
+                                                    project_id=dispatch_project_id,
+                                                    conversation_id=chat_id,
+                                                    task_id=requested_task_id if task_scope == "project" else None,
+                                                    execution_scope=task_scope,
+                                                )
+                                                logger.info(
+                                                    "Specialist dispatch completed",
+                                                    extra={"event": "specialist_dispatch_completed",
+                                                           "agent_id": specialist_agent_id,
+                                                           "task_id": requested_task_id,
+                                                           "project_id": dispatch_project_id,
+                                                           "task_status": "succeeded" if dispatch_result.get("success") else "failed"},
+                                                )
+                                            try:
+                                                dispatched_agent = agent_registry.get(str(arguments.get("agent_id", "")))
+                                                specialist_model = getattr(dispatched_agent, "model", None) or (dispatched_agent.get("model") if isinstance(dispatched_agent, dict) else None)
+                                                if specialist_model:
+                                                    await _unload_ollama_model_runtime(str(specialist_model), reason="specialist_task_completed")
+                                            except Exception:
+                                                logger.exception("Unable to unload Specialist model after dispatch")
                                             _record_execution_evidence(
                                                 chat_id=chat_id,
                                                 action="specialist.temporary_delegation" if task_scope == "temporary" else "specialist.project_task_dispatch",
@@ -3526,7 +4006,30 @@ async def _send_message_impl(chat_id: str, payload: SendMessage) -> dict[str, An
         assistant_message["actions"] = tool_activity
     if created_artifacts:
         assistant_message["artifacts"] = created_artifacts
-    chat["messages"].append(assistant_message)
+
+    # A stream checkpoint is persisted by the SSE endpoint using a separately
+    # loaded Chat snapshot. Refresh that one checkpoint here so the final write
+    # reuses its durable message id/sequence instead of inserting a second row.
+    if payload.request_id:
+        try:
+            _, latest_chat = _get_chat(chat_id)
+            latest_partial = next(
+                (item for item in reversed(latest_chat.get("messages", []))
+                 if item.get("role") == "assistant"
+                 and item.get("stream_request_id") == payload.request_id),
+                None,
+            )
+            if latest_partial is not None and not any(
+                item.get("id") == latest_partial.get("id")
+                for item in chat.get("messages", [])
+            ):
+                chat.setdefault("messages", []).append(dict(latest_partial))
+        except Exception:
+            logger.exception(
+                "Unable to refresh streamed assistant checkpoint before finalization for chat_id=%s",
+                chat_id,
+            )
+    _upsert_streamed_assistant_message(chat, assistant_message, payload.request_id)
     if context_report:
         context_report["actual_input_tokens"] = runtime_prompt_tokens if runtime_usage_available else None
         context_report["actual_output_tokens"] = runtime_completion_tokens if runtime_usage_available else None
@@ -3546,7 +4049,48 @@ async def _send_message_impl(chat_id: str, payload: SendMessage) -> dict[str, An
     chat["updated_at"] = _now()
     _write_chats(chats)
     _, persisted_chat = _get_chat(chat_id)
+    await _unload_ollama_model_runtime(selected_model, reason="main_chat_turn_completed")
     return {"chat": persisted_chat, "answer": answer, "context_report": context_report}
+
+
+def _upsert_streamed_assistant_message(
+    chat: dict[str, Any],
+    assistant_message: dict[str, Any],
+    request_id: str | None,
+) -> dict[str, Any]:
+    """Finalize the durable partial assistant message for this stream request.
+
+    Streaming checkpoints and the final answer represent one logical message.
+    Replace the checkpoint in place instead of appending a second assistant row.
+    """
+    messages = chat.setdefault("messages", [])
+    request_id = str(request_id or "").strip()
+    existing = None
+    if request_id:
+        existing = next(
+            (item for item in reversed(messages)
+             if item.get("role") == "assistant"
+             and item.get("stream_request_id") == request_id),
+            None,
+        )
+
+    finalized = dict(assistant_message)
+    if request_id:
+        finalized["stream_request_id"] = request_id
+    finalized["streaming"] = False
+
+    if existing is not None:
+        # Preserve the original message identity/creation time and any metadata
+        # added by the stream checkpoint, while applying final response fields.
+        original_created_at = existing.get("created_at")
+        existing.update(finalized)
+        if original_created_at:
+            existing["created_at"] = original_created_at
+        existing.pop("failed", None)
+        return existing
+
+    messages.append(finalized)
+    return finalized
 
 
 def _proposal_snapshot(proposal: dict[str, Any]) -> dict[str, Any]:
@@ -3673,7 +4217,132 @@ async def upload_file(folder: str = Form(""), file: UploadFile = File(...)) -> d
             shutil.copyfileobj(file.file, output)
     finally:
         await file.close()
-    return {"path": target.relative_to(WORKSPACE).as_posix(), "name": target.name}
+    relative_path = target.resolve().relative_to(WORKSPACE.resolve()).as_posix()
+    if target.stat().st_size > 50 * 1024 * 1024:
+        target.unlink(missing_ok=True)
+        raise HTTPException(status_code=413, detail="File exceeds the 50 MB upload limit.")
+    try:
+        resource = register_global_resource(target, relative_path)
+    except Exception as exc:
+        logger.exception("File uploaded but global resource registration failed")
+        return {"path": relative_path, "name": target.name, "upload_status": "received", "resource_status": "registration_failed", "warning": str(exc)}
+    return {
+        "path": relative_path, "name": target.name,
+        "upload_status": "received", "resource_status": resource.get("inspection_status", "pending"),
+        "resource_id": resource.get("resource_id"), "resource_type": resource.get("resource_type"),
+        "access_status": resource.get("access_status"), "row_count": resource.get("row_count"),
+        "message": "File received and registered in the Global Resource Registry."
+    }
+
+
+@app.post("/api/chats/{chat_id}/attachments")
+async def upload_chat_attachment(chat_id: str, file: UploadFile = File(...)) -> dict[str, Any]:
+    """Receive a Chat attachment, register it globally, and return a safe workspace reference."""
+    _get_chat(chat_id)  # Reject stale or unknown conversation IDs before writing files.
+    filename = Path(file.filename or "attachment").name
+    if not filename or filename in {".", ".."}:
+        raise HTTPException(status_code=400, detail="A valid attachment filename is required.")
+    destination = _workspace_path("chat_attachments")
+    destination.mkdir(parents=True, exist_ok=True)
+    target = _unique_path(destination, filename)
+    try:
+        with target.open("wb") as output:
+            shutil.copyfileobj(file.file, output)
+    finally:
+        await file.close()
+    if target.stat().st_size > 50 * 1024 * 1024:
+        target.unlink(missing_ok=True)
+        raise HTTPException(status_code=413, detail="Attachment exceeds the 50 MB upload limit.")
+    relative_path = target.resolve().relative_to(WORKSPACE.resolve()).as_posix()
+    try:
+        resource = register_global_resource(target, relative_path)
+    except Exception as exc:
+        logger.exception("Chat attachment received but global resource registration failed")
+        raise HTTPException(status_code=500, detail=f"File was received but could not be registered: {exc}") from exc
+    context_eligible = target.suffix.lower() in TEXT_EXTENSIONS
+    return {
+        "path": relative_path,
+        "name": target.name,
+        "size": target.stat().st_size,
+        "resource_id": resource.get("resource_id"),
+        "resource_type": resource.get("resource_type"),
+        "resource_status": resource.get("inspection_status", "pending"),
+        "access_status": resource.get("access_status"),
+        "context_eligible": context_eligible,
+        "message": "Attachment received and registered in the Global Resource Registry.",
+    }
+
+
+
+
+@app.get("/api/attachments/download")
+async def download_chat_attachment(path: str) -> FileResponse:
+    """Download a file previously uploaded as a Chat attachment."""
+    relative = Path(path)
+    if relative.is_absolute() or relative.parts[:1] != ("chat_attachments",) or any(part in {"", ".", ".."} for part in relative.parts):
+        raise HTTPException(status_code=400, detail="Invalid Chat attachment path.")
+    target = _workspace_path(relative.as_posix())
+    if not target.is_file():
+        raise HTTPException(status_code=404, detail="Chat attachment not found.")
+    return FileResponse(target, filename=target.name, media_type="application/octet-stream")
+
+
+@app.get("/api/resources")
+async def get_global_resources(resource_type: str | None = None) -> dict[str, Any]:
+    return {"resources": list_global_resources(resource_type)}
+
+
+class ProjectResourceBindingPayload(BaseModel):
+    project_id: str
+    resource_id: str
+    purpose: str = ""
+    selection: dict[str, Any] = Field(default_factory=dict)
+
+
+class ProjectDataRequirementPayload(BaseModel):
+    project_id: str
+    requirement_name: str = Field(min_length=1, max_length=200)
+    requirement: dict[str, Any] = Field(default_factory=dict)
+
+
+class TaskResourceBindingPayload(BaseModel):
+    task_id: str
+    resource_id: str
+    selection: dict[str, Any] = Field(default_factory=dict)
+
+
+@app.post("/api/resources/bind-project")
+async def create_project_resource_binding(payload: ProjectResourceBindingPayload) -> dict[str, Any]:
+    try:
+        binding = bind_resource_to_project(payload.project_id, payload.resource_id, payload.purpose, payload.selection)
+        return {"success": True, "binding": binding}
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+@app.post("/api/resources/requirements")
+async def add_project_data_requirement(payload: ProjectDataRequirementPayload) -> dict[str, Any]:
+    try:
+        return {"success": True, "requirement": create_project_requirement(payload.project_id, payload.requirement_name, payload.requirement)}
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+@app.post("/api/resources/bind-task")
+async def create_task_resource_binding(payload: TaskResourceBindingPayload) -> dict[str, Any]:
+    try:
+        return {"success": True, "binding": bind_resource_to_task(payload.task_id, payload.resource_id, payload.selection)}
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
+@app.get("/api/v1/projects/{project_id}/data-readiness")
+async def get_project_data_readiness(project_id: str) -> dict[str, Any]:
+    with connect() as conn:
+        exists = conn.execute("SELECT 1 FROM sys_projects WHERE id=?", (project_id,)).fetchone()
+    if not exists:
+        raise HTTPException(status_code=404, detail="Project not found.")
+    return project_data_readiness(project_id)
 
 
 @app.post("/api/files/move")

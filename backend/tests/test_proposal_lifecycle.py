@@ -113,9 +113,9 @@ class ProposalLifecycleTests(unittest.TestCase):
                 "SELECT COUNT(*) FROM sys_task_assignments a JOIN sys_tasks t ON t.id=a.task_id WHERE t.project_id=?",
                 (project_id,),
             ).fetchone()[0], 0)
-        with self.assertRaises(HTTPException) as no_plan:
-            team_orchestration_api.get_team_plan(project_id)
-        self.assertEqual(no_plan.exception.status_code, 404)
+        # A Project without a Team Plan is a valid lifecycle state. The UI/MainAgent
+        # can detect null and trigger Team Planning instead of surfacing a 404.
+        self.assertIsNone(team_orchestration_api.get_team_plan(project_id))
 
     def test_existing_team_plan_is_linked_but_not_implicitly_approved_on_formal_creation(self):
         proposal = self._proposal()

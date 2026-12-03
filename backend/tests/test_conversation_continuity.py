@@ -18,7 +18,7 @@ class _FakeResponse:
         return None
 
     def json(self):
-        return {"choices": [{"message": {"content": "## Purpose and Topics\nLocalAgentUI context continuity.\n\n## Confirmed Decisions\nSQLite stores all Chat messages."}}]}
+        return {"message": {"role": "assistant", "content": "## Purpose and Topics\nLocalAgentUI context continuity.\n\n## Confirmed Decisions\nSQLite stores all Chat messages."}, "done": True}
 
 
 class _FakeAsyncClient:
@@ -162,6 +162,30 @@ class ConversationContinuityTests(unittest.TestCase):
         self.assertEqual(messages[7]["tool_call_id"], "call-x")
         self.assertEqual(report["request_message_count"], 23)
         self.assertTrue(report["current_request_included"])
+
+    def test_oversized_saved_summary_is_bounded_and_recent_history_kept(self):
+        history = [
+            {"sequence": 1, "role": "user", "content": "recent decision alpha"},
+            {"sequence": 2, "role": "assistant", "content": "recent state beta"},
+        ]
+        oversized_summary = "## Confirmed Decisions\n" + ("Important historical decision and identifier. " * 5000) + "\n## Current State\nKeep this latest project state."
+        messages, report = assemble_llm_messages(
+            "SYSTEM", history, "start the project",
+            summary_text=oversized_summary, covered_through_sequence=0,
+            context_budget_tokens=4096, response_reserve_tokens=512,
+        )
+        self.assertTrue(report["summary_truncated_for_budget"])
+        self.assertLess(report["estimated_summary_tokens"], 900)
+        self.assertEqual(messages[-1]["content"], "start the project")
+        self.assertEqual(report["messages_sent"], 2)
+        self.assertIn("SAVED CONVERSATION SUMMARY", messages[0]["content"])
+
+    def test_oversized_system_prompt_has_specific_budget_diagnostic(self):
+        with self.assertRaisesRegex(ValueError, "System Prompt alone exceeds"):
+            assemble_llm_messages(
+                "system " * 5000, [], "start", context_budget_tokens=2048,
+                response_reserve_tokens=512,
+            )
 
     def test_send_message_uses_compacted_history_when_summary_covers_older_messages(self):
         prior_messages = [
@@ -429,7 +453,7 @@ class ConversationContinuityTests(unittest.TestCase):
                 ("existing-project", "Existing Project", "Keep this row", "Migration preservation test", "planning", "medium", main._now(), main._now()),
             )
         result = database.initialize_database()
-        self.assertEqual(result["schema_version"], 11)
+        self.assertEqual(result["schema_version"], 14)
         with database.connect() as conn:
             row = conn.execute("SELECT name,description FROM sys_projects WHERE id='existing-project'").fetchone()
         self.assertEqual(row["name"], "Existing Project")
@@ -463,7 +487,16 @@ class ConversationContinuityTests(unittest.TestCase):
                     for i in range(1, 13)]
         main._write_chats([{"id": "summary-chat", "title": "Summary test", "messages": messages}])
         chat = main._read_chats()[0]
-        with patch.object(main.httpx, "AsyncClient", _FakeAsyncClient):
+        async def fake_ensure_runtime(_model):
+            return {"status": "applied", "target_runtime_context": 4096, "actual_runtime_context": 4096}
+
+        async def fake_runtime_status(_model):
+            return {"loaded": True, "actual_runtime_context": 4096, "status_source": "ollama_api_ps"}
+
+        with patch.object(main, "_ensure_ollama_model_runtime", fake_ensure_runtime), \
+             patch.object(main, "_get_model_runtime_config", return_value={"num_ctx": 4096}), \
+             patch.object(main, "_ollama_runtime_status", fake_runtime_status), \
+             patch.object(main.httpx, "AsyncClient", _FakeAsyncClient):
             summary = asyncio.run(main._maybe_compact_chat_history(chat, "test-model"))
         self.assertIsNotNone(summary)
         self.assertEqual(summary["covered_through_sequence"], 4)

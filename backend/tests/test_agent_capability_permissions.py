@@ -101,7 +101,7 @@ class AgentRuntimeCapabilityTests(unittest.TestCase):
             def raise_for_status(self):
                 return None
             def json(self):
-                return {"choices": [{"message": {"content": "Specialist completed."}}]}
+                return {"message": {"role": "assistant", "content": "Specialist completed."}, "done": True}
 
         class FakeClient:
             def __init__(self, *args, **kwargs):
@@ -126,8 +126,16 @@ class AgentRuntimeCapabilityTests(unittest.TestCase):
                 encoding="utf-8",
             )
             agent = AgentDefinition("sql_agent", "SQL Agent", "role", "test", model="test-model")
+            async def fake_ensure_runtime(_model):
+                return {"status": "applied", "target_runtime_context": 4096, "actual_runtime_context": 4096}
+            async def fake_runtime_status(_model):
+                return {"loaded": True, "actual_runtime_context": 4096, "status_source": "ollama_api_ps"}
+
             with patch.dict(os.environ, {"AGENT_WORKSPACE": str(workspace)}), \
-                 patch("backend.agents.agent_runtime.httpx.AsyncClient", FakeClient):
+                 patch("backend.agents.agent_runtime.httpx.AsyncClient", FakeClient), \
+                 patch("backend.main._ensure_ollama_model_runtime", fake_ensure_runtime), \
+                 patch("backend.main._get_model_runtime_config", return_value={"num_ctx": 4096}), \
+                 patch("backend.main._ollama_runtime_status", fake_runtime_status):
                 result = asyncio.run(AgentRuntime("http://localhost:11434/v1", "fallback").execute(
                     agent, "Read chat history", model="test-model"
                 ))
