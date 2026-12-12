@@ -128,15 +128,33 @@ def project_data_readiness(project_id: str) -> dict[str, Any]:
     return {'project_id':project_id,'status':status,'requirements':[dict(r) for r in requirements], 'resources': [dict(r) for r in bindings], 'available_resource_count':len(available)}
 
 
-def create_project_requirement(project_id: str, requirement_name: str, requirement: dict[str, Any]) -> dict[str, Any]:
+def create_project_requirement(
+    project_id: str,
+    requirement_name: str,
+    requirement: dict[str, Any],
+    scope_version_id: str | None = None,
+    priority: str = 'required',
+) -> dict[str, Any]:
     now = now_iso()
     requirement_id = new_id()
+    if priority not in {'required', 'optional'}:
+        raise ValueError('priority must be required or optional.')
     with connect() as conn:
         if not conn.execute('SELECT 1 FROM sys_projects WHERE id=?', (project_id,)).fetchone():
             raise ValueError('Project not found.')
+        if scope_version_id:
+            scope = conn.execute(
+                "SELECT project_id,scope_type FROM sys_project_scope_versions WHERE id=?", (scope_version_id,)
+            ).fetchone()
+            if not scope or scope['project_id'] != project_id:
+                raise ValueError('Data Scope version not found for this project.')
+            if scope['scope_type'] != 'data':
+                raise ValueError('Data requirements must reference a Data Scope version.')
         conn.execute(
-            "INSERT INTO sys_project_resource_requirements(requirement_id,project_id,requirement_name,requirement_type,requirement_json,status,created_at,updated_at) VALUES(?,?,?,'dataset',?,'defined',?,?)",
-            (requirement_id, project_id, requirement_name, json.dumps(requirement, ensure_ascii=False), now, now))
+            """INSERT INTO sys_project_resource_requirements
+            (requirement_id,project_id,requirement_name,requirement_type,requirement_json,status,created_at,updated_at,scope_version_id,priority)
+            VALUES(?,?,?,'dataset',?,'defined',?,?,?,?)""",
+            (requirement_id, project_id, requirement_name, json.dumps(requirement, ensure_ascii=False), now, now, scope_version_id, priority))
         row = conn.execute('SELECT * FROM sys_project_resource_requirements WHERE requirement_id=?', (requirement_id,)).fetchone()
     return dict(row)
 
@@ -180,3 +198,71 @@ def resolve_rolling_window(latest_valid_date: str, period: int, unit: str = 'mon
     day = min(latest.day, monthrange(year, month)[1])
     start = date(year, month, day)
     return {'start_date': start.isoformat(), 'end_date': latest.isoformat(), 'period': period, 'unit': unit, 'reference_date': latest.isoformat()}
+
+
+
+def profile_dataset_file(path: Path, *, sample_limit: int = 100000) -> dict[str, Any]:
+    """Inspect CSV business content for Discovery; returns measured facts, not readiness by itself."""
+    import datetime as _dt
+    path = path.resolve()
+    if not path.is_file():
+        raise FileNotFoundError(f"Dataset file is not accessible: {path}")
+    if path.suffix.lower() != ".csv":
+        raise ValueError("Detailed Discovery profiling currently supports CSV files only.")
+    missing = 0
+    missing_by_column: dict[str, int] = {}
+    row_count = 0
+    numeric_counts: dict[str, int] = {}
+    date_candidates: dict[str, list[str]] = {}
+    headers: list[str] = []
+    with path.open("r", encoding="utf-8-sig", newline="") as handle:
+        reader = csv.DictReader(handle)
+        headers = list(reader.fieldnames or [])
+        sampled_rows = 0
+        for row in reader:
+            row_count += 1
+            if sampled_rows >= sample_limit:
+                continue
+            sampled_rows += 1
+            for key in headers:
+                value = (row.get(key) or "").strip()
+                if not value:
+                    missing += 1
+                    missing_by_column[key] = missing_by_column.get(key, 0) + 1
+                    continue
+                try:
+                    float(value.replace(",", ""))
+                    numeric_counts[key] = numeric_counts.get(key, 0) + 1
+                except ValueError:
+                    pass
+                key_lower = key.lower()
+                if any(token in key_lower for token in ("date", "time", "month", "day")):
+                    parsed = None
+                    for fmt in (None, "%Y-%m-%d", "%Y/%m/%d", "%d/%m/%Y", "%Y-%m", "%m/%d/%Y"):
+                        try:
+                            parsed = _dt.datetime.fromisoformat(value.replace("Z", "+00:00")) if fmt is None else _dt.datetime.strptime(value, fmt)
+                            break
+                        except ValueError:
+                            continue
+                    if parsed is not None:
+                        date_candidates.setdefault(key, []).append(parsed.date().isoformat())
+    date_ranges = {
+        key: {"min": min(values), "max": max(values), "parsed_count": len(values)}
+        for key, values in date_candidates.items() if values
+    }
+    inspected_rows = min(row_count, sample_limit)
+    return {
+        "file_name": path.name,
+        "row_count": row_count,
+        "sampled_rows": inspected_rows,
+        "sample_limit_reached": row_count > sample_limit,
+        "date_range_scope": "sampled_rows" if row_count > sample_limit else "all_rows",
+        "column_count": len(headers),
+        "columns": headers,
+        "missing_cells_in_sample": missing,
+        "missing_by_column_in_sample": missing_by_column,
+        "numeric_columns": sorted(numeric_counts),
+        "date_ranges": date_ranges,
+        "inspection_method": "python_csv_profile",
+        "inspected_at": __import__("datetime").datetime.now(__import__("datetime").timezone.utc).isoformat(timespec="seconds"),
+    }

@@ -1,33 +1,45 @@
-# GitHub Public Release Checklist
+# Release Procedure
 
-Use this checklist immediately before making the repository public.
+Follow these steps for every version published to GitHub.
 
-## Required owner decisions
+## Version numbers
 
-- [ ] Choose and add an open-source licence (for example, MIT or Apache-2.0). The project currently has no `LICENSE` file; do not publish while implying unrestricted reuse.
-- [ ] Create the GitHub repository and replace `<REPOSITORY_URL>` in the clone instructions.
-- [ ] Confirm the repository owner/contact route used by `SECURITY.md`.
-- [ ] Confirm the public project name and check whether any legacy application branding remains in the application title and UI.
+The project uses four-part versions: `MAJOR.MINOR.PATCH.BUILD` (for example `2.16.0.0`).
 
-## Repository hygiene
+- **MINOR**: a new user-visible feature set (for example, the project delivery loop in 2.16).
+- **PATCH / BUILD**: fixes and small adjustments within the same feature set.
 
-- [x] Remove local Python virtual environment and installed Node dependencies from the source archive.
-- [x] Exclude local SQLite databases, WAL/SHM files, logs, PID files, runtime directories and user workspace contents.
-- [x] Provide `.env.example` without real credentials.
-- [x] Add Git ignore rules for secrets, databases, caches and generated files.
-- [ ] Review all historical release notes and third-party asset/model licences before public publication.
+The version appears in three places, and they must match:
 
-## Verification
+1. `VERSION`. The backend reads it; it is shown in the sidebar and returned by `/api/status`.
+2. `frontend/package.json` and `frontend/package-lock.json`, in the `"version"` field.
+3. The documentation baseline line in `README.md` / `README_CN.md`.
 
-- [x] Python source compilation completed.
-- [x] Backend pytest suite: 57 tests passed in the preparation environment.
-- [ ] Run `npm ci` and `npm run build` on a clean macOS environment. The archived `node_modules` came from macOS and could not be reused in the Linux preparation environment; a fresh dependency install timed out here.
-- [ ] Run the macOS `.command` launch/stop scripts on a clean Mac with Ollama installed.
-- [ ] Verify first-run database creation and model discovery on the target Mac.
+## Steps
 
-## Known release caveats
+1. **Update the version** in the three places above.
+2. **Write the changelog**: add `## V<version> — <title>` at the top of `CHANGELOG.md`, with `Added` / `Changed` / `Fixed` / `Validation` sections. Add a line to `docs/releases/README.md`.
+3. **Verify**:
+   ```bash
+   .venv/bin/python -m pytest -q backend/tests
+   cd frontend && npm run build && cd ..
+   ```
+4. **Check the working tree**:
+   ```bash
+   git status --short
+   ```
+   Make sure no `.patch`, `.rej`, `.orig`, `.tmp`, databases, logs, `.env` or workspace files are listed. `.gitignore` covers these, but check anyway.
+5. **Commit and tag**:
+   ```bash
+   git add -A
+   git commit -m "Release V2.16.0.0: <title>"
+   git tag -a v2.16.0.0 -m "V2.16.0.0 — <title>"
+   git push origin main --tags
+   ```
+6. **Publish a GitHub Release**: go to Releases → Draft a new release, choose the tag, use `V<version> — <title>` as the title, and paste the matching `CHANGELOG.md` entry as the description.
 
-- The repository is experimental and primarily macOS-tested.
-- `backend/smoke_test_database.py` contains an outdated hard-coded table-count expectation and workflow assumptions; it was not included in CI. Update and validate it separately before relying on it as a release smoke test.
-- Backend dependencies are currently listed without version pins. Consider generating a tested lock/constraints file before a stable release.
-- A user-facing System Environment Check page is a future enhancement, not part of this documentation-only preparation.
+## Tips
+
+- Commit each version when it is done. Don't let several versions pile up uncommitted; one commit per version keeps `git log`, tags and the changelog aligned.
+- Delete leftover patch files once they have been applied. A `*.rej` file means a hunk did not apply; check it before deleting.
+- The repository is experimental and primarily tested on macOS; keep that caveat in the README.

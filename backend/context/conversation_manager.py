@@ -31,12 +31,37 @@ def estimate_messages_tokens(messages: list[dict[str, Any]]) -> int:
     return total
 
 
+def _bound_tool_result(content: str, max_tokens: int | None = None) -> tuple[str, bool]:
+    """Bound historical tool output for replay; the full result remains in SQLite."""
+    limit = max_tokens or int(__import__("os").getenv("LOCAL_AGENT_TOOL_RESULT_HISTORY_TOKENS", "900"))
+    limit = max(128, limit)
+    text = content or ""
+    if estimate_tokens(text) <= limit:
+        return text, False
+    marker = (
+        "\n\n[Tool result abbreviated for context. The complete original result remains "
+        "in conversation storage and can be retrieved with the relevant tool. Middle content omitted.]\n\n"
+    )
+    # Keep a useful prefix and suffix. This preserves status/error headers and
+    # trailing totals/continuation markers without replaying huge result bodies.
+    target_chars = max(256, (limit - estimate_tokens(marker)) * 3)
+    head_chars = int(target_chars * 0.78)
+    tail_chars = max(0, target_chars - head_chars)
+    bounded = text[:head_chars].rstrip() + marker + (text[-tail_chars:].lstrip() if tail_chars else "")
+    while estimate_tokens(bounded) > limit and head_chars > 128:
+        head_chars = int(head_chars * 0.9)
+        tail_chars = int(tail_chars * 0.9)
+        bounded = text[:head_chars].rstrip() + marker + (text[-tail_chars:].lstrip() if tail_chars else "")
+    return bounded, True
+
+
 def to_model_message(message: dict[str, Any]) -> dict[str, Any]:
-    """Preserve OpenAI-compatible tool-call fields when replaying history."""
-    result: dict[str, Any] = {
-        "role": message.get("role", "user"),
-        "content": message.get("content", "") or "",
-    }
+    """Preserve tool-call structure while bounding bulky historical tool output."""
+    role = message.get("role", "user")
+    content = message.get("content", "") or ""
+    if role == "tool":
+        content, _ = _bound_tool_result(str(content))
+    result: dict[str, Any] = {"role": role, "content": content}
     if message.get("tool_calls"):
         result["tool_calls"] = message["tool_calls"]
     if message.get("tool_call_id"):
@@ -76,7 +101,11 @@ def select_history_for_context(
         item for item in messages
         if int(item.get("sequence", 0) or 0) > int(covered_through_sequence or 0)
     ]
-    required = estimate_messages_tokens(pending)
+    # Budget the exact replay representation, not the unbounded durable tool
+    # payloads. User and assistant messages remain intact; only historical tool
+    # result bodies are abbreviated for model context. SQLite retains originals.
+    replay_pending = [to_model_message(item) for item in pending]
+    required = estimate_messages_tokens(replay_pending)
     if required > available:
         raise OverflowError(
             f"Unsummarised conversation history requires approximately {required} tokens, "
@@ -91,7 +120,18 @@ def select_history_for_context(
         "estimated_context_budget": context_budget_tokens,
         "available_history_budget": available,
     }
-    return [to_model_message(item) for item in pending], report
+    report["tool_results_compacted"] = sum(
+        1 for original, replay in zip(pending, replay_pending)
+        if original.get("role") == "tool" and replay.get("content") != (original.get("content") or "")
+    )
+    report["original_tool_result_tokens"] = sum(
+        estimate_tokens(str(item.get("content") or "")) for item in pending if item.get("role") == "tool"
+    )
+    report["replayed_tool_result_tokens"] = sum(
+        estimate_tokens(str(item.get("content") or "")) for item in replay_pending if item.get("role") == "tool"
+    )
+    report["user_messages_preserved"] = sum(1 for item in replay_pending if item.get("role") == "user")
+    return replay_pending, report
 
 
 def _truncate_summary_to_budget(summary_text: str, token_budget: int) -> str:

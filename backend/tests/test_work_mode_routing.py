@@ -36,3 +36,25 @@ def test_existing_project_binding_does_not_force_project_mode():
 def test_project_management_action_enters_project_mode():
     decision = classify_intent("查看项目任务进度", management_tools=True)
     assert decision.work_mode == "project"
+
+
+def test_workspace_sales_forecast_is_a_temporary_analysis_task_not_a_project():
+    request = "使用workspace中的最新csv作为数据范围，分析销售额的影响因素，以及预测未来1月的销售额。"
+    mode, reason = classify_work_mode(request)
+    assert mode == "temporary_task"
+    assert "workspace-scoped" in reason
+    decision = classify_intent(request, project_tools=True)
+    assert decision.mode == "tool_query"
+    assert decision.work_mode == "temporary_task"
+    assert decision.allow_agent_delegation is True
+
+
+def test_workspace_analysis_does_not_expose_sqlite_query_as_a_data_source():
+    from backend.main import _register_main_default_tools
+    from backend.tools.tool_manager import ToolManager
+
+    manager = ToolManager()
+    _register_main_default_tools(manager, chat_id="workspace-analysis-test", allow_database_query=False)
+    assert "sqlite_query" not in manager.names()
+    assert "search_chat_history" in manager.names()
+    assert "get_chat_history" in manager.names()

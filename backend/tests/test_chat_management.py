@@ -57,6 +57,53 @@ class ChatManagementTests(unittest.TestCase):
             count = conn.execute("SELECT COUNT(*) FROM sys_chat_messages WHERE chat_id='delete-1'").fetchone()[0]
         self.assertEqual(count, 0)
 
+    def test_delete_chat_cleans_chat_state_and_detaches_durable_records(self):
+        stamp = database.now_iso()
+        with database.connect() as conn:
+            conn.execute(
+                "INSERT INTO sys_business_contexts(chat_id,object_type,object_id,context_json,created_at,updated_at) VALUES(?,?,?,?,?,?)",
+                ("delete-1", "proposal", "proposal-1", "{}", stamp, stamp),
+            )
+            conn.execute(
+                "INSERT INTO sys_project_discoveries(discovery_id,title,status,origin_chat_id,current_chat_id,original_request,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?)",
+                ("discovery-1", "Keep discovery", "open", "delete-1", "delete-1", "request", stamp, stamp),
+            )
+            conn.execute(
+                "INSERT INTO sys_conversation_workflows(chat_id,intent,workflow_state,discovery_id,context_json,updated_at) VALUES(?,?,?,?,?,?)",
+                ("delete-1", "new_project_discovery", "discovery", "discovery-1", "{}", stamp),
+            )
+            conn.execute(
+                "INSERT INTO sys_workflow_checkpoints(checkpoint_id,chat_id,workflow_type,workflow_id,step_name,checkpoint_json,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?)",
+                ("checkpoint-1", "delete-1", "discovery", "discovery-1", "assessment", "{}", stamp, stamp),
+            )
+            conn.execute(
+                "INSERT INTO sys_workspaces(workspace_id,workspace_type,chat_id,name,root_path,created_at,updated_at) VALUES(?,?,?,?,?,?,?)",
+                ("workspace-1", "temporary", "delete-1", "Temporary", "/tmp/workspace-1", stamp, stamp),
+            )
+            conn.execute(
+                "INSERT INTO sys_execution_evidence(evidence_id,chat_id,action,status,result_json,created_at) VALUES(?,?,?,?,?,?)",
+                ("evidence-1", "delete-1", "test_action", "succeeded", "{}", stamp),
+            )
+            conn.execute(
+                "INSERT INTO sys_business_decision_registry(id,discovery_id,decision_key,decision_value_json,decision_status,source_chat_id,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?)",
+                ("decision-1", "discovery-1", "objective", '"sales analysis"', "confirmed", "delete-1", stamp, stamp),
+            )
+
+        result = asyncio.run(main.delete_chat("delete-1"))
+        self.assertEqual(result["status"], "deleted")
+        with database.connect() as conn:
+            for table in ("sys_chats", "sys_chat_messages", "sys_business_contexts", "sys_conversation_workflows", "sys_workflow_checkpoints"):
+                count = conn.execute(f"SELECT COUNT(*) FROM {table} WHERE {'id' if table == 'sys_chats' else 'chat_id'}='delete-1'").fetchone()[0]
+                self.assertEqual(count, 0, f"{table} retained deleted Chat state")
+            workspace = conn.execute("SELECT chat_id FROM sys_workspaces WHERE workspace_id='workspace-1'").fetchone()
+            evidence = conn.execute("SELECT chat_id FROM sys_execution_evidence WHERE evidence_id='evidence-1'").fetchone()
+            discovery = conn.execute("SELECT origin_chat_id,current_chat_id FROM sys_project_discoveries WHERE discovery_id='discovery-1'").fetchone()
+            decision = conn.execute("SELECT source_chat_id FROM sys_business_decision_registry WHERE id='decision-1'").fetchone()
+        self.assertIsNone(workspace["chat_id"])
+        self.assertIsNone(evidence["chat_id"])
+        self.assertEqual((discovery["origin_chat_id"], discovery["current_chat_id"]), ("", ""))
+        self.assertIsNone(decision["source_chat_id"])
+
     def test_delete_missing_chat_returns_404(self):
         with self.assertRaises(HTTPException) as context:
             asyncio.run(main.delete_chat("missing"))

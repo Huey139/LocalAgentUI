@@ -3,6 +3,7 @@ from __future__ import annotations
 import copy
 import json
 import inspect
+import asyncio
 from dataclasses import dataclass
 from typing import Any, Callable
 
@@ -112,9 +113,15 @@ class ToolManager:
         if not isinstance(arguments, dict):
             return {"success": False, "tool": name, "error_type": "InvalidArguments", "error": "Arguments must be a JSON object."}
         try:
-            result = entry.handler(copy.deepcopy(arguments))
-            if inspect.isawaitable(result):
-                result = await result
+            if inspect.iscoroutinefunction(entry.handler):
+                result = await entry.handler(copy.deepcopy(arguments))
+            else:
+                # Synchronous tools must not block the FastAPI event loop. Running
+                # them in a worker thread keeps streaming, cancellation and other
+                # chats responsive while the caller applies its per-tool timeout.
+                result = await asyncio.to_thread(entry.handler, copy.deepcopy(arguments))
+                if inspect.isawaitable(result):
+                    result = await result
             if not isinstance(result, dict):
                 raise TypeError(f"Tool handler '{name}' must return dict, got {type(result).__name__}.")
             if result.get("success") is False:

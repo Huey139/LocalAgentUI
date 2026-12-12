@@ -21,7 +21,7 @@ from .logging_context import get_log_context
 
 _CONFIGURED = False
 _OWNED_LOGGERS = ("", "local_agent", "local_agent.runtime", "local_agent.access",
-                  "uvicorn", "uvicorn.error", "uvicorn.access")
+                  "uvicorn", "uvicorn.error", "uvicorn.access", "local_agent.payload")
 
 _SECRET_PATTERNS = (
     re.compile(r"(?i)([\"']?\b(?:api[_-]?key|access[_-]?token|refresh[_-]?token|client[_-]?secret|password|passwd|secret)\b[\"']?\s*[:=]\s*[\"']?)([^\"'\s,;}]+)"),
@@ -32,7 +32,7 @@ _SAFE_EXTRA_FIELDS = {
     "http_method", "http_path", "status_code", "duration_ms",
     "model", "phase", "attempt", "target_num_ctx", "actual_num_ctx",
     "loaded", "keep_alive", "reason", "agent_role", "execution_scope",
-    "tool_name", "task_status",
+    "tool_name", "task_status", "direction", "transport", "payload_bytes", "payload_truncated",
 }
 _CONTEXT_FIELDS = (
     "request_id", "correlation_id", "chat_id", "project_id",
@@ -97,12 +97,51 @@ class _JsonFormatter(logging.Formatter):
                 if isinstance(value, (str, int, float, bool)):
                     payload[key] = redact_text(str(value)) if isinstance(value, str) else value
 
+        raw_payload = getattr(record, "payload_json", None)
+        if raw_payload is not None:
+            safe_payload_text = redact_text(str(raw_payload))
+            try:
+                payload["payload"] = json.loads(safe_payload_text)
+            except (TypeError, ValueError):
+                payload["payload"] = safe_payload_text
+
         if record.exc_info:
             payload["exception"] = redact_text("".join(traceback.format_exception(*record.exc_info)))
         elif record.exc_text:
             payload["exception"] = redact_text(record.exc_text)
 
         return json.dumps(payload, ensure_ascii=False, separators=(",", ":"), default=str)
+
+
+def log_payload(event: str, payload_data: Any, **fields: Any) -> None:
+    """Write an opt-in, redacted JSON payload trace to payload.jsonl.
+
+    Payload capture is disabled by default because prompts and transport bodies can
+    contain private user data. Oversized payloads are explicitly marked/truncated.
+    """
+    payload_logger = logging.getLogger("local_agent.payload")
+    if payload_logger.disabled or not payload_logger.isEnabledFor(logging.INFO):
+        return
+    try:
+        serialized = json.dumps(payload_data, ensure_ascii=False, default=str, separators=(",", ":"))
+    except Exception as exc:
+        serialized = json.dumps({"serialization_error": type(exc).__name__, "preview": str(payload_data)[:2000]}, ensure_ascii=False)
+    settings_limit = 524288
+    try:
+        settings_limit = max(16384, min(2097152, int(os.getenv("LOG_PAYLOAD_MAX_BYTES", "524288"))))
+    except (TypeError, ValueError):
+        pass
+    raw_size = len(serialized.encode("utf-8"))
+    truncated = raw_size > settings_limit
+    if truncated:
+        preview = serialized[: max(4096, settings_limit // 2)]
+        serialized = json.dumps({"_truncated": True, "original_bytes": raw_size, "preview": preview}, ensure_ascii=False)
+    extra = {"event": event, "payload_json": serialized, "payload_bytes": raw_size,
+             "payload_truncated": truncated}
+    for key in ("direction", "transport", "http_method", "http_path", "status_code"):
+        if key in fields:
+            extra[key] = fields[key]
+    payload_logger.info("Transport payload captured", extra=extra)
 
 
 def _truthy(value: str | None, default: bool = True) -> bool:
@@ -139,6 +178,10 @@ def _read_settings(env: Mapping[str, str]) -> dict[str, Any]:
 
     run_dir = Path(env.get("LOCAL_AGENT_RUN_DIR") or (Path(__file__).resolve().parents[2] / ".local-agent-run")).expanduser()
     log_dir = Path(env.get("LOCAL_AGENT_LOG_DIR") or (run_dir / "logs")).expanduser()
+    try:
+        payload_max_bytes = max(16_384, min(2_097_152, int(env.get("LOG_PAYLOAD_MAX_BYTES", "524288"))))
+    except (TypeError, ValueError):
+        payload_max_bytes = 524_288
     return {
         "enabled": enabled and not disabled,
         "mode": "DISABLED" if disabled else mode,
@@ -146,6 +189,8 @@ def _read_settings(env: Mapping[str, str]) -> dict[str, Any]:
         "level_name": logging.getLevelName(level),
         "access_enabled": _truthy(env.get("LOG_ACCESS_ENABLED"), True) and not disabled,
         "runtime_enabled": _truthy(env.get("LOG_RUNTIME_ENABLED"), True) and not disabled,
+        "payload_enabled": _truthy(env.get("LOG_PAYLOAD_ENABLED"), False) and not disabled,
+        "payload_max_bytes": payload_max_bytes,
         "max_bytes": max_mb * 1024 * 1024,
         "backup_count": backups,
         "log_dir": log_dir,
@@ -219,6 +264,21 @@ def configure_logging(*, env: Mapping[str, str] | None = None) -> dict[str, Any]
                 runtime_handler.setFormatter(formatter)
                 logging.getLogger("local_agent.runtime").addHandler(runtime_handler)
 
+            payload_logger = logging.getLogger("local_agent.payload")
+            if settings["payload_enabled"]:
+                payload_handler = RotatingFileHandler(
+                    settings["log_dir"] / "payload.jsonl",
+                    maxBytes=settings["max_bytes"],
+                    backupCount=settings["backup_count"],
+                    encoding="utf-8",
+                )
+                payload_handler.setLevel(logging.INFO)
+                payload_handler.setFormatter(formatter)
+                payload_logger.addHandler(payload_handler)
+            payload_logger.propagate = False
+            payload_logger.disabled = not settings["payload_enabled"]
+            payload_logger.setLevel(logging.INFO)
+
             access_logger = logging.getLogger("local_agent.access")
             if settings["access_enabled"]:
                 access_handler = RotatingFileHandler(
@@ -262,6 +322,11 @@ def configure_logging(*, env: Mapping[str, str] | None = None) -> dict[str, Any]
     runtime_logger.disabled = False
     runtime_logger.setLevel(logging.NOTSET)
     runtime_logger.propagate = True
+
+    payload_logger = logging.getLogger("local_agent.payload")
+    payload_logger.disabled = not settings["payload_enabled"]
+    payload_logger.propagate = False
+    payload_logger.setLevel(logging.INFO)
 
     access_logger = logging.getLogger("local_agent.access")
     access_logger.disabled = not settings["access_enabled"]

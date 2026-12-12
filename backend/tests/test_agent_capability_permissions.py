@@ -145,3 +145,16 @@ class AgentRuntimeCapabilityTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_specialist_tool_round_limit_defaults_to_twelve_and_is_bounded(monkeypatch):
+    from backend.agents.agent_runtime import _specialist_tool_round_limit
+
+    monkeypatch.delenv("LOCAL_AGENT_SPECIALIST_MAX_TOOL_ROUNDS", raising=False)
+    assert _specialist_tool_round_limit() == 12
+    monkeypatch.setenv("LOCAL_AGENT_SPECIALIST_MAX_TOOL_ROUNDS", "30")
+    assert _specialist_tool_round_limit() == 24
+    monkeypatch.setenv("LOCAL_AGENT_SPECIALIST_MAX_TOOL_ROUNDS", "2")
+    assert _specialist_tool_round_limit() == 4
+    monkeypatch.setenv("LOCAL_AGENT_SPECIALIST_MAX_TOOL_ROUNDS", "invalid")
+    assert _specialist_tool_round_limit() == 12

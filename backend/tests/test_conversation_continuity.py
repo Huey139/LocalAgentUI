@@ -14,14 +14,21 @@ from backend.context.conversation_manager import assemble_llm_messages, select_h
 
 
 class _FakeResponse:
+    def __init__(self, payload=None):
+        self.payload = payload or {"message": {"role": "assistant", "content": "## Purpose and Topics\nLocalAgentUI context continuity.\n\n## Confirmed Decisions\nSQLite stores all Chat messages."}, "done": True}
+        self.content = b"{}"
+
     def raise_for_status(self):
         return None
 
     def json(self):
-        return {"message": {"role": "assistant", "content": "## Purpose and Topics\nLocalAgentUI context continuity.\n\n## Confirmed Decisions\nSQLite stores all Chat messages."}, "done": True}
+        return self.payload
 
 
 class _FakeAsyncClient:
+    runtime_loaded = False
+    runtime_context = 32768
+
     def __init__(self, *args, **kwargs):
         pass
 
@@ -31,7 +38,19 @@ class _FakeAsyncClient:
     async def __aexit__(self, *args):
         return False
 
+    async def get(self, *args, **kwargs):
+        models = [{"name": "test-model", "context_length": self.runtime_context}] if type(self).runtime_loaded else []
+        return _FakeResponse({"models": models})
+
     async def post(self, *args, **kwargs):
+        url = str(args[0]) if args else ""
+        body = kwargs.get("json") or {}
+        if url.endswith("/api/generate"):
+            if body.get("keep_alive") == 0:
+                type(self).runtime_loaded = False
+            elif body.get("options", {}).get("num_ctx"):
+                type(self).runtime_context = int(body["options"]["num_ctx"])
+                type(self).runtime_loaded = True
         return _FakeResponse()
 
 
@@ -41,8 +60,10 @@ class _CapturingAsyncClient(_FakeAsyncClient):
     last_payload = None
 
     async def post(self, url, *args, **kwargs):
-        type(self).last_payload = kwargs.get("json")
-        return _FakeResponse()
+        body = kwargs.get("json") or {}
+        if "messages" in body:
+            type(self).last_payload = body
+        return await super().post(url, *args, **kwargs)
 
 
 class ConversationContinuityTests(unittest.TestCase):
@@ -71,7 +92,7 @@ class ConversationContinuityTests(unittest.TestCase):
         self._create_chat("idempotency-chat", "Idempotency")
         calls = []
 
-        async def fake_impl(chat_id, payload):
+        async def fake_impl(chat_id, payload, event_callback=None):
             calls.append((chat_id, payload.request_id, payload.content))
             return {"chat": {"id": chat_id}, "answer": f"answer-{payload.request_id}"}
 
@@ -101,7 +122,7 @@ class ConversationContinuityTests(unittest.TestCase):
         maximum_active = 0
         execution_order = []
 
-        async def fake_impl(chat_id, payload):
+        async def fake_impl(chat_id, payload, event_callback=None):
             nonlocal active, maximum_active
             active += 1
             maximum_active = max(maximum_active, active)
@@ -215,7 +236,8 @@ class ConversationContinuityTests(unittest.TestCase):
                 main.os.environ["LOCAL_AGENT_SUMMARY_TRIGGER_MESSAGES"] = original_trigger
         sent = _CapturingAsyncClient.last_payload["messages"]
         tool_names = {item["function"]["name"] for item in _CapturingAsyncClient.last_payload.get("tools", [])}
-        self.assertTrue({"sqlite_query", "list_recent_chats", "search_chat_history", "get_chat_history"}.issubset(tool_names))
+        self.assertTrue({"list_recent_chats", "search_chat_history", "get_chat_history"}.issubset(tool_names))
+        self.assertNotIn("sqlite_query", tool_names)  # SQL is not a default Main Agent capability on ordinary chat turns.
         self.assertNotIn("sqlite_modify", tool_names)
         self.assertEqual(sent[0]["role"], "system")
         self.assertLess(len(sent), 22)  # Older history is represented by the rolling summary after compaction.
@@ -340,12 +362,16 @@ class ConversationContinuityTests(unittest.TestCase):
         self.assertEqual(report["system_context_tokens"], main.estimate_tokens("# P0 — Safety\nSafety rules"))
         self.assertEqual(
             report["project_context_tokens"],
-            main.estimate_tokens("# P4 — Project Instructions\nProject-specific instructions")
-            + main.estimate_tokens("# P5 — Session and Task Context\nSession metadata"),
+            main.estimate_tokens("# P4 — Project Instructions\nProject-specific instructions"),
+        )
+        self.assertEqual(
+            report["session_context_tokens"],
+            main.estimate_tokens("# P5 — Session and Task Context\nSession metadata"),
         )
         self.assertEqual(report["dynamic_context_tokens"], max(
             0, report["total_estimated_input_tokens"]
             - report["system_context_tokens"] - report["project_context_tokens"]
+            - report["session_context_tokens"]
         ))
 
     def test_context_overflow_raises_instead_of_silently_truncating(self):
@@ -367,6 +393,41 @@ class ConversationContinuityTests(unittest.TestCase):
         self.assertEqual(selected[2]["role"], "tool")
         self.assertEqual(selected[2]["tool_call_id"], "call-1")
         self.assertEqual(selected[2]["name"], "list_projects")
+
+    def test_three_user_turns_with_large_tool_results_fit_by_compacting_tool_payloads(self):
+        history = [
+            {"sequence": 1, "role": "user", "content": "Use the selected retail sales CSV. Identify key sales drivers and forecast revenue."},
+            {"sequence": 2, "role": "assistant", "content": "I will inspect the dataset."},
+            {"sequence": 3, "role": "assistant", "content": "", "tool_calls": [{"id": "call-1", "type": "function", "function": {"name": "inspect_csv", "arguments": "{\"resource_id\":\"sales-123\"}"}}]},
+            {"sequence": 4, "role": "tool", "tool_call_id": "call-1", "name": "inspect_csv", "content": "CSV schema and sample rows\n" + ("Revenue,Cost,Quantity,Region,Date\n100,70,2,North,2026-01-01\n" * 500)},
+            {"sequence": 5, "role": "assistant", "content": "The dataset has revenue, cost, quantity, region and date fields."},
+            {"sequence": 6, "role": "user", "content": "Focus on the most important factors affecting sales."},
+            {"sequence": 7, "role": "assistant", "content": "I will calculate feature relationships."},
+            {"sequence": 8, "role": "assistant", "content": "", "tool_calls": [{"id": "call-2", "type": "function", "function": {"name": "profile_data", "arguments": "{\"resource_id\":\"sales-123\"}"}}]},
+            {"sequence": 9, "role": "tool", "tool_call_id": "call-2", "name": "profile_data", "content": "Correlation and data quality report\n" + ("feature correlation statistics and missingness details\n" * 500)},
+        ]
+        selected, report = select_history_for_context(
+            history, system_prompt="system", context_budget_tokens=7000,
+            response_reserve_tokens=1000, current_request="Forecast future sales based on the data characteristics.",
+        )
+        self.assertEqual([m["content"] for m in selected if m["role"] == "user"], [
+            history[0]["content"], history[5]["content"]
+        ])
+        self.assertEqual(len([m for m in selected if m["role"] == "tool"]), 2)
+        self.assertEqual(report["tool_results_compacted"], 2)
+        self.assertEqual(report["user_messages_preserved"], 2)
+        self.assertTrue(all("abbreviated for context" in m["content"] for m in selected if m["role"] == "tool"))
+
+    def test_small_tool_results_and_tool_call_linkage_remain_unchanged(self):
+        history = [
+            {"sequence": 1, "role": "assistant", "content": "", "tool_calls": [{"id": "call-small", "type": "function", "function": {"name": "lookup", "arguments": "{}"}}]},
+            {"sequence": 2, "role": "tool", "tool_call_id": "call-small", "name": "lookup", "content": '{"success":true,"count":2}'},
+        ]
+        selected, report = select_history_for_context(history, system_prompt="system", context_budget_tokens=4096,
+                                                      response_reserve_tokens=512, current_request="continue")
+        self.assertEqual(selected[1]["content"], '{"success":true,"count":2}')
+        self.assertEqual(selected[1]["tool_call_id"], "call-small")
+        self.assertEqual(report["tool_results_compacted"], 0)
 
     def test_attached_file_snapshot_is_retained_for_follow_up_turns(self):
         main._write_chats([{"id": "file-chat", "title": "File Chat", "messages": [
@@ -453,7 +514,7 @@ class ConversationContinuityTests(unittest.TestCase):
                 ("existing-project", "Existing Project", "Keep this row", "Migration preservation test", "planning", "medium", main._now(), main._now()),
             )
         result = database.initialize_database()
-        self.assertEqual(result["schema_version"], 14)
+        self.assertEqual(result["schema_version"], max(migration.VERSION for migration in MIGRATIONS))
         with database.connect() as conn:
             row = conn.execute("SELECT name,description FROM sys_projects WHERE id='existing-project'").fetchone()
         self.assertEqual(row["name"], "Existing Project")
@@ -501,6 +562,31 @@ class ConversationContinuityTests(unittest.TestCase):
         self.assertIsNotNone(summary)
         self.assertEqual(summary["covered_through_sequence"], 4)
         self.assertEqual(len(main._read_chats()[0]["messages"]), 12)
+
+    def test_compaction_timeout_is_single_bounded_attempt_with_cooldown(self):
+        messages = [{"role": "user" if i % 2 else "assistant", "content": f"message {i}", "created_at": main._now(), "sequence": i} for i in range(1, 13)]
+        main._write_chats([{"id": "timeout-chat", "title": "Timeout test", "messages": messages}])
+        chat = main._read_chats()[0]
+        calls = {"count": 0}
+
+        async def fake_ensure_runtime(_model):
+            return {"status": "applied", "target_runtime_context": 4096, "actual_runtime_context": 4096}
+
+        async def fake_timeout(*args, **kwargs):
+            calls["count"] += 1
+            raise main.httpx.ReadTimeout("simulated compaction timeout")
+
+        with patch.object(main, "_ensure_ollama_model_runtime", fake_ensure_runtime), \
+             patch.object(main, "_get_model_runtime_config", return_value={"num_ctx": 4096}), \
+             patch.object(main.httpx, "AsyncClient", _FakeAsyncClient), \
+             patch.object(main, "ollama_native_chat", fake_timeout):
+            first = asyncio.run(main._maybe_compact_chat_history(chat, "test-model", force=True))
+            second = asyncio.run(main._maybe_compact_chat_history(chat, "test-model", force=True))
+        self.assertIsNone(first)
+        self.assertIsNone(second)
+        self.assertEqual(calls["count"], 1)
+        self.assertEqual(len(main._read_chats()[0]["messages"]), 12)
+        main._COMPACTION_FAILURE_UNTIL.pop("timeout-chat", None)
 
 
 if __name__ == "__main__":

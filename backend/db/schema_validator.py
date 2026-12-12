@@ -13,6 +13,11 @@ EXPECTED_TABLES = {
     "sys_project_plan_versions", "sys_plan_change_logs", "sys_teams", "sys_team_members",
     "sys_resources", "sys_resource_versions", "sys_project_resource_requirements",
     "sys_project_resource_bindings", "sys_task_resource_bindings", "sys_resource_access",
+    "sys_business_decision_registry",
+    "sys_discovery_workflow_runs", "sys_discovery_workflow_stages", "sys_discovery_workflow_events",
+    "sys_project_scope_versions", "sys_project_discoveries", "sys_conversation_workflows", "sys_workflow_checkpoints",
+    "sys_project_orchestration_contexts", "sys_task_execution_contexts", "sys_task_execution_jobs",
+    "sys_task_execution_messages", "sys_task_execution_checkpoints",
 }
 
 

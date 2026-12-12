@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import json
+import os
 import re
+import shutil
 import uuid
 from datetime import datetime, timezone
 from dataclasses import dataclass
@@ -9,6 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from ..capability_catalog import list_system_capabilities, resolve_agent_tool_permissions
+from ..agent_config_paths import get_specialist_agents_path
 
 
 @dataclass(frozen=True)
@@ -31,7 +34,7 @@ class AgentRegistry:
 
     def __init__(self, role_directory: Path | None = None, config_path: Path | None = None) -> None:
         self.role_directory = role_directory or Path(__file__).resolve().parents[1] / "prompts" / "roles"
-        self.config_path = config_path or Path.home() / "AgentWorkspace" / ".agent_state" / "specialist_agents.json"
+        self.config_path = config_path or get_specialist_agents_path()
         self._agents: dict[str, AgentDefinition] = {}
         self.reload()
 
@@ -46,6 +49,8 @@ class AgentRegistry:
         if not self.role_directory.is_dir():
             raise RuntimeError(f"Agent role directory does not exist: {self.role_directory}")
         config = self._read_config()
+        config = self._purge_removed_predefined(config)
+        config = self._remove_legacy_custom_name_conflicts(config)
         agents: dict[str, AgentDefinition] = {}
         for path in sorted(self.role_directory.glob("*.md")):
             if path.stem == "main_agent":
@@ -57,11 +62,37 @@ class AgentRegistry:
             prompt = str(item.get("role_prompt") or base_prompt).strip()
             heading = next((line.lstrip("# ").strip() for line in base_prompt.splitlines() if line.startswith("# ")), path.stem)
             display_name = str(item.get("display_name") or heading.split(" Role")[0].replace("P2 — ", "").strip())
+            # Built-in Specialists inherit the app's configured local model by
+            # default. Hard-coding a larger 4B model for Excel/QA caused hidden
+            # extra model loads and Metal OOM on constrained Macs. Owners can
+            # still select a different model explicitly in Agent Management.
+            default_model = os.getenv("OLLAMA_MODEL", "qwen3:1.7b").strip() or "qwen3:1.7b"
+            # Built-in team defaults must describe real runtime capabilities.
+            # These defaults are used on a clean install, so a user does not
+            # need to manually grant the tools required by the standard team.
+            # Explicit owner-managed config remains authoritative when present.
+            default_capabilities = {
+                "data_analyst": ["data_analysis", "data_cleaning", "data_export", "python_execution"],
+                "excel_specialist": ["excel_processing", "python_execution"],
+                "qa_agent": ["quality_assurance"],
+                "file_manager": ["workspace_file_management"],
+                "developer": ["workspace_file_management", "data_analysis"],
+                "sql_agent": ["data_analysis"],
+            }.get(path.stem, [])
+            default_task_types = {
+                "data_analyst": ["data_generation", "data_analysis", "data_cleaning", "data_export"],
+                "excel_specialist": ["excel_workbook_creation", "excel_formatting", "spreadsheet_validation"],
+                "qa_agent": ["quality_assurance", "data_validation", "deliverable_review"],
+                "file_manager": ["file_management", "artifact_organization"],
+                "developer": ["software_development", "debugging", "testing"],
+                "sql_agent": ["database_analysis", "sql_query", "schema_review"],
+                "research_agent": ["research", "source_review"],
+            }.get(path.stem, [])
             agents[path.stem] = AgentDefinition(
                 path.stem, display_name, prompt, str(path),
-                str(item.get("model") or "").strip() or None,
-                tuple(str(v) for v in item.get("capabilities", []) if str(v).strip()),
-                tuple(str(v) for v in item.get("allowed_task_types", []) if str(v).strip()),
+                str(item.get("model") or default_model or "").strip() or None,
+                tuple(str(v) for v in (item.get("capabilities") or default_capabilities) if str(v).strip()),
+                tuple(str(v) for v in (item.get("allowed_task_types") or default_task_types) if str(v).strip()),
                 tuple(str(v) for v in item.get("allowed_tools", []) if str(v).strip()),
                 bool(item.get("enabled", True)),
                 tuple(str(v) for v in item.get("denied_tools", []) if str(v).strip()),
@@ -89,6 +120,90 @@ class AgentRegistry:
                     capability_notes=tuple(str(v) for v in item.get("capability_notes", []) if str(v).strip()),
                 )
         self._agents = agents
+
+    def _purge_removed_predefined(self, config: dict[str, Any]) -> dict[str, Any]:
+        """Permanently remove predefined roles previously marked as removed.
+
+        Older releases used a tombstone list to hide predefined Agents while
+        keeping a Restore section in the UI. The current policy is permanent
+        removal: delete the corresponding role Markdown and runtime override,
+        then remove the obsolete tombstone metadata.
+        """
+        removed_ids = config.get("__deleted_predefined_agents__", [])
+        if not isinstance(removed_ids, list) or not removed_ids:
+            return config
+
+        valid_ids = {
+            role_id for role_id in removed_ids
+            if isinstance(role_id, str) and role_id.strip()
+            and role_id != "main_agent"
+            and (self.role_directory / f"{role_id}.md").is_file()
+        }
+        if not valid_ids:
+            config.pop("__deleted_predefined_agents__", None)
+            self._write_config(config)
+            return config
+
+        # Back up runtime metadata once before destructive migration. The role
+        # files themselves are deleted from the active application directory.
+        if self.config_path.exists():
+            backup = self.config_path.with_name(self.config_path.name + ".pre-permanent-delete.bak")
+            if not backup.exists():
+                shutil.copy2(self.config_path, backup)
+
+        for agent_id in sorted(valid_ids):
+            (self.role_directory / f"{agent_id}.md").unlink(missing_ok=True)
+            config.pop(agent_id, None)
+        config.pop("__deleted_predefined_agents__", None)
+        self._write_config(config)
+        return config
+
+    def _remove_legacy_custom_name_conflicts(self, config: dict[str, Any]) -> dict[str, Any]:
+        """Remove ambiguous legacy custom entries, preserving predefined Agents first.
+
+        The original config is backed up before any cleanup write. Predefined role
+        identities win over custom entries with the same display name; among
+        duplicate custom entries, the first JSON entry is retained.
+        """
+        custom = config.get("__custom_agents__", {})
+        if not isinstance(custom, dict) or not custom:
+            return config
+
+        reserved_names = {self._name_key("Main Agent")}
+        for role_path in sorted(self.role_directory.glob("*.md")):
+            if role_path.stem == "main_agent":
+                continue
+            base_prompt = role_path.read_text(encoding="utf-8").strip()
+            heading = next((line.lstrip("# ").strip() for line in base_prompt.splitlines() if line.startswith("# ")), role_path.stem)
+            item = config.get(role_path.stem, {})
+            configured_name = item.get("display_name") if isinstance(item, dict) else None
+            display_name = str(configured_name or heading.split(" Role")[0].replace("P2 — ", "").strip())
+            reserved_names.add(self._name_key(display_name))
+
+        kept: dict[str, Any] = {}
+        removed: list[str] = []
+        seen = set(reserved_names)
+        for agent_id, item in custom.items():
+            if not isinstance(item, dict):
+                removed.append(agent_id)
+                continue
+            display_name = str(item.get("display_name") or agent_id)
+            key = self._name_key(display_name)
+            if agent_id in {path.stem for path in self.role_directory.glob("*.md")} or key in seen:
+                removed.append(agent_id)
+                continue
+            seen.add(key)
+            kept[agent_id] = item
+
+        if not removed:
+            return config
+        if self.config_path.exists():
+            backup = self.config_path.with_name(self.config_path.name + ".pre-dedupe.bak")
+            if not backup.exists():
+                shutil.copy2(self.config_path, backup)
+        config["__custom_agents__"] = kept
+        self._write_config(config)
+        return config
 
     def _write_config(self, config: dict[str, Any]) -> None:
         self.config_path.parent.mkdir(parents=True, exist_ok=True)
@@ -133,10 +248,27 @@ class AgentRegistry:
             "updated_at": datetime.now(timezone.utc).isoformat(),
         }
 
+    @staticmethod
+    def _name_key(value: str) -> str:
+        return " ".join(str(value).split()).casefold()
+
+    def _ensure_unique_display_name(self, display_name: str, *, exclude_agent_id: str | None = None) -> None:
+        key = self._name_key(display_name)
+        if key == self._name_key("Main Agent"):
+            raise ValueError("Main Agent is reserved and cannot be used as a Specialist name.")
+        for existing in self.list_agents():
+            if existing["agent_id"] == exclude_agent_id:
+                continue
+            if self._name_key(existing.get("display_name", "")) == key:
+                raise ValueError(
+                    f"Agent name already exists: {display_name}. Agent display names must be unique."
+                )
+
     def save_configuration(self, updates: list[dict[str, Any]]) -> list[dict[str, Any]]:
         current = self._read_config()
         valid_ids = {path.stem for path in self.role_directory.glob("*.md") if path.stem != "main_agent"}
         seen: set[str] = set()
+        seen_names: set[str] = set()
         for item in updates:
             agent_id = str(item.get("agent_id", "")).strip().lower()
             if agent_id not in valid_ids:
@@ -147,8 +279,13 @@ class AgentRegistry:
             normalised = self._normalise_agent_payload({
                 **item,
                 "role_prompt": item.get("role_prompt") or self.get(agent_id).role_prompt,
-                "model": item.get("model") or item.get("default_model") or "unconfigured",
+                "model": item.get("model") or item.get("default_model") or os.getenv("OLLAMA_MODEL", "qwen3:1.7b"),
             })
+            self._ensure_unique_display_name(normalised["display_name"], exclude_agent_id=agent_id)
+            name_key = self._name_key(normalised["display_name"])
+            if name_key in seen_names:
+                raise ValueError(f"Duplicate Agent name: {normalised['display_name']}")
+            seen_names.add(name_key)
             current[agent_id] = normalised
         self._write_config(current)
         self.reload()
@@ -161,6 +298,7 @@ class AgentRegistry:
             custom = {}
             current["__custom_agents__"] = custom
         item = self._normalise_agent_payload(payload)
+        self._ensure_unique_display_name(item["display_name"])
         agent_id = "agent_" + uuid.uuid4().hex[:12]
         item["created_at"] = datetime.now(timezone.utc).isoformat()
         custom[agent_id] = item
@@ -175,18 +313,27 @@ class AgentRegistry:
             raise KeyError("Custom Agent not found.")
         previous = custom[agent_id]
         item = self._normalise_agent_payload(payload)
+        self._ensure_unique_display_name(item["display_name"], exclude_agent_id=agent_id)
         item["created_at"] = previous.get("created_at", datetime.now(timezone.utc).isoformat())
         custom[agent_id] = item
         self._write_config(current)
         self.reload()
         return next(agent for agent in self.list_agents(include_prompt=True) if agent["agent_id"] == agent_id)
 
-    def delete_custom(self, agent_id: str) -> None:
+    def delete_agent(self, agent_id: str) -> None:
         current = self._read_config()
         custom = current.get("__custom_agents__", {})
-        if not isinstance(custom, dict) or agent_id not in custom:
-            raise KeyError("Custom Agent not found. Predefined Agents cannot be deleted.")
-        del custom[agent_id]
+        if isinstance(custom, dict) and agent_id in custom:
+            del custom[agent_id]
+            current["__custom_agents__"] = custom
+        else:
+            role_path = self.role_directory / f"{agent_id}.md"
+            if agent_id == "main_agent" or not role_path.is_file():
+                raise KeyError("Agent not found.")
+            # Predefined Agent deletion is permanent. Main Agent is protected.
+            role_path.unlink()
+            current.pop(agent_id, None)
+            current.pop("__deleted_predefined_agents__", None)
         self._write_config(current)
         self.reload()
 

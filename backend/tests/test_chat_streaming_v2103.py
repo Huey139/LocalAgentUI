@@ -198,5 +198,30 @@ class ChatStreamingTests(unittest.TestCase):
         self.assertEqual(events, [{"type": "delta", "content": "hello"}])
 
 
+    def test_native_stream_thinking_is_not_logged_or_emitted_and_finish_reason_is_kept(self):
+        from backend.core import ollama_native
+        logged = []
+        original = ollama_native.log_payload
+        ollama_native.log_payload = lambda event, data, **kwargs: logged.append((event, data))
+        try:
+            lines = [
+                json.dumps({"message": {"role": "assistant", "content": "", "thinking": "secret reasoning"}, "done": False}),
+                json.dumps({"message": {"role": "assistant", "content": "done", "thinking": "more secret"}, "done": True, "done_reason": "stop", "eval_count": 10}),
+            ]
+            client = _FakeClient(lines)
+            result = asyncio.run(ollama_native.ollama_native_chat(
+                client, "http://localhost:11434",
+                {"model": "qwen3:4b", "messages": [{"role": "user", "content": "test"}], "stream": True, "think": True},
+                num_ctx=20480,
+            ))
+        finally:
+            ollama_native.log_payload = original
+        self.assertEqual(result["choices"][0]["message"]["content"], "done")
+        self.assertEqual(result["choices"][0]["finish_reason"], "stop")
+        self.assertEqual(result["diagnostics"]["thinking_characters"], len("secret reasoning") + len("more secret"))
+        self.assertNotIn("secret reasoning", json.dumps(logged))
+        self.assertNotIn("more secret", json.dumps(logged))
+
+
 if __name__ == "__main__":
     unittest.main()

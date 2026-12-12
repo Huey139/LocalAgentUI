@@ -9,6 +9,7 @@ from backend import database, project_api
 from backend.database import connect, initialize_database
 from backend.main import (
     _execute_management_tool,
+    _chat_has_unresolved_project_initiation,
     _is_explicit_direct_project_creation,
     _management_tool_schemas,
     _needs_management_mutations,
@@ -49,12 +50,12 @@ class MainAgentProjectCreationRoutingTests(unittest.TestCase):
         self.assertFalse(_needs_workspace_file_tools(request))
 
 
-    def test_chinese_project_analysis_request_routes_to_proposal_not_project_files(self):
+    def test_broad_chinese_project_request_enters_discovery_not_proposal(self):
         request = "做一个项目，有关分析销售数据的，分析一下趋势以及预测下个月的revenue。使用回归之类的算法模型技术。先做下项目分析工作"
-        self.assertTrue(_needs_proposal_tools(request))
+        self.assertFalse(_needs_proposal_tools(request))
         self.assertFalse(_needs_project_tools(request))
 
-    def test_chinese_project_initiation_phrases_activate_proposal_tools(self):
+    def test_broad_project_creation_phrases_do_not_activate_proposal_tools(self):
         examples = [
             "帮我做一个销售分析项目",
             "做项目，分析销售趋势并预测下个月收入",
@@ -63,8 +64,34 @@ class MainAgentProjectCreationRoutingTests(unittest.TestCase):
         ]
         for request in examples:
             with self.subTest(request=request):
-                self.assertTrue(_needs_proposal_tools(request))
+                self.assertFalse(_needs_proposal_tools(request))
                 self.assertFalse(_needs_project_tools(request))
+
+    def test_explicit_initiation_package_request_activates_proposal_tools(self):
+        self.assertTrue(_needs_proposal_tools("整理正式立项方案"))
+
+    def test_followup_answer_keeps_chat_in_pre_initiation_mode(self):
+        chat = {"messages": [
+            {"role": "user", "content": "做一个sales分析项目"},
+            {"role": "assistant", "content": "请说明项目目标、数据范围和交付物。"},
+            {"role": "user", "content": "分析销售影响因素，预测下个月销售额，使用全部历史数据和附件。"},
+        ]}
+        self.assertTrue(_chat_has_unresolved_project_initiation(chat))
+
+    def test_unrelated_chat_does_not_inherit_initiation_mode(self):
+        chat = {"messages": [
+            {"role": "user", "content": "解释一下销售预测的原理"},
+            {"role": "assistant", "content": "销售预测可以使用时间序列模型。"},
+            {"role": "user", "content": "MAE 和 RMSE 有什么区别？"},
+        ]}
+        self.assertFalse(_chat_has_unresolved_project_initiation(chat))
+
+    def test_bound_project_does_not_remain_pre_initiation(self):
+        chat = {"project_id": "project-123", "messages": [
+            {"role": "user", "content": "做一个sales分析项目"},
+            {"role": "user", "content": "使用全部历史数据预测下个月销售额"},
+        ]}
+        self.assertFalse(_chat_has_unresolved_project_initiation(chat))
 
     def test_repository_file_request_still_activates_project_file_tools(self):
         self.assertTrue(_needs_project_tools("查看项目代码并分析 backend/main.py"))

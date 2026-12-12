@@ -1,180 +1,137 @@
 # LocalAgentUI
 
-**本地 AI 团队管理与编排系统（Local AI Workforce Management & Orchestration System）**
+**本地优先的 AI 团队：Main Agent 负责规划，Specialist Agent 负责执行，QA Agent 负责检查——全部在你自己的 Mac 上通过 Ollama 运行。**
 
-LocalAgentUI 是一个实验性的本地优先应用，目标是以受管理的团队形式组织多个 AI Agent。Main Agent 负责协调工作、将合适的任务委派给 Specialist Agent，并在明确的工具权限和审批规则下执行操作。系统通过图形界面统一管理 Agent 配置、项目流程、Prompt、执行证据和本地数据。
+[English](README.md) · [更新日志](CHANGELOG.md) · [版本说明](docs/releases/README.md)
 
-> **项目状态：实验性 / 持续开发中。** 当前主要在 macOS 上开发和测试。这是一个个人软件项目，并非生产级企业平台。不同版本的功能、API 和数据库结构可能发生变化。
+> **状态：实验性项目，持续开发中（当前版本 V2.16.0.0）。** 主要在 macOS（Apple Silicon）上开发和测试，使用 `qwen3:1.7b`、`qwen3.5:4b` 等小型本地模型。不同版本之间 API 和数据库结构可能变化。
 
-> **文档基准版本：V2.9.5。** 本 README 中的功能和实现状态说明均以 V2.9.5 源码包为依据。
+![对话中的项目完成通知](docs/images/chat.png)
 
-## 项目功能
+## 它能做什么
 
-### 三种按轮次识别的工作模式
+你在 Chat 里描述需求，LocalAgentUI 判断这是一个简单问题、一次性任务，还是一个真正的项目：
 
-同一个 Chat 可以根据每轮用户请求的意图，在三种模式之间切换：
+1. **对话** —— 普通提问和交流，由 Main Agent 直接回答。
+2. **临时任务** —— 有边界的查询或操作（SQL 查询、查看文件、计算、联网搜索），使用已注册的工具，不创建项目记录。
+3. **项目** —— 当你需要一个交付物（例如"帮我做一个销售报表项目"），Main Agent 会弹出项目确认卡片，点一下即创建项目并开始执行。
 
-- **Chat（普通聊天）**：日常问答、解释、讨论、头脑风暴和确认，不要求绑定 Project。
-- **Temporary Task（临时任务）**：范围明确的一次性查询或操作，例如 SQL、文件检查、计算或网页搜索。可以调用注册工具或临时委派 Specialist，默认不创建正式 Project 记录。
-- **Project（项目管理）**：Proposal 和项目立项、规划、正式治理、任务管理，以及获得授权后的项目任务执行。
+项目执行过程中：
 
-已有 Project 关联只提供项目上下文，不意味着每轮请求都必须进入项目管理流程。意图识别本身不等于执行授权。
+- Main Agent 生成**任务计划**，并把每个任务分配给内置的 **Specialist**（Data Analyst、Developer、Excel Specialist、File Manager、Research Agent、SQL Agent）。
+- Specialist 在**后台 Worker** 中逐个运行，每个任务都有独立的上下文、工具调用记录和产出文件，文件保存在 `~/AgentWorkspace/workspaces/<project_id>/artifacts/`。
+- 独立的 **QA Agent** 用只读工具检查每个结果：通过则任务完成，不通过则在限定次数内返工。
+- 项目完成、暂停或失败时，会**自动在项目 Chat 里发送通知**，列出交付物、任务结果和项目文件夹，并提供"打开文件夹"、"下载文件"、"继续执行"等按钮。
 
-### Main Agent 与 Specialist Agent 协作
+![项目 Workspace](docs/images/project-workspace.png)
 
-- Main Agent 负责协调工作，可以直接回答、调用获准的工具，或将适合的任务委派给 Specialist Agent。
-- 临时 Specialist 委派与正式 Project Task 执行分离。
-- Project 范围内的任务委派仍受 Project 关联、Task 校验和执行授权约束。
-- Specialist 执行在当前 Backend 进程内全局限制为同时一个 Dispatch。这是进程内并发锁，并非可持久化、可在服务重启后恢复的任务队列。
-- Agent 身份、模型分配、Capability 和 Tool 权限分别管理，最终有效权限由 Backend 强制校验。
+## 功能一览
 
-### Proposal、Project 与 Workspace
+| 模块 | 内容 |
+|---|---|
+| Chat | 分类（`Project`、`Chat` 及自定义分类）、置顶、重命名、附件、自动打开上次对话、上下文预算查看 |
+| Projects | 从 Chat 确认卡片创建项目；Overview、Execution（任务计划、QA、运行监控）、Team、Project Prompt（P4）、Knowledge（P5）页签 |
+| Agents | 设置 Main Agent 模型；启用、停用、编辑或新增 Specialist，可单独配置模型、能力和工具 |
+| Tools | 项目工作区内的文件管理、Excel 读写、在项目工作区执行 Python、只读 SQL、CSV/JSON 导入、聊天记录查询、可选的 SerpApi 搜索、自定义 HTTPS API 工具 |
+| Workspace | 浏览、上传和整理本地工作区文件 |
+| 治理 | 后端强制的工具权限、明确的执行授权、持久化的 QA 证据、审计事件 |
+| 持久化 | SQLite 加版本化迁移；聊天记录、摘要、项目、任务、运行记录和产出物都保存在本机 |
 
-- 支持 Proposal 讨论、修改、团队规划和正式 Project 生命周期流程。
-- 用户明确要求时支持直接创建 Project，并与 Proposal 草拟和临时工作分开处理。
-- Chat 可以关联 Proposal、Project 等业务上下文。
-- 提供 Temporary、Project 和 Global Workspace，以及 Artifact Registry 和执行证据记录。
-
-### Project Workspace 与内嵌 Chat
-
-- Project 详情提供五个独立 Tab：Workspace、Overview、Tasks、Team 和 Project Prompt。
-- Workspace 使用左右双栏布局：左侧为当前 Project 的 Chat List，右侧为内嵌对话窗口；选择 Chat 不会跳离 Project 页面。
-- Project Chat 保留独立消息历史，支持新建、重命名、置顶、删除、恢复最近打开的 Chat，以及继续通过 Main Agent 对话。
-- Project Workspace 复用现有 Chat API 和持久化结构。V2.9.5 新增 Migration v010，用于 Task Plan 版本、Rolling Planning 变更记录、正式 Team 和 Team Member；现有 Task 与 Agent Assignment 数据保留。
-
-### Task-First Project Management（V2.9.5）
-
-- 任务拆解和依赖分析必须先于 Resource Analysis、Team Formation 和 Task Assignment。
-- 支持 Task Plan 快照、审批状态、Rolling Planning 变更日志和下游任务影响追踪。
-- 新增正式 Project Team / Team Member 记录；Task Assignment 可关联 Team Member，同时兼容旧 Agent 分配记录。
-- 组建正式 Team 必须先有已批准的 Task Plan 和 Product Owner 已批准的 Team Plan；这不代表获得执行授权。
-- Tasks 与 Team 页面提供计划审核和正式团队成员展示。
-
-### Prompt、Context 与 Memory
-
-- 使用 P0–P6 Prompt 分层，并在 P0 与 P1 之间额外注入 P0.5 已验证的运行环境快照。
-- 使用 SQLite 保存 Chat 消息和工具调用轨迹，并维护每个 Chat 的滚动摘要。
-- 按需通过关键词相关性检索历史 Chat 摘要/片段，以及 Global 或当前 Project 范围内的 Curated Memory。
-- 当前尚未实现向量语义检索、自动 Chat Memory 提取、运行时 Memory Consolidation Worker，也没有独立的 Context Recovery Controller。
-- 生成摘要或执行压缩不会删除原始 Chat 消息；当未摘要历史超出预算时，不会静默丢弃旧消息。
-
-### 数据与工具执行
-
-- 支持针对本地 SQLite 数据库的显式只读 SQL 请求，由 Backend 强制执行权限限制，并将真实查询结果作为执行证据提供给 Main Agent。
-- 支持导入 CSV 和 JSON 文件到独立的 `user_data_*` 数据表，并登记导入元数据；支持受控的 create、append 和 replace 模式。
-- 提供 Chat 历史查询工具，以及可选的 SerpApi 网页搜索。
-- 通过 Ollama 的 OpenAI 兼容 Chat Completions 接口运行本地模型。
-
-## 系统架构概览
-
-1. **Frontend**：React/Vite 界面，提供 Chat、Agent Management、Project、Workspace 和 Settings。
-2. **Backend API & Governance**：FastAPI 接口、生命周期规则、审批校验、权限执行和证据记录。
-3. **Orchestration**：Main Agent 路由、规划和 Specialist 委派。
-4. **Execution**：Specialist Runtime、注册工具和 Ollama 模型接口。
-5. **Context & Persistence**：Prompt 组装、运行时/Session 上下文、SQLite 对话与业务数据，以及文件系统 Workspace 和 Artifact。
-
-详细组件和架构图请参阅[架构总览](docs/architecture/README.md)、[Prompt 架构](docs/architecture/PROMPT_ARCHITECTURE.md)和[对话历史、Context 与 Memory](docs/CONVERSATION_MEMORY.md)。
-
-## 技术栈
-
-- 前端：React、Vite、JavaScript。
-- 后端：Python、FastAPI。
-- 数据持久化：SQLite，采用版本化、增量式 Migration。
-- 本地模型运行环境：Ollama（OpenAI 兼容 API）。
-- Agent 编排：Main Agent、配置化 Specialist Agent、Capability/Tool Registry 和 Backend 权限校验。
+![Execution 页面](docs/images/execution.png)
 
 ## 环境要求
 
-- macOS：当前主要开发和测试平台。
-- Python **3.10 或更高版本**。
-- Node.js **20.19+ 或 22.13+（或 23.5+）**，以及 npm。
-- Ollama 和至少一个兼容的本地模型（使用 LLM 功能时需要）。
-- 建议安装 Git。
+- macOS（主要平台，其他系统未测试）
+- Python 3.10+
+- Node.js 20.19+ 或 22.13+，以及 npm
+- [Ollama](https://ollama.com)，并至少下载一个本地模型
+- Git
 
-SQLite 已包含在 Python 标准库中。
-
-## macOS 快速开始
-
-1. 安装 Python、Node.js 和 Ollama，详见[安装指南](docs/INSTALLATION.md)。
-2. 使用 Ollama 下载模型，例如：
-
-   ```bash
-   ollama pull qwen3:1.7b
-   ```
-
-3. 克隆项目并进入目录：
-
-   ```bash
-   git clone https://github.com/Huey139/LocalAgentUI.git
-   cd LocalAgentUI
-   ```
-
-4. 如需覆盖默认配置，可创建本地配置文件：
-
-   ```bash
-   cp .env.example .env
-   ```
-
-5. 启动应用：
-
-   ```bash
-   chmod +x START_LOCAL_AGENT.command
-   ./START_LOCAL_AGENT.command
-   ```
-
-   启动脚本使用 `PYTHON_BIN` 指定的全局 Python（默认 `python3`）。需要时安装 Backend 依赖；当 `frontend/node_modules` 不存在时安装前端依赖。不会创建项目专属 `.venv`。
-
-6. 浏览器访问 `http://127.0.0.1:5173`。Backend API 地址为 `http://127.0.0.1:8000`，交互式 API 文档为 `http://127.0.0.1:8000/docs`。
-
-停止服务：
+## 快速开始
 
 ```bash
-./STOP_LOCAL_AGENT.command
+# 1. 下载模型
+ollama pull qwen3:1.7b        # 也可以用更大的，例如 qwen3.5:4b
+
+# 2. 获取代码
+git clone https://github.com/Huey139/LocalAgentUI.git
+cd LocalAgentUI
+
+# 3. 可选：覆盖默认配置（模型、Ollama 地址、SerpApi Key、工作区路径）
+cp .env.example .env
+
+# 4. 启动
+chmod +x START_LOCAL_AGENT.command STOP_LOCAL_AGENT.command
+./START_LOCAL_AGENT.command
 ```
 
-## 配置与文档
+启动脚本的工作：
 
-- [安装指南](docs/INSTALLATION.md)
-- [配置说明](docs/CONFIGURATION.md)
-- [故障排查](docs/TROUBLESHOOTING.md)
-- [架构总览](docs/architecture/README.md)
-- [Prompt 架构](docs/architecture/PROMPT_ARCHITECTURE.md)
-- [对话历史、Context 与 Memory](docs/CONVERSATION_MEMORY.md)
-- [统一执行与 Specialist 委派](docs/UNIFIED_EXECUTION_DELEGATION.md)
-- [版本发布说明](docs/releases/README.md)
-- [版本变更记录](CHANGELOG.md)
+- 创建项目自己的 `.venv`；`backend/requirements.txt` 有变化时自动安装后端依赖。
+- 首次运行时安装前端依赖。
+- 同时启动前后端。
 
-## 数据、隐私与安全
+也可以在 Finder 里直接双击这两个 `.command` 文件。
 
-默认 SQLite 数据库位于 `data/local_agent.db`。Chat 历史、摘要和 Curated Memory 保存在本地；Agent 配置默认位于 `~/AgentWorkspace/.agent_state`。受管 Workspace 和共享输出保存在项目目录中。这些位置可能包含个人或项目数据，不应提交到公开 Git 仓库。
+- 界面：<http://127.0.0.1:5173>
+- API：<http://127.0.0.1:8000>（交互式文档在 `/docs`）
+- 停止：`./STOP_LOCAL_AGENT.command`
 
-本地模型请求会发送到配置的 Ollama Endpoint。启用可选网页搜索后，搜索查询会发送给 SerpApi。处理敏感信息前，请确认相关服务条款。请参阅[安全策略](SECURITY.md)，并确保 `.env`、API Key、本地数据库、日志和用户工作区不会进入版本控制。
+### 试一试
 
-## 代码目录
+在 Chat 中输入：
+
+> 帮我做一个销售报表项目：生成 20 条随机销售数据，汇总后输出 sales_report.xlsx
+
+确认项目卡片后，执行在后台进行，4B 模型大约需要几分钟。完成后，项目 Chat 中会出现结果通知和 Excel 文件。
+
+## 配置
+
+| 变量 | 默认值 | 用途 |
+|---|---|---|
+| `OLLAMA_BASE_URL` | `http://localhost:11434/v1` | Ollama 地址 |
+| `OLLAMA_MODEL` | `qwen3:1.7b` | Main Agent 和内置 Specialist 的默认模型（可在 Agents 页面单独修改） |
+| `AGENT_WORKSPACE` | `~/AgentWorkspace` | 项目工作区、产出物和 Agent 状态 |
+| `LOCAL_AGENT_DB_PATH` | `data/local_agent.db` | SQLite 数据库 |
+| `SERPAPI_API_KEY` | — | 可选，联网搜索 |
+
+日志选项在 `START_LOCAL_AGENT.command` 文件开头。更多说明见 [配置](docs/CONFIGURATION.md) 和 [故障排查](docs/TROUBLESHOOTING.md)。
+
+## 架构
 
 ```text
-backend/       FastAPI 应用、Agent Runtime、治理、工具和数据库
-frontend/      React/Vite 用户界面
-docs/          安装、配置、架构和版本发布说明
-workspaces/    运行时工作区（用户数据，由 Git 忽略）
-global/        共享运行时输出（由 Git 忽略）
-data/          本地 SQLite 数据库（由 Git 忽略）
+frontend/  React + Vite 界面（Chat、Projects、Workspace、Agents、Tools、Capabilities、Settings）
+backend/
+  main.py                  FastAPI 应用、Chat 接口、Main Agent 循环、项目工具
+  project_api.py           项目、任务、团队、概览 API
+  orchestration/           后台执行 Worker、QA 调度、Chat 通知
+  agents/                  Agent 注册、Specialist 运行时和调度
+  tools/                   文件、Excel、Python、SQL、聊天记录工具
+  prompts/roles/           Main Agent 和各 Specialist 的角色提示词
+  migrations/              版本化 SQLite 迁移
+  tests/                   pytest 测试
+docs/      安装、配置、架构、版本说明
 ```
 
-## 参与开发
+更多：[架构概览](docs/architecture/README.md) · [提示词架构](docs/architecture/PROMPT_ARCHITECTURE.md) · [对话记忆](docs/CONVERSATION_MEMORY.md)。
 
-开发环境、检查命令和贡献要求请参阅 [CONTRIBUTING.md](CONTRIBUTING.md)。项目仍在持续演进，使用某项功能或 API 前应核对当前代码和对应版本说明。
+## 开发
 
-## 开源许可
+```bash
+.venv/bin/python -m pytest -q backend/tests   # 后端测试
+cd frontend && npm run build                  # 前端生产构建
+```
 
-本项目采用 [Apache License 2.0](LICENSE) 许可证。
+版本号保存在 `VERSION`（后端读取，并显示在侧边栏）和 `frontend/package.json`。每次发版都在 [CHANGELOG.md](CHANGELOG.md) 顶部新增一条记录。
 
+## 数据与隐私
 
-## V2.10.0 — 自主项目执行基础
+所有数据都在本地处理：
 
-V2.10.0 将项目执行授权、依赖感知的任务就绪判断、Specialist Agent 分配与串行派发、执行结果持久化及结果审查连接起来。详细 API、权限边界、数据库 Migration 和当前限制见 [V2.10.0 发布说明](docs/releases/V2.10.0.md)。
+- 模型请求只发送到你配置的 Ollama 地址。
+- 只有配置了 Key，搜索请求才会发送到 SerpApi。
+- 数据库（`data/`）、工作区、日志（`.local-agent-run/`）和 `.env` 已被 Git 忽略，不要提交到公开仓库。
 
+## 许可证
 
-## 结构化日志（V2.10.8.0）
-
-Backend 使用统一的 Structured JSON Logging。可在 `START_LOCAL_AGENT.command` 顶部的 Logging Configuration 区域设置日志开关、模式、级别、Access / Model Runtime 日志通道以及轮转参数。详细说明见 `docs/architecture/STRUCTURED_LOGGING.md`。
+[Apache License 2.0](LICENSE)

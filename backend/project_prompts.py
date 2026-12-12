@@ -10,7 +10,9 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-WORKSPACE = Path(os.getenv("AGENT_WORKSPACE", str(Path.home() / "AgentWorkspace"))).expanduser().resolve()
+from .agent_config_paths import get_agent_workspace
+
+WORKSPACE = get_agent_workspace()
 PROMPT_ROOT = WORKSPACE / ".agent_state" / "project_prompts"
 
 
@@ -132,7 +134,7 @@ def initialise_project_prompt(project_id: str, project: dict[str, Any], proposal
         "created_at": _now(),
         "updated_at": _now(),
         "approved_at": None,
-        "versions": [{"version": 1, "status": "pending_review", "created_at": _now(), "change_summary": "Initial prompt generated from formally approved proposal."}],
+        "versions": [{"version": 1, "status": "pending_review", "created_at": _now(), "change_summary": "Initial Project Prompt baseline generated from the approved Project objective and available initiation context."}],
     }
     _atomic_write(_metadata_path(project_id), json.dumps(metadata, ensure_ascii=False, indent=2))
     version_dir = _project_dir(project_id) / "versions"
@@ -202,6 +204,20 @@ def update_project_prompt(project_id: str, content: str, change_summary: str) ->
     })
     _atomic_write(_metadata_path(project_id), json.dumps(metadata, ensure_ascii=False, indent=2))
     return get_project_prompt(project_id)
+
+
+def activate_initial_project_prompt(project_id: str) -> dict[str, Any]:
+    """Activate the initial P4 baseline on the first explicit Project execution request.
+
+    Later candidate revisions remain subject to the normal version governance; this
+    helper only auto-activates when no version has ever been activated.
+    """
+    current = get_project_prompt(project_id)
+    if current.get("active_version"):
+        return current
+    if current.get("status") != "pending_review" or not current.get("version"):
+        raise ValueError("The initial Project Prompt candidate is not ready for activation.")
+    return activate_project_prompt(project_id, version=int(current["version"]))
 
 
 def activate_project_prompt(project_id: str, version: int | None = None) -> dict[str, Any]:
@@ -277,20 +293,20 @@ def load_project_prompt(project_id: str | None) -> tuple[str, dict[str, Any]]:
         status = "active" if metadata.get("status") == "active" else "active_with_pending_changes"
         version = active_version
         notice = (
-            "\\nA newer Project Prompt draft is pending review. Continue using the last approved canonical project_prompt.md."
+            "\nA newer Project Prompt draft is pending review. Continue using the last approved canonical project_prompt.md."
             if metadata.get("status") == "pending_review" else ""
         )
     else:
         status = "pending_review"
         version = metadata.get("version", 0)
-        notice = "\\nThis initial project prompt is pending Product Owner review; treat it as a draft baseline."
+        notice = "\nThis initial project prompt is pending Product Owner review; treat it as a draft baseline."
     header = (
-        f"# P4 — Project Instructions\\n"
-        f"Project ID: {project_id}\\n"
-        f"Prompt version: {version}\\n"
-        f"Prompt status: {status}{notice}\\n"
+        f"# P4 — Project Instructions\n"
+        f"Project ID: {project_id}\n"
+        f"Prompt version: {version}\n"
+        f"Prompt status: {status}{notice}\n"
     )
-    return header + "\\n" + content, {
+    return header + "\n" + content, {
         "project_id": project_id, "status": status, "version": version,
         "candidate_version": metadata.get("version", 0), "active_version": active_version,
     }

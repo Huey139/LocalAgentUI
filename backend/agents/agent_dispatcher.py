@@ -33,6 +33,8 @@ class AgentDispatcher:
         conversation_id: str | None = None,
         task_id: str | None = None,
         execution_scope: str = "temporary",
+        execution_job_id: str | None = None,
+        context_id: str | None = None,
     ) -> dict[str, Any]:
         if not isinstance(task, str) or not task.strip():
             return {"success": False, "error": "A non-empty task description is required."}
@@ -63,6 +65,8 @@ class AgentDispatcher:
                 project_id=project_id,
                 conversation_id=conversation_id,
                 task_id=task_id,
+                execution_job_id=execution_job_id,
+                context_id=context_id,
             )
             recorded = self.result_manager.record(result.as_dict())
         recorded["execution_scope"] = execution_scope

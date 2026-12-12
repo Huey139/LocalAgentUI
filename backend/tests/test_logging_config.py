@@ -8,7 +8,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from backend.core.logging_config import configure_logging, shutdown_logging
+from backend.core.logging_config import configure_logging, log_payload, shutdown_logging
 from backend.core.logging_context import log_context
 from backend.core.request_middleware import RequestContextMiddleware
 
@@ -99,6 +99,30 @@ class LoggingConfigTests(unittest.TestCase):
         self.assertNotIn("abc.def.ghi", message)
         self.assertNotIn("hunter2", message)
         self.assertIn("[REDACTED]", message)
+
+
+    def test_payload_trace_is_opt_in_and_redacts_credentials(self):
+        self.configure(LOG_PAYLOAD_ENABLED="true")
+        with log_context(request_id="req-payload", chat_id="chat-payload"):
+            log_payload("frontend_chat_request", {
+                "content": "Analyse retail sales",
+                "api_key": "secret-value-123",
+                "nested": {"password": "hunter2"},
+            }, direction="inbound", transport="http_json")
+        rows = self.read_jsonl("payload.jsonl")
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["event"], "frontend_chat_request")
+        self.assertEqual(rows[0]["direction"], "inbound")
+        self.assertEqual(rows[0]["chat_id"], "chat-payload")
+        payload_text = json.dumps(rows[0]["payload"], ensure_ascii=False)
+        self.assertIn("Analyse retail sales", payload_text)
+        self.assertNotIn("secret-value-123", payload_text)
+        self.assertNotIn("hunter2", payload_text)
+
+    def test_payload_trace_is_disabled_by_default(self):
+        self.configure()
+        log_payload("should_not_be_written", {"content": "private"})
+        self.assertEqual(self.read_jsonl("payload.jsonl"), [])
 
     def test_rotation_creates_backup_files(self):
         self.configure(LOG_MAX_SIZE_MB="1", LOG_BACKUP_COUNT="2")

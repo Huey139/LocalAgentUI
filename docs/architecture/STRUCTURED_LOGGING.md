@@ -69,3 +69,10 @@ this logging layer.
 
 DISABLED means no structured file channels. CRITICAL diagnostics remain on
 stderr and are captured in `backend-startup.stderr.log` by the launcher.
+
+
+## Diagnostic transport payload capture (V2.11.1.9)
+
+`LOG_PAYLOAD_ENABLED=true` enables `payload.jsonl`. It captures the validated frontend Chat request and response, outbound SSE events, the exact native Ollama `/api/chat` request JSON, raw Ollama response chunks, and the normalized model response. Events carry the active request/chat/execution correlation fields where available.
+
+Payload capture is disabled by default because it can contain private user prompts, conversation history, tool schemas, and tool results. The diagnostic launcher enables it explicitly. Credential-like values are redacted and each payload is capped by `LOG_PAYLOAD_MAX_BYTES` (default 524288; allowed range 16384–2097152 bytes). Oversized payloads are marked with `_truncated`, `original_bytes`, and a preview. Disable it after collecting the diagnostic trace.

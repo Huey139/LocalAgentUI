@@ -1,0 +1,21 @@
+date,region,category,revenue
+2026-01-03,North,Office Supplies,120.0
+2026-01-05,South,Cleaning,85.5
+2026-01-08,East,Office Supplies,210.0
+2026-01-11,West,IT Accessories,64.99
+2026-01-14,North,Cleaning,99.0
+2026-01-18,South,Office Supplies,145.0
+2026-01-21,East,Cleaning,72.5
+2026-01-25,West,Office Supplies,180.0
+2026-02-02,North,IT Accessories,55.0
+2026-02-06,South,Cleaning,110.0
+2026-02-09,East,Office Supplies,230.0
+2026-02-12,West,Cleaning,95.0
+2026-02-15,North,Office Supplies,160.0
+2026-02-18,South,IT Accessories,88.0
+2026-02-21,East,Cleaning,105.0
+2026-02-24,West,Office Supplies,195.0
+2026-03-01,North,Cleaning,115.0
+2026-03-04,South,Office Supplies,175.0
+2026-03-07,East,IT Accessories,92.0
+2026-03-10,West,Cleaning,125.0

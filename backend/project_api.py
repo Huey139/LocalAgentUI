@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import json
+import os
+import re
 import sqlite3
 from typing import Any
 
@@ -10,6 +12,7 @@ from pydantic import BaseModel, Field
 from .database import connect, new_id, now_iso
 from .project_prompts import (initialise_project_prompt, get_project_prompt, update_project_prompt, activate_project_prompt, list_project_prompt_versions, read_project_prompt_version, rollback_project_prompt)
 from .governance.approval_manager import ApprovalManager, ProjectLifecycle
+from .agents.agent_registry import AgentRegistry
 
 router = APIRouter(prefix="/api/v1", tags=["Project Management"])
 
@@ -49,6 +52,7 @@ class TaskCreate(BaseModel):
     deliverables: list[str] = Field(default_factory=list, max_length=30)
     required_capabilities: list[str] = Field(default_factory=list, max_length=30)
     required_tools: list[str] = Field(default_factory=list, max_length=30)
+    qa_required: bool = True
 
 class TaskUpdate(BaseModel):
     name: str | None = Field(default=None, min_length=1, max_length=200)
@@ -66,6 +70,24 @@ class TaskUpdate(BaseModel):
     required_tools: list[str] | None = Field(default=None, max_length=30)
     output_summary: str | None = None
     change_reason: str | None = Field(default=None, max_length=1200)
+
+class TaskQualityReviewPayload(BaseModel):
+    decision: str = Field(pattern="^(pass|fail|blocked)$")
+    test_level: str = Field(default="task", pattern="^(task|integration|system|regression|delivery)$")
+    reviewer_agent_id: str = Field(min_length=1)
+    summary: str = Field(min_length=1, max_length=4000)
+    findings: list[str] = Field(default_factory=list, max_length=100)
+    evidence: list[str] = Field(default_factory=list, max_length=100)
+
+
+class ProjectQualityReviewPayload(BaseModel):
+    decision: str = Field(pattern="^(pass|fail|blocked)$")
+    test_level: str = Field(pattern="^(integration|system|regression|delivery)$")
+    reviewer_agent_id: str = Field(min_length=1)
+    summary: str = Field(min_length=1, max_length=4000)
+    findings: list[str] = Field(default_factory=list, max_length=100)
+    evidence: list[str] = Field(default_factory=list, max_length=100)
+
 
 class AgentUpdate(BaseModel):
     status: str | None = None
@@ -358,7 +380,11 @@ def list_projects(status: str | None = None):
             (SELECT COUNT(*) FROM sys_tasks t WHERE t.project_id=p.id) AS task_count,
             (SELECT COUNT(*) FROM sys_tasks t WHERE t.project_id=p.id AND t.status='completed') AS completed_task_count,
             (SELECT COUNT(*) FROM sys_chats c WHERE c.project_id=p.id) AS chat_count,
-            (SELECT COUNT(DISTINCT tm.agent_id) FROM sys_team_members tm JOIN sys_teams team ON team.id=tm.team_id WHERE team.project_id=p.id AND tm.status='active') AS team_count
+            (SELECT COUNT(*) FROM (SELECT tm.agent_id FROM sys_team_members tm JOIN sys_teams team ON team.id=tm.team_id WHERE team.project_id=p.id AND tm.status='active' UNION SELECT x.agent_id FROM sys_task_assignments x JOIN sys_tasks t ON t.id=x.task_id WHERE t.project_id=p.id AND x.assignment_type='primary' AND x.unassigned_at IS NULL)) AS team_count,
+            (SELECT lifecycle_status FROM sys_project_lifecycle l WHERE l.project_id=p.id ORDER BY l.updated_at DESC LIMIT 1) AS lifecycle_status,
+            (SELECT id FROM sys_project_execution_runs r WHERE r.project_id=p.id AND r.status='active' ORDER BY r.started_at DESC LIMIT 1) AS active_execution_run,
+            (SELECT COUNT(*) FROM sys_tasks t WHERE t.project_id=p.id AND t.status='blocked') AS blocked_task_count,
+            (SELECT COUNT(*) FROM sys_task_executions e JOIN sys_tasks t ON t.id=e.task_id WHERE t.project_id=p.id AND e.execution_status='failed') AS failed_execution_count
             FROM sys_projects p {where} ORDER BY p.updated_at DESC"""
         rows = conn.execute(sql, (status,) if status else ()).fetchall()
     return [dict(r) for r in rows]
@@ -484,6 +510,149 @@ def create_project(payload: ProjectCreate):
         }
     return project_result
 
+def create_project_from_discovery(
+    discovery_id: str,
+    chat_id: str,
+    authorization_text: str,
+    approved_plan_snapshot: str,
+) -> dict[str, Any]:
+    """Create a formal Project from an explicitly authorised Discovery without a Proposal.
+
+    Proposal records remain supported as optional governance artifacts. This path
+    persists the Product Owner's Project-creation decision and the approved plan
+    snapshot, while leaving execution unauthorised.
+    """
+    discovery_id = str(discovery_id or "").strip()
+    chat_id = str(chat_id or "").strip()
+    authorization_text = str(authorization_text or "").strip()
+    approved_plan_snapshot = str(approved_plan_snapshot or "").strip()
+    if not discovery_id or not chat_id or not authorization_text:
+        raise HTTPException(400, "Discovery, Chat and explicit Product Owner authorization are required.")
+    if not approved_plan_snapshot:
+        raise HTTPException(409, "A persisted project-plan approval snapshot is required before Project creation.")
+
+    stamp = now_iso()
+    project_id: str | None = None
+    with connect() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        discovery = conn.execute(
+            "SELECT * FROM sys_project_discoveries WHERE discovery_id=? AND current_chat_id=?",
+            (discovery_id, chat_id),
+        ).fetchone()
+        if not discovery:
+            raise HTTPException(404, "The active Discovery was not found in this Chat.")
+        if discovery["project_id"]:
+            existing = conn.execute("SELECT * FROM sys_projects WHERE id=?", (discovery["project_id"],)).fetchone()
+            if not existing:
+                raise HTTPException(409, "Discovery references a Project that no longer exists.")
+            return dict(existing)
+        workflow_row = conn.execute(
+            "SELECT workflow_state,context_json FROM sys_conversation_workflows WHERE chat_id=?",
+            (chat_id,),
+        ).fetchone()
+        workflow_context = json.loads(workflow_row["context_json"] or "{}") if workflow_row else {}
+        if (
+            not workflow_row
+            or workflow_row["workflow_state"] != "awaiting_project_authorization"
+            or workflow_context.get("pending_decision") != "project_creation_authorization"
+            or workflow_context.get("discovery_id") != discovery_id
+        ):
+            raise HTTPException(409, "No persisted Product Owner Project-creation authorization is pending for this Discovery.")
+
+        original_request = str(discovery["original_request"] or "").strip()
+        raw_title = str(discovery["title"] or "").strip().splitlines()[0][:200]
+        if not raw_title or len(raw_title) > 120:
+            raw_title = original_request.splitlines()[0][:200] if original_request else "New Project"
+        name = re.sub(r"^(?:请|帮我|希望|准备)?\s*(?:创建|建立|做|开发|启动)\s*(?:一个|一项|新)?\s*", "", raw_title).strip(" 。.!！")
+        if not name:
+            name = raw_title or "New Project"
+        name = name[:200]
+        objective = str(discovery["business_objective"] or original_request).strip()
+        requirements = json.loads(discovery["requirements_json"] or "[]")
+        outputs = json.loads(discovery["expected_outputs_json"] or "[]")
+        planning = json.loads(discovery["planning_json"] or "{}")
+        team_recommendation = json.loads(discovery["team_recommendation_json"] or "{}")
+        priority = str(planning.get("priority") or "medium").lower() if isinstance(planning, dict) else "medium"
+        if priority not in PRIORITIES:
+            priority = "medium"
+        description_payload = {
+            "source": "project_discovery",
+            "discovery_id": discovery_id,
+            "original_request": original_request,
+            "requirements": requirements,
+            "expected_outputs": outputs,
+            "planning": planning,
+            "team_recommendation": team_recommendation,
+            "approved_plan_snapshot": approved_plan_snapshot,
+            "product_owner_authorization": authorization_text,
+        }
+        description = json.dumps(description_payload, ensure_ascii=False, indent=2)
+        project_id = new_id()
+        conn.execute(
+            "INSERT INTO sys_projects(id,name,description,objective,status,priority,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?)",
+            (project_id, name, description, objective, "planning", priority, stamp, stamp),
+        )
+        conn.execute(
+            "INSERT INTO sys_project_lifecycle(id,proposal_id,project_id,lifecycle_status,transition_comment,created_at,updated_at) VALUES(?,NULL,?,'formal_project_approved',?,?,?)",
+            (new_id(), project_id, "Product Owner explicitly authorised Project creation in Chat; Proposal is optional. Execution remains unauthorised.", stamp, stamp),
+        )
+        conn.execute(
+            "UPDATE sys_project_discoveries SET project_id=?,updated_at=? WHERE discovery_id=?",
+            (project_id, stamp, discovery_id),
+        )
+        conn.execute(
+            "UPDATE sys_chats SET project_id=?,project_name=?,category='Project',updated_at=? WHERE id=?",
+            (project_id, name, stamp, chat_id),
+        )
+        conn.execute(
+            """INSERT INTO sys_business_contexts(chat_id,object_type,object_id,project_id,proposal_id,context_json,created_at,updated_at)
+               VALUES(?,'project',?,?,NULL,?,?,?)
+               ON CONFLICT(chat_id) DO UPDATE SET object_type='project',object_id=excluded.object_id,
+                 project_id=excluded.project_id,proposal_id=NULL,context_json=excluded.context_json,updated_at=excluded.updated_at""",
+            (chat_id, project_id, project_id, json.dumps({"discovery_id": discovery_id}, ensure_ascii=False), stamp, stamp),
+        )
+        workflow = conn.execute("SELECT context_json FROM sys_conversation_workflows WHERE chat_id=?", (chat_id,)).fetchone()
+        context = json.loads(workflow["context_json"] or "{}") if workflow else {}
+        context.update({
+            "pending_decision": None,
+            "project_authorization_status": "approved",
+            "project_id": project_id,
+            "discovery_id": discovery_id,
+            "authorized_by": "product_owner",
+            "authorization_text": authorization_text,
+            "approved_plan_snapshot": approved_plan_snapshot,
+        })
+        conn.execute(
+            """INSERT INTO sys_conversation_workflows(chat_id,intent,workflow_state,discovery_id,context_json,updated_at)
+               VALUES(?,'project_initiation','project_authorized',?,?,?)
+               ON CONFLICT(chat_id) DO UPDATE SET intent='project_initiation',workflow_state='project_authorized',
+                 discovery_id=excluded.discovery_id,context_json=excluded.context_json,updated_at=excluded.updated_at""",
+            (chat_id, discovery_id, json.dumps(context, ensure_ascii=False), stamp),
+        )
+        conn.execute(
+            "INSERT INTO sys_activity_logs(id,project_id,actor_type,action,details_json,created_at) VALUES(?,?,'user','project.initiation_authorized',?,?)",
+            (new_id(), project_id, json.dumps({
+                "chat_id": chat_id, "discovery_id": discovery_id,
+                "proposal_id": None, "authorized_by": "product_owner",
+                "authorization_text": authorization_text,
+                "approved_plan_snapshot": approved_plan_snapshot,
+                "execution_authorized": False,
+            }, ensure_ascii=False), stamp),
+        )
+        row = conn.execute("SELECT * FROM sys_projects WHERE id=?", (project_id,)).fetchone()
+        project_result = dict(row)
+
+    try:
+        prompt_result = initialise_project_prompt(project_id, project_result, {})
+        project_result["project_prompt"] = {"status": prompt_result.get("status"), "version": prompt_result.get("version")}
+    except Exception as exc:
+        project_result["project_prompt"] = {"status": "initialisation_failed", "error": f"{type(exc).__name__}: {exc}"}
+    project_result["proposal_id"] = None
+    project_result["execution_authorized"] = False
+    project_result["discovery_id"] = discovery_id
+    return project_result
+
+
 @router.get("/projects/{project_id}")
 def get_project(project_id: str):
     with connect() as conn:
@@ -495,6 +664,123 @@ def get_project(project_id: str):
     result = dict(row)
     result.update({"task_count": task_count, "completed_task_count": completed_count, "task_progress": round(completed_count / task_count * 100, 1) if task_count else 0, "lifecycle_status": lifecycle["lifecycle_status"] if lifecycle else None})
     return result
+
+@router.get("/projects/{project_id}/baseline")
+def get_project_baseline(project_id: str):
+    from .services.project_initiation_service import get_active_project_baseline
+    with connect() as conn:
+        if not conn.execute("SELECT 1 FROM sys_projects WHERE id=?", (project_id,)).fetchone():
+            raise HTTPException(404, "项目不存在")
+    baseline = get_active_project_baseline(project_id)
+    if not baseline:
+        raise HTTPException(404, "该项目尚未建立正式 Project Baseline")
+    return baseline
+
+
+@router.get("/projects/{project_id}/overview")
+def get_project_overview(project_id: str):
+    """Return a single, read-only aggregate for the Project Workspace overview."""
+    with connect() as conn:
+        project_row = conn.execute("SELECT * FROM sys_projects WHERE id=?", (project_id,)).fetchone()
+        if not project_row:
+            raise HTTPException(404, "项目不存在")
+
+        lifecycle_row = conn.execute(
+            "SELECT lifecycle_status,transition_comment,created_at,updated_at,proposal_id "
+            "FROM sys_project_lifecycle WHERE project_id=?", (project_id,)
+        ).fetchone()
+        task_rows = conn.execute(
+            "SELECT status,COUNT(*) AS count FROM sys_tasks WHERE project_id=? GROUP BY status",
+            (project_id,),
+        ).fetchall()
+        team_row = conn.execute(
+            "SELECT t.id,t.name,t.status,COUNT(tm.id) AS member_count "
+            "FROM sys_teams t LEFT JOIN sys_team_members tm "
+            "ON tm.team_id=t.id AND tm.status='active' WHERE t.project_id=? "
+            "GROUP BY t.id", (project_id,)
+        ).fetchone()
+        specialist_row = conn.execute(
+            "SELECT COUNT(DISTINCT x.agent_id) AS count FROM sys_task_assignments x "
+            "JOIN sys_tasks t ON t.id=x.task_id WHERE t.project_id=? "
+            "AND x.assignment_type='primary' AND x.unassigned_at IS NULL", (project_id,),
+        ).fetchone()
+        chat_row = conn.execute(
+            "SELECT COUNT(*) AS chat_count,COALESCE(SUM(message_count),0) AS message_count "
+            "FROM (SELECT c.id,COUNT(m.id) AS message_count FROM sys_chats c "
+            "LEFT JOIN sys_chat_messages m ON m.chat_id=c.id WHERE c.project_id=? GROUP BY c.id)",
+            (project_id,),
+        ).fetchone()
+        execution_rows = conn.execute(
+            "SELECT status,COUNT(*) AS count FROM sys_project_execution_runs "
+            "WHERE project_id=? GROUP BY status", (project_id,),
+        ).fetchall()
+        approval_rows = conn.execute(
+            "SELECT id,subject_type,subject_id,status,request_payload_json,created_at "
+            "FROM sys_approval_requests WHERE status='pending' "
+            "AND (subject_id=? OR subject_id IN (SELECT id FROM sys_tasks WHERE project_id=?) "
+            "OR subject_id=(SELECT proposal_id FROM sys_project_lifecycle WHERE project_id=?)) "
+            "ORDER BY created_at DESC LIMIT 10", (project_id, project_id, project_id),
+        ).fetchall()
+        event_rows = conn.execute(
+            "SELECT id,action,actor_type,details_json,created_at,task_id,agent_id "
+            "FROM sys_activity_logs WHERE project_id=? ORDER BY created_at DESC LIMIT 8",
+            (project_id,),
+        ).fetchall()
+        plan_row = conn.execute(
+            "SELECT version,status,change_summary,created_at FROM sys_project_plan_versions "
+            "WHERE project_id=? AND plan_type='task_plan' ORDER BY version DESC LIMIT 1",
+            (project_id,),
+        ).fetchone()
+        milestones_row = None
+        if lifecycle_row and lifecycle_row["proposal_id"]:
+            milestones_row = conn.execute(
+                "SELECT milestones_json FROM sys_project_proposals WHERE id=?",
+                (lifecycle_row["proposal_id"],),
+            ).fetchone()
+
+    project = dict(project_row)
+    task_counts = {str(row["status"]): int(row["count"]) for row in task_rows}
+    total_tasks = sum(task_counts.values())
+    completed_tasks = task_counts.get("completed", 0)
+    events = []
+    for row in event_rows:
+        item = dict(row)
+        try:
+            item["details"] = json.loads(item.pop("details_json") or "{}")
+        except (TypeError, json.JSONDecodeError):
+            item["details"] = {}
+        events.append(item)
+    approvals = []
+    for row in approval_rows:
+        item = dict(row)
+        try:
+            item["request_payload"] = json.loads(item.pop("request_payload_json") or "{}")
+        except (TypeError, json.JSONDecodeError):
+            item["request_payload"] = {}
+        approvals.append(item)
+    try:
+        milestones = json.loads(milestones_row["milestones_json"] or "[]") if milestones_row else []
+    except (TypeError, json.JSONDecodeError):
+        milestones = []
+    return {
+        "project": {
+            **project,
+            "task_count": total_tasks,
+            "completed_task_count": completed_tasks,
+            "task_progress": round(completed_tasks / total_tasks * 100, 1) if total_tasks else 0,
+        },
+        "lifecycle": dict(lifecycle_row) if lifecycle_row else None,
+        "tasks": {"total": total_tasks, "by_status": task_counts},
+        "team": {**(dict(team_row) if team_row else {}),
+                 "assigned_specialist_count": int(specialist_row["count"] or 0) if specialist_row else 0},
+        "conversations": {"chat_count": int(chat_row["chat_count"] or 0), "message_count": int(chat_row["message_count"] or 0)},
+        "execution_runs": {str(row["status"]): int(row["count"]) for row in execution_rows},
+        "pending_approvals": approvals,
+        "recent_events": events,
+        "latest_task_plan": dict(plan_row) if plan_row else None,
+        "milestones": milestones if isinstance(milestones, list) else [],
+    }
+
 
 @router.patch("/projects/{project_id}")
 def update_project(project_id: str, payload: ProjectUpdate):
@@ -522,8 +808,63 @@ def update_project(project_id: str, payload: ProjectUpdate):
     return project_result
 
 
-def create_project_task_plan(project_id: str, tasks_payload: list[dict[str, Any]], dependencies_payload: list[dict[str, str]] | None = None, change_summary: str = "Initial project task breakdown") -> dict[str, Any]:
-    """Persist a task plan atomically. Missing optional model fields are normalised and existing tasks are reused."""
+_PLAN_FILE_RE = re.compile(r"[^\s/\\:*?\"<>|，。；、（）()\[\]]+\.(?:xlsx|csv|json|txt|md)\b", re.IGNORECASE)
+_QA_CAPABILITIES = {"quality_assurance", "data_validation", "quality_check", "file_validation", "excel_inspect", "final_review", "deliverable_review"}
+_QA_NAME_RE = re.compile(r"(\bqa\b|quality|质检|质量|验收|校验|审核|测试)", re.IGNORECASE)
+
+
+def _max_plan_tasks() -> int:
+    try:
+        value = int(os.getenv("LOCAL_AGENT_MAX_PLAN_TASKS", "6"))
+    except (TypeError, ValueError):
+        value = 6
+    return max(1, value)
+
+
+def _is_qa_plan_item(item: dict[str, Any]) -> bool:
+    capabilities = {str(value).strip().lower() for value in (item.get("required_capabilities") or [])}
+    if capabilities & _QA_CAPABILITIES:
+        return True
+    return bool(_QA_NAME_RE.search(f"{item.get('task_key', '')} {item.get('name', '')}"))
+
+
+def _validate_plan_shape(normalized: list[dict[str, Any]], dependency_rows: list[dict[str, Any]], skip_keys: set[str] | None = None) -> None:
+    """D1: reject plans small local models get wrong; auto-repair what is safe to repair.
+
+    Mutates dependency_rows in place to add missing QA dependencies.
+    """
+    limit = _max_plan_tasks()
+    if len(normalized) > limit:
+        raise HTTPException(400, f"任务数 {len(normalized)} 超过上限。请合并为不超过 {limit} 个任务：同一个文件由一个任务一次生成，数据生成、计算和写文件合并为一个任务，最后加一个 QA 任务。")
+    qa_keys = {item["task_key"] for item in normalized if _is_qa_plan_item(item)}
+    no_output = [
+        item["name"] for item in normalized
+        if item["task_key"] not in qa_keys and item["task_key"] not in (skip_keys or set()) and not any(_PLAN_FILE_RE.search(str(value)) for value in (item.get("deliverables") or []))
+    ]
+    if no_output:
+        raise HTTPException(400, "以下非 QA 任务的 deliverables 没有具体文件名（如 sales_report.xlsx）：" + "、".join(no_output) + "。没有文件产出的任务（如环境准备、工具检查）请删除或合并到生成文件的任务里。")
+    # A QA task with no dependency would run first and find nothing. Make it
+    # depend on every non-QA task (except any that already depend on it).
+    for qa_key in qa_keys:
+        if any(edge.get("task_key") == qa_key for edge in dependency_rows):
+            continue
+        downstream: set[str] = set()
+        frontier = [qa_key]
+        while frontier:
+            current = frontier.pop()
+            for edge in dependency_rows:
+                if edge.get("depends_on") == current and edge.get("task_key") not in downstream:
+                    downstream.add(edge.get("task_key"))
+                    frontier.append(edge.get("task_key"))
+        for item in normalized:
+            key = item["task_key"]
+            if key in qa_keys or key in downstream:
+                continue
+            dependency_rows.append({"task_key": qa_key, "depends_on": key})
+
+
+def create_project_task_plan(project_id: str, tasks_payload: list[dict[str, Any]], dependencies_payload: list[dict[str, str]] | None = None, change_summary: str = "Initial project task breakdown", replace_existing: bool = False) -> dict[str, Any]:
+    """Persist a task plan atomically; explicit full replans supersede old tasks without deleting history."""
     if not project_id:
         raise HTTPException(400, "当前 Chat 未绑定正式 Project，不能写入项目 Task 表")
     if not tasks_payload:
@@ -552,7 +893,15 @@ def create_project_task_plan(project_id: str, tasks_payload: list[dict[str, Any]
         keys.add(key)
         normalized.append(item)
 
-    dependency_rows = dependencies_payload or []
+    dependency_rows = list(dependencies_payload or [])
+    if not dependency_rows:
+        # Smaller local models often express sequencing with parent_task_key but omit
+        # the separate dependency array. Preserve the hierarchy and materialise those
+        # explicit parent links as finish-to-start dependencies for execution.
+        dependency_rows = [
+            {"task_key": item["task_key"], "depends_on": str(item.get("parent_task_key"))}
+            for item in normalized if item.get("parent_task_key")
+        ]
     for edge in dependency_rows:
         if edge.get("task_key") not in keys or edge.get("depends_on") not in keys:
             raise HTTPException(400, "任务依赖引用了不存在的 task_key")
@@ -581,8 +930,21 @@ def create_project_task_plan(project_id: str, tasks_payload: list[dict[str, Any]
     with connect() as conn:
         if not conn.execute("SELECT 1 FROM sys_projects WHERE id=?", (project_id,)).fetchone():
             raise HTTPException(404, "当前 Chat 关联的 Project 不存在")
-        existing_rows = conn.execute("SELECT id,name FROM sys_tasks WHERE project_id=?", (project_id,)).fetchall()
-        existing_by_name = {" ".join(str(row["name"]).casefold().split()): row["id"] for row in existing_rows}
+        existing_rows = conn.execute("SELECT id,name,status FROM sys_tasks WHERE project_id=?", (project_id,)).fetchall()
+        if replace_existing:
+            # Preserve all historical Task/Job/QA rows. Retire old active Tasks and
+            # their assignments; the replacement plan receives fresh Task IDs.
+            for old_task in existing_rows:
+                if old_task["status"] not in {"completed", "cancelled"}:
+                    conn.execute("UPDATE sys_tasks SET status='cancelled',updated_at=? WHERE id=?", (stamp, old_task["id"]))
+                    conn.execute("UPDATE sys_task_assignments SET unassigned_at=? WHERE task_id=? AND unassigned_at IS NULL", (stamp, old_task["id"]))
+                    _log(conn, "task.superseded_by_replan", project_id, old_task["id"], details={"change_summary": change_summary})
+            existing_by_name = {}
+        else:
+            existing_by_name = {" ".join(str(row["name"]).casefold().split()): row["id"] for row in existing_rows}
+        _validate_plan_shape(normalized, dependency_rows, skip_keys={
+            item["task_key"] for item in normalized if " ".join(item["name"].casefold().split()) in existing_by_name
+        })
 
         for item in normalized:
             key = item["task_key"]
@@ -622,20 +984,33 @@ def create_project_task_plan(project_id: str, tasks_payload: list[dict[str, Any]
                 existing_edges.add(pair)
                 new_dependency_count += 1
 
-        task_rows = [dict(row) for row in conn.execute("SELECT * FROM sys_tasks WHERE project_id=? ORDER BY created_at,id", (project_id,)).fetchall()]
+        if replace_existing:
+            placeholders = ",".join("?" for _ in created_new)
+            task_rows = [dict(row) for row in conn.execute(f"SELECT * FROM sys_tasks WHERE id IN ({placeholders}) ORDER BY created_at,id", tuple(created_new)).fetchall()]
+        else:
+            task_rows = [dict(row) for row in conn.execute("SELECT * FROM sys_tasks WHERE project_id=? ORDER BY created_at,id", (project_id,)).fetchall()]
         dep_rows = [dict(row) for row in conn.execute("SELECT d.* FROM sys_task_dependencies d JOIN sys_tasks t ON t.id=d.task_id WHERE t.project_id=?", (project_id,)).fetchall()]
         previous = conn.execute("SELECT id,version FROM sys_project_plan_versions WHERE project_id=? AND plan_type='task_plan' ORDER BY version DESC LIMIT 1", (project_id,)).fetchone()
         if not created_new and new_dependency_count == 0:
             return {"success": True, "project_id": project_id, "plan_version_id": previous["id"] if previous else None, "version": int(previous["version"]) if previous else None, "status": "unchanged", "task_count": 0, "existing_task_count": len(created), "dependency_count": 0, "tasks": [{"task_key": key, "task_id": value, "created": False} for key, value in created.items()], "message": "No new tasks were created because all requested tasks already exist. Existing project tasks were preserved."}
         version = int(previous["version"])+1 if previous else 1
         if previous:
-            conn.execute("UPDATE sys_project_plan_versions SET status='superseded' WHERE id=? AND status IN ('draft','pending_approval')", (previous["id"],))
+            conn.execute("UPDATE sys_project_plan_versions SET status='superseded' WHERE id=?", (previous["id"],))
         version_id = new_id()
         snapshot = {"project_id": project_id, "version": version, "tasks": task_rows, "dependencies": dep_rows}
-        conn.execute("INSERT INTO sys_project_plan_versions(id,project_id,version,plan_type,status,snapshot_json,change_summary,created_at) VALUES(?,?,?,'task_plan','pending_approval',?,?,?)", (version_id, project_id, version, json.dumps(snapshot, ensure_ascii=False), change_summary, stamp))
-        conn.execute("INSERT INTO sys_plan_change_logs(id,project_id,plan_version_id,change_type,reason,impacted_task_ids_json,approval_status,created_at) VALUES(?,?,?,'task_plan_updated',?,?,?,?)", (new_id(), project_id, version_id, change_summary, json.dumps(created_new), "pending", stamp))
-        _log(conn, "task_plan.created", project_id, details={"version": version, "task_count": len(created_new), "existing_task_count": len(created)-len(created_new), "dependency_count": new_dependency_count})
-    return {"success": True, "project_id": project_id, "plan_version_id": version_id, "version": version, "status": "pending_approval", "task_count": len(created_new), "existing_task_count": len(created)-len(created_new), "dependency_count": new_dependency_count, "tasks": [{"task_key": key, "task_id": task_id, "created": task_id in created_new} for key, task_id in created.items()], "message": f"Persisted {len(created_new)} new tasks and {new_dependency_count} new dependencies. Existing tasks were reused and preserved. The Task Plan is pending Product Owner approval."}
+        lifecycle = conn.execute("SELECT lifecycle_status FROM sys_project_lifecycle WHERE project_id=?", (project_id,)).fetchone()
+        execution_authorized = bool(lifecycle and lifecycle["lifecycle_status"] in {"execution_authorized", "in_progress"})
+        # The execution-start instruction covers the initial executable Task Plan only.
+        # Later rolling-plan revisions remain pending for explicit change governance.
+        auto_approve_initial_plan = execution_authorized and (previous is None or replace_existing)
+        plan_status = "approved" if auto_approve_initial_plan else "pending_approval"
+        approval_status = "approved" if auto_approve_initial_plan else "pending"
+        conn.execute("INSERT INTO sys_project_plan_versions(id,project_id,version,plan_type,status,snapshot_json,change_summary,created_at,approved_at) VALUES(?,?,?,'task_plan',?,?,?,?,?)", (version_id, project_id, version, plan_status, json.dumps(snapshot, ensure_ascii=False), change_summary, stamp, stamp if auto_approve_initial_plan else None))
+        conn.execute("INSERT INTO sys_plan_change_logs(id,project_id,plan_version_id,change_type,reason,impacted_task_ids_json,approval_status,created_at) VALUES(?,?,?,'task_plan_updated',?,?,?,?)", (new_id(), project_id, version_id, change_summary, json.dumps(created_new), approval_status, stamp))
+        _log(conn, "task_plan.created", project_id, details={"version": version, "task_count": len(created_new), "existing_task_count": len(created)-len(created_new), "dependency_count": new_dependency_count, "status": plan_status, "authorization_basis": "explicit_execution_start_or_full_replan" if auto_approve_initial_plan else None, "replaced_existing_tasks": bool(replace_existing), "new_task_ids": created_new})
+    message = f"Persisted {len(created_new)} new tasks and {new_dependency_count} new dependencies. " + ("Previous tasks were retired with their execution history preserved." if replace_existing else "Existing tasks were reused and preserved.")
+    message += " The initial Task Plan was accepted under the previously recorded Project Execution authorization." if auto_approve_initial_plan else " The Task Plan is pending Product Owner approval."
+    return {"success": True, "project_id": project_id, "plan_version_id": version_id, "version": version, "status": plan_status, "task_count": len(created_new), "existing_task_count": len(created)-len(created_new), "dependency_count": new_dependency_count, "tasks": [{"task_key": key, "task_id": task_id, "created": task_id in created_new} for key, task_id in created.items()], "message": message}
 
 @router.get("/projects/{project_id}/tasks")
 def list_project_tasks(project_id: str):
@@ -651,7 +1026,7 @@ def create_task(payload: TaskCreate):
     with connect() as conn:
         if not conn.execute("SELECT 1 FROM sys_projects WHERE id=?", (payload.project_id,)).fetchone(): raise HTTPException(404, "所属项目不存在")
         if payload.parent_task_id and not conn.execute("SELECT 1 FROM sys_tasks WHERE id=? AND project_id=?", (payload.parent_task_id,payload.project_id)).fetchone(): raise HTTPException(400, "父任务必须属于同一个项目")
-        conn.execute("INSERT INTO sys_tasks(id,project_id,parent_task_id,name,description,priority,planned_start,planned_due,estimated_duration_minutes,completion_criteria,deliverables_json,required_capabilities_json,required_tools_json,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", (task_id,payload.project_id,payload.parent_task_id,payload.name.strip(),payload.description,payload.priority,payload.planned_start,payload.planned_due,payload.estimated_duration_minutes,payload.completion_criteria,json.dumps(payload.deliverables,ensure_ascii=False),json.dumps(payload.required_capabilities,ensure_ascii=False),json.dumps(payload.required_tools,ensure_ascii=False),stamp,stamp))
+        conn.execute("INSERT INTO sys_tasks(id,project_id,parent_task_id,name,description,priority,planned_start,planned_due,estimated_duration_minutes,completion_criteria,deliverables_json,required_capabilities_json,required_tools_json,qa_required,qa_status,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", (task_id,payload.project_id,payload.parent_task_id,payload.name.strip(),payload.description,payload.priority,payload.planned_start,payload.planned_due,payload.estimated_duration_minutes,payload.completion_criteria,json.dumps(payload.deliverables,ensure_ascii=False),json.dumps(payload.required_capabilities,ensure_ascii=False),json.dumps(payload.required_tools,ensure_ascii=False),1 if payload.qa_required else 0,"not_tested" if payload.qa_required else "not_required",stamp,stamp))
         _log(conn, "task.created", payload.project_id, task_id, details={"name": payload.name})
         row = conn.execute("SELECT * FROM sys_tasks WHERE id=?", (task_id,)).fetchone()
     return dict(row)
@@ -664,7 +1039,61 @@ def get_task(task_id: str):
         result = dict(row)
         result["assignments"] = [dict(x) for x in conn.execute("SELECT ta.*,a.name AS agent_name,a.role AS agent_role FROM sys_task_assignments ta JOIN sys_agents a ON a.id=ta.agent_id WHERE ta.task_id=? AND ta.unassigned_at IS NULL", (task_id,)).fetchall()]
         result["dependencies"] = [dict(x) for x in conn.execute("SELECT d.*,t.name AS depends_on_name FROM sys_task_dependencies d JOIN sys_tasks t ON t.id=d.depends_on_task_id WHERE d.task_id=?", (task_id,)).fetchall()]
+        result["qa_reviews"] = [dict(x) for x in conn.execute("SELECT q.*,a.name AS reviewer_name,a.role AS reviewer_role FROM sys_task_quality_reviews q LEFT JOIN sys_agents a ON a.id=q.reviewer_agent_id WHERE q.task_id=? ORDER BY q.created_at DESC", (task_id,)).fetchall()]
     return result
+
+@router.post("/projects/{project_id}/qa-review")
+def create_project_quality_review(project_id: str, payload: ProjectQualityReviewPayload):
+    stamp = now_iso()
+    with connect() as conn:
+        project = conn.execute("SELECT id FROM sys_projects WHERE id=?", (project_id,)).fetchone()
+        if not project:
+            raise HTTPException(404, "Project not found")
+        reviewer = conn.execute("SELECT id,role,status FROM sys_agents WHERE id=?", (payload.reviewer_agent_id,)).fetchone()
+        if not reviewer or reviewer["status"] == "disabled" or "qa" not in str(reviewer["role"]).lower():
+            raise HTTPException(400, "Reviewer must be an enabled QA Agent.")
+        if payload.test_level == "delivery" and payload.decision == "pass":
+            outstanding = conn.execute("SELECT COUNT(*) FROM sys_tasks WHERE project_id=? AND status!='cancelled' AND (status!='completed' OR (qa_required=1 AND qa_status!='passed'))", (project_id,)).fetchone()[0]
+            if outstanding:
+                raise HTTPException(409, "Final delivery QA cannot pass while required project Tasks remain incomplete or unverified.")
+        review_id = new_id()
+        status = {"pass": "passed", "fail": "failed", "blocked": "blocked"}[payload.decision]
+        conn.execute("INSERT INTO sys_task_quality_reviews(id,project_id,task_id,reviewer_agent_id,test_level,status,summary,findings_json,evidence_json,created_at) VALUES(?,?,NULL,?,?,?,?,?,?,?)", (review_id, project_id, payload.reviewer_agent_id, payload.test_level, status, payload.summary, json.dumps(payload.findings, ensure_ascii=False), json.dumps(payload.evidence, ensure_ascii=False), stamp))
+        _log(conn, "project.qa_review_recorded", project_id, details={"review_id": review_id, "test_level": payload.test_level, "status": status, "reviewer_agent_id": payload.reviewer_agent_id})
+        return {"review_id": review_id, "project_id": project_id, "test_level": payload.test_level, "status": status}
+
+
+@router.post("/tasks/{task_id}/qa-review")
+def create_task_quality_review(task_id: str, payload: TaskQualityReviewPayload):
+    stamp = now_iso()
+    with connect() as conn:
+        task = conn.execute("SELECT * FROM sys_tasks WHERE id=?", (task_id,)).fetchone()
+        if not task:
+            raise HTTPException(404, "Task not found")
+        if task["status"] != "under_review":
+            raise HTTPException(409, "Task-level QA can only review a Task that is under review.")
+        if not task["qa_required"]:
+            raise HTTPException(409, "Task-level QA is not required for this Task.")
+        latest = conn.execute("SELECT e.id AS execution_id,e.execution_status,j.id AS execution_job_id,j.status AS job_status FROM sys_task_executions e LEFT JOIN sys_task_execution_jobs j ON j.id=e.execution_job_id WHERE e.task_id=? ORDER BY e.started_at DESC LIMIT 1", (task_id,)).fetchone()
+        if not latest or latest["job_status"] != "succeeded" or latest["execution_status"] != "succeeded":
+            raise HTTPException(409, "QA cannot pass a Task unless both its latest Execution record and Execution Job succeeded.")
+        reviewer_id = payload.reviewer_agent_id
+        reviewer = conn.execute("SELECT id,role,status FROM sys_agents WHERE id=?", (reviewer_id,)).fetchone()
+        if not reviewer or reviewer["status"] == "disabled" or "qa" not in str(reviewer["role"]).lower():
+            raise HTTPException(400, "Reviewer must be an enabled QA Agent.")
+        review_status = {"pass": "passed", "fail": "failed", "blocked": "blocked"}[payload.decision]
+        review_id = new_id()
+        conn.execute("INSERT INTO sys_task_quality_reviews(id,project_id,task_id,execution_id,execution_job_id,reviewer_agent_id,test_level,status,summary,findings_json,evidence_json,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)", (review_id, task["project_id"], task_id, latest["execution_id"], latest["execution_job_id"], reviewer_id, payload.test_level, review_status, payload.summary, json.dumps(payload.findings, ensure_ascii=False), json.dumps(payload.evidence, ensure_ascii=False), stamp))
+        if payload.decision == "pass":
+            conn.execute("UPDATE sys_tasks SET qa_status='passed',status='completed',actual_completion=?,updated_at=? WHERE id=?", (stamp, stamp, task_id))
+            conn.execute("UPDATE sys_task_execution_results SET review_status='accepted',review_comment=?,reviewed_at=? WHERE execution_id=? AND review_status='pending'", ("Accepted after Task-level QA passed.", stamp, latest["execution_id"]))
+        elif payload.decision == "fail":
+            conn.execute("UPDATE sys_tasks SET qa_status='failed',status='rework_required',updated_at=? WHERE id=?", (stamp, task_id))
+        else:
+            conn.execute("UPDATE sys_tasks SET qa_status='in_progress',status='under_review',updated_at=? WHERE id=?", (stamp, task_id))
+        _log(conn, "task.qa_review_recorded", task["project_id"], task_id, details={"review_id": review_id, "test_level": payload.test_level, "status": review_status, "reviewer_agent_id": reviewer_id})
+        return {"review_id": review_id, "task_id": task_id, "qa_status": "passed" if payload.decision == "pass" else "failed" if payload.decision == "fail" else "in_progress", "task_status": "completed" if payload.decision == "pass" else "rework_required" if payload.decision == "fail" else "under_review"}
+
 
 @router.patch("/tasks/{task_id}")
 def update_task(task_id: str, payload: TaskUpdate):
@@ -701,6 +1130,11 @@ def update_task(task_id: str, payload: TaskUpdate):
         if values.get("status") == "completed":
             if not current["completion_criteria"] and not values.get("completion_criteria"):
                 raise HTTPException(409, "完成任务前必须设置 completion_criteria")
+            if current["qa_required"] and current["qa_status"] != "passed":
+                raise HTTPException(409, "Task cannot be completed before its required QA review passes.")
+            latest_job = conn.execute("SELECT j.status AS job_status,e.execution_status FROM sys_task_execution_jobs j LEFT JOIN sys_task_executions e ON e.execution_job_id=j.id WHERE j.task_id=? ORDER BY j.created_at DESC LIMIT 1", (task_id,)).fetchone()
+            if latest_job and (latest_job["job_status"] != "succeeded" or latest_job["execution_status"] != "succeeded"):
+                raise HTTPException(409, f"Task cannot be completed because its latest execution is {latest_job['execution_status']} / {latest_job['job_status']}.")
             values["actual_completion"] = now_iso()
         for field in ("deliverables", "required_capabilities", "required_tools"):
             if field in values:
@@ -930,10 +1364,47 @@ def create_or_update_project_team(project_id: str, payload: TeamCreate):
 @router.get("/projects/{project_id}/team")
 def get_project_team(project_id: str):
     with connect() as conn:
+        if not conn.execute("SELECT 1 FROM sys_projects WHERE id=?", (project_id,)).fetchone():
+            raise HTTPException(404, "项目不存在")
         team = conn.execute("SELECT * FROM sys_teams WHERE project_id=?", (project_id,)).fetchone()
-        if not team: return {"team": None, "members": []}
-        members = conn.execute("SELECT tm.*,a.name AS agent_name,a.role AS agent_role,a.status AS agent_status FROM sys_team_members tm JOIN sys_agents a ON a.id=tm.agent_id WHERE tm.team_id=? ORDER BY tm.joined_at", (team["id"],)).fetchall()
-    return {"team": dict(team), "members": [dict(row) for row in members]}
+        members = conn.execute("SELECT tm.*,a.name AS agent_name,a.role AS agent_role,a.status AS agent_status FROM sys_team_members tm JOIN sys_agents a ON a.id=tm.agent_id WHERE tm.team_id=? ORDER BY tm.joined_at", (team["id"],)).fetchall() if team else []
+        assigned = conn.execute("""
+            SELECT a.id AS agent_id,a.name AS agent_name,a.role AS agent_role,a.status AS agent_status,
+                   COUNT(DISTINCT t.id) AS assigned_task_count,
+                   GROUP_CONCAT(t.name, ' · ') AS assigned_task_names
+            FROM sys_task_assignments x
+            JOIN sys_tasks t ON t.id=x.task_id
+            JOIN sys_agents a ON a.id=x.agent_id
+            WHERE t.project_id=? AND x.assignment_type='primary' AND x.unassigned_at IS NULL
+              AND t.status NOT IN ('cancelled')
+            GROUP BY a.id,a.name,a.role,a.status ORDER BY a.name
+        """, (project_id,)).fetchall()
+        db_status = {str(row["role"]): str(row["status"]) for row in conn.execute("SELECT role,status FROM sys_agents")}
+    # Available Specialists come from the actual runtime registry, not from task
+    # assignment rows. This keeps the Project Team visible before the first task
+    # assignment and makes capability/tool configuration inspectable.
+    runtime_agents = [item for item in AgentRegistry().list_agents() if item.get("enabled") and item.get("model")]
+    assigned_by_role = {str(item["agent_role"]): dict(item) for item in assigned}
+    available = []
+    for agent in runtime_agents:
+        role = str(agent.get("agent_id") or "")
+        assigned_item = assigned_by_role.get(role, {})
+        available.append({
+            "agent_id": role,
+            "agent_name": agent.get("display_name") or role,
+            "agent_role": role,
+            "agent_status": assigned_item.get("agent_status") or db_status.get(role, "available"),
+            "enabled": True,
+            "model": agent.get("model"),
+            "capabilities": agent.get("capabilities") or [],
+            "effective_tools": agent.get("effective_tools") or [],
+            "allowed_task_types": agent.get("allowed_task_types") or [],
+            "assigned_task_count": assigned_item.get("assigned_task_count", 0),
+            "assigned_task_names": assigned_item.get("assigned_task_names"),
+        })
+    return {"team": dict(team) if team else None, "members": [dict(row) for row in members],
+            "available_specialists": available,
+            "assigned_specialists": [dict(row) for row in assigned]}
 
 
 @router.post("/projects/{project_id}/team/members", status_code=201)

@@ -1,0 +1,150 @@
+{
+  "status": "passed",
+  "execution_mode": "deterministic_local_tool_chain",
+  "model_inference_performed": false,
+  "project_id": "sample-project-2026",
+  "agents": {
+    "data_analyst": {
+      "capabilities": [
+        "data_analysis",
+        "data_cleaning",
+        "data_export"
+      ],
+      "tools": [
+        "sqlite_query",
+        "workspace_list",
+        "workspace_read",
+        "workspace_find_latest_csv",
+        "workspace_inspect_csv",
+        "workspace_write",
+        "workspace_create_directory",
+        "workspace_move",
+        "workspace_rename",
+        "workspace_copy"
+      ]
+    },
+    "excel_specialist": {
+      "capabilities": [
+        "excel_processing"
+      ],
+      "tools": [
+        "sqlite_query",
+        "workspace_list",
+        "workspace_read",
+        "workspace_find_latest_csv",
+        "workspace_inspect_csv",
+        "excel_create_workbook",
+        "excel_inspect_workbook"
+      ]
+    },
+    "qa_agent": {
+      "capabilities": [
+        "quality_assurance"
+      ],
+      "tools": [
+        "sqlite_query",
+        "workspace_list",
+        "workspace_read",
+        "workspace_find_latest_csv",
+        "workspace_inspect_csv",
+        "excel_inspect_workbook"
+      ]
+    }
+  },
+  "csv": {
+    "path": "workspaces/sample-project-2026/artifacts/sales_data.csv",
+    "rows": 20,
+    "columns": [
+      "date",
+      "region",
+      "category",
+      "revenue"
+    ]
+  },
+  "xlsx": {
+    "path": "workspaces/sample-project-2026/artifacts/sales_analysis.xlsx",
+    "bytes": 6332,
+    "sheets": [
+      {
+        "name": "Raw Data",
+        "max_row": 21,
+        "max_column": 4,
+        "formula_count": 0,
+        "sample_rows": [
+          [
+            "date",
+            "region",
+            "category",
+            "revenue"
+          ],
+          [
+            "2026-01-03",
+            "North",
+            "Office Supplies",
+            120
+          ],
+          [
+            "2026-01-05",
+            "South",
+            "Cleaning",
+            85.5
+          ],
+          [
+            "2026-01-08",
+            "East",
+            "Office Supplies",
+            210
+          ],
+          [
+            "2026-01-11",
+            "West",
+            "IT Accessories",
+            64.99
+          ],
+          [
+            "2026-01-14",
+            "North",
+            "Cleaning",
+            99
+          ]
+        ]
+      },
+      {
+        "name": "Category Summary",
+        "max_row": 4,
+        "max_column": 2,
+        "formula_count": 0,
+        "sample_rows": [
+          [
+            "category",
+            "total_revenue"
+          ],
+          [
+            "Cleaning",
+            807
+          ],
+          [
+            "IT Accessories",
+            299.99
+          ],
+          [
+            "Office Supplies",
+            1415
+          ]
+        ]
+      }
+    ]
+  },
+  "qa": {
+    "status": "passed",
+    "checks": [
+      "CSV schema",
+      "20 source rows",
+      "numeric non-negative revenue",
+      "worksheet names",
+      "raw row count",
+      "summary row count",
+      "category totals"
+    ]
+  }
+}

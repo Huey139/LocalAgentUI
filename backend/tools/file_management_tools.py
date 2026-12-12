@@ -2,22 +2,40 @@ from __future__ import annotations
 
 import shutil
 import os
+import csv
 import tempfile
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
 
 class WorkspaceFileManager:
     """Safe file operations confined to the configured AgentWorkspace root."""
-    def __init__(self, root: Path, state_dir: Path, blocked_names: set[str] | None = None) -> None:
+    def __init__(self, root: Path, state_dir: Path, blocked_names: set[str] | None = None,
+                 root_aliases: tuple[str, ...] = ()) -> None:
         self.root = root.resolve()
         self.state_dir = state_dir.resolve()
         self.blocked_names = blocked_names or {".git", ".venv", "venv", "node_modules", "__pycache__"}
+        # Prefixes that name the root itself (e.g. "artifacts" or
+        # "workspaces/<pid>/artifacts" when the root IS that folder). Models
+        # copy these from other tool outputs; strip them instead of failing.
+        self.root_aliases = tuple(sorted({a.strip("/") for a in root_aliases if a and a.strip("/")}, key=len, reverse=True))
+
+    def _strip_root_alias(self, relative: str) -> str:
+        text = relative.strip().replace("\\", "/")
+        while text.startswith("./"):
+            text = text[2:]
+        for alias in self.root_aliases:
+            if text == alias or text == alias + "/":
+                return "."
+            if text.startswith(alias + "/"):
+                return text[len(alias) + 1:] or "."
+        return text
 
     def resolve(self, relative: str, *, allow_root: bool = False) -> Path:
         if not isinstance(relative, str) or not relative.strip():
             raise ValueError("A workspace-relative path is required.")
+        relative = self._strip_root_alias(relative)
         raw = Path(relative)
         if raw.is_absolute():
             raise ValueError("Absolute paths are not allowed.")
@@ -45,6 +63,7 @@ class WorkspaceFileManager:
         return target
 
     def list(self, directory: str = ".") -> dict[str, Any]:
+        directory = self._strip_root_alias(directory or ".") if directory else "."
         folder = self.root if directory in {"", "."} else self.resolve(directory, allow_root=True)
         if not folder.is_dir():
             raise ValueError("Directory does not exist.")
@@ -58,6 +77,92 @@ class WorkspaceFileManager:
             if len(items) >= 300:
                 break
         return {"directory": directory or ".", "items": items}
+
+    def find_latest_csv(self, directory: str = "workspaces") -> dict[str, Any]:
+        """Find the newest CSV under a workspace subtree without model-led directory probing."""
+        base = self.resolve(directory, allow_root=True)
+        if not base.exists() or not base.is_dir():
+            return {"search_root": directory, "found": False, "candidate_count": 0, "reason": "workspace_directory_not_found"}
+        candidates: list[Path] = []
+        for current, dirnames, filenames in os.walk(base, followlinks=False):
+            current_path = Path(current)
+            safe_dirs = []
+            for name in dirnames:
+                child = current_path / name
+                if name.startswith(".") or name in self.blocked_names or child.is_symlink():
+                    continue
+                safe_dirs.append(name)
+            dirnames[:] = safe_dirs
+            for name in filenames:
+                if name.startswith(".") or Path(name).suffix.lower() != ".csv":
+                    continue
+                candidate = current_path / name
+                if candidate.is_symlink():
+                    continue
+                try:
+                    self.resolve(candidate.relative_to(self.root).as_posix())
+                except (ValueError, PermissionError):
+                    continue
+                candidates.append(candidate)
+        candidates.sort(key=lambda item: (item.stat().st_mtime_ns, item.name.casefold()), reverse=True)
+        if not candidates:
+            return {"search_root": directory, "found": False, "candidate_count": 0, "reason": "no_csv_files_found"}
+        latest = candidates[0]
+        stat = latest.stat()
+        return {
+            "search_root": directory, "found": True, "candidate_count": len(candidates),
+            "path": latest.relative_to(self.root).as_posix(), "name": latest.name,
+            "size_bytes": stat.st_size,
+            "modified_at": datetime.fromtimestamp(stat.st_mtime, tz=timezone.utc).isoformat(),
+            "selection_rule": "latest filesystem modification time within the authorised workspace subtree",
+            "other_recent_candidates": [
+                {"path": item.relative_to(self.root).as_posix(), "modified_at": datetime.fromtimestamp(item.stat().st_mtime, tz=timezone.utc).isoformat(), "size_bytes": item.stat().st_size}
+                for item in candidates[1:6]
+            ],
+        }
+
+    def inspect_csv(self, path: str, sample_rows: int = 8) -> dict[str, Any]:
+        """Return bounded CSV schema and sample evidence; never load the full file into the prompt."""
+        target = self.resolve(path)
+        if not target.is_file() or target.suffix.lower() != ".csv":
+            raise ValueError("The requested path must be an existing CSV file inside the authorised workspace.")
+        if target.stat().st_size > 250_000_000:
+            raise ValueError("CSV exceeds the 250 MB inspection limit.")
+        content = None
+        encoding_used = None
+        for encoding in ("utf-8-sig", "utf-8", "cp1252"):
+            try:
+                with target.open("r", encoding=encoding, newline="") as handle:
+                    sample = handle.read(65536)
+                encoding_used = encoding
+                content = sample
+                break
+            except UnicodeDecodeError:
+                continue
+        if content is None:
+            raise ValueError("CSV encoding is not supported (tried UTF-8 and Windows-1252).")
+        try:
+            dialect = csv.Sniffer().sniff(content[:8192], delimiters=",\t;|")
+        except csv.Error:
+            dialect = csv.excel
+        with target.open("r", encoding=encoding_used, newline="") as handle:
+            reader = csv.reader(handle, dialect)
+            headers = next(reader, [])
+            rows = []
+            for row in reader:
+                rows.append(row[:len(headers)])
+                if len(rows) >= max(1, min(int(sample_rows), 20)):
+                    break
+        stat = target.stat()
+        return {
+            "path": path, "size_bytes": stat.st_size,
+            "modified_at": datetime.fromtimestamp(stat.st_mtime, tz=timezone.utc).isoformat(),
+            "encoding": encoding_used, "delimiter": dialect.delimiter,
+            "column_count": len(headers), "columns": headers,
+            "sample_rows": rows, "sample_row_count": len(rows),
+            "row_count": None,
+            "note": "Only a bounded sample was read; total row count and full data quality require a data-processing pass.",
+        }
 
     def read(self, path: str) -> dict[str, Any]:
         target = self.resolve(path)
@@ -158,6 +263,8 @@ def register_file_tools(manager: Any, file_manager: WorkspaceFileManager, *, all
     if allow_read:
         manager.register("workspace_list", "List files and directories within the user-authorised workspace. Hidden, secret and internal state paths are excluded.", {"type":"object","properties":{"directory":{"type":"string"}},"required":["directory"],"additionalProperties":False}, lambda a: file_manager.list(a["directory"]))
         manager.register("workspace_read", "Read a UTF-8 text or source file within the user-authorised workspace.", {"type":"object","properties":{"path":{"type":"string"}},"required":["path"],"additionalProperties":False}, lambda a: file_manager.read(a["path"]))
+        manager.register("workspace_find_latest_csv", "Deterministically find the most recently modified CSV under the authorised workspaces/ directory. Use this first for requests to analyse or forecast from the latest workspace CSV; do not search the SQLite database for CSV data.", {"type":"object","properties":{"directory":{"type":"string","default":"workspaces","description":"Workspace subtree to search; defaults to workspaces."}},"required":[],"additionalProperties":False}, lambda a: file_manager.find_latest_csv(a.get("directory") or "workspaces"))
+        manager.register("workspace_inspect_csv", "Inspect a CSV inside the authorised workspace and return its headers plus a bounded sample. Use after workspace_find_latest_csv; this is file evidence, not SQLite data.", {"type":"object","properties":{"path":{"type":"string"},"sample_rows":{"type":"integer","minimum":1,"maximum":20}},"required":["path"],"additionalProperties":False}, lambda a: file_manager.inspect_csv(a["path"], a.get("sample_rows", 8)))
     if allow_write:
         manager.register("workspace_write", "Create or overwrite a supported text/source file inside the authorised workspace. Existing files are backed up before replacement.", {"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"},"overwrite":{"type":"boolean"}},"required":["path","content"],"additionalProperties":False}, lambda a: file_manager.write(a["path"], a["content"], overwrite=bool(a.get("overwrite", False))))
         manager.register("workspace_create_directory", "Create one directory inside the authorised workspace. Parent directory must already exist.", {"type":"object","properties":{"path":{"type":"string"}},"required":["path"],"additionalProperties":False}, lambda a: file_manager.create_directory(a["path"]))

@@ -1,4 +1,4 @@
-# LocalAgentUI Architecture Overview (V2.8.8)
+# LocalAgentUI Architecture Overview (V2.14.2.0)
 
 This document combines the current V2.8.8 responsibility model with the implemented code boundaries. Diagrams show logical relationships; they do not imply that every box is a separate service or that every planned workflow is complete.
 
@@ -82,7 +82,7 @@ The Main Agent is the coordinator and supervisor. It can answer directly, use pe
 
 Specialist Agents execute assigned work using the tools and permissions made available to their runtime. The backend enforces effective permissions; a role prompt or P0.5 environment fact does not grant additional access.
 
-The global Specialist execution limit in V2.8.7/V2.8.8 is one concurrent dispatch across Dispatcher instances **within the running backend process**. This is an in-process serialization lock, not a durable queue. It does not persist queued work or guarantee restart-safe recovery.
+Specialist execution is currently serial. Project execution is queued by a persisted workflow and dispatched by a background worker; the current dispatch lock is still process-local. Durable Task Execution Jobs, Context IDs, transcripts and checkpoints are stored per Task attempt. Cross-process leases and parallel workers are not yet implemented.
 
 ## 4. Project initiation and governance
 
@@ -145,6 +145,27 @@ flowchart TB
 ```
 
 Implementation is distributed across `prompt_manager.py`, `runtime_environment.py`, `context_manager.py`, `conversation_manager.py` and `main.py`. See [Prompt Architecture](PROMPT_ARCHITECTURE.md) and [Conversation History, Context and Memory](../CONVERSATION_MEMORY.md).
+
+
+## 7. Main Agent-Centric Orchestration and isolated Task execution (V2.14.2.0)
+
+The Main Agent is the only project-level business decision and orchestration authority. It interprets the current user instruction, reads authoritative Project state, formulates structured Tool arguments, reviews returned facts and determines the next operation. Backend APIs and Tools perform bounded persistence/operations; they do not independently interpret the user's raw request or compose the user-facing answer.
+
+The Project Orchestration Context is separate from Specialist Task contexts. It contains bounded project-level state (plan version, task/dependency/assignment status, decisions and progress summaries). It does not need to absorb every Specialist transcript.
+
+Each formal Task attempt creates its own durable Execution Job and Context ID:
+
+- `sys_task_execution_jobs` — lifecycle, assigned Agent, attempt, execution mode and artifact references.
+- `sys_task_execution_contexts` — Task-only context payload and version.
+- `sys_task_execution_messages` — the isolated system/user/assistant/tool transcript for that Job.
+- `sys_task_execution_checkpoints` — result and interruption checkpoints.
+- `sys_project_orchestration_contexts` — Main Agent's separate Project-level orchestration snapshot.
+
+A Specialist Task does not receive the Project Chat transcript or another Task's transcript. Its prompt contains its own Task instruction, role/system rules, the shared read-only Project Prompt, its task-specific resource bindings and artifacts explicitly handed off by completed prerequisite Tasks. The scheduler currently runs one Task at a time; Task contexts are independent so dependency-independent jobs can be scheduled in parallel in a future release without changing the isolation model.
+
+Task-to-Task handoff is explicit: dependency edges determine which prerequisite outputs are eligible, and registered artifacts in validated/approved/delivered states are recorded in the downstream Job's `input_artifacts_json`. Outputs registered against a Task are recorded in its `output_artifacts_json`.
+
+**Current limitations:** the current worker is serial and process-local; an interrupted in-flight model request is checkpointed and marked interrupted, but exact continuation of the same Ollama request is not implemented. A retry creates a new Task Context version and preserves the prior attempt transcript for audit/replanning. Distributed workers and parallel scheduling are future work.
 
 ## 6. Capability, Tool and Permission model
 

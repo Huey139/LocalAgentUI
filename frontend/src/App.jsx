@@ -1,7 +1,21 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 
 const API = "http://127.0.0.1:8000/api";
-const DEFAULT_CATEGORIES = ["Project", "工作", "学习", "灵感"];
+const DEFAULT_CATEGORIES = ["Project", "Chat"];
+const DEFAULT_CHAT_CATEGORY = "Chat";
+const LAST_CHAT_KEY = "localAgent.lastChatId";
+
+function readLastChatId() {
+  try { return window.localStorage.getItem(LAST_CHAT_KEY); } catch { return null; }
+}
+function rememberLastChatId(chatId) {
+  try { if (chatId) window.localStorage.setItem(LAST_CHAT_KEY, chatId); } catch { /* storage unavailable */ }
+}
+// The chat with the most recent message (falls back to updated_at).
+function mostRecentChat(chats) {
+  const stamp = (chat) => (chat.messages || []).reduce((latest, item) => (item.created_at && item.created_at > latest ? item.created_at : latest), chat.updated_at || "");
+  return [...chats].sort((a, b) => stamp(b).localeCompare(stamp(a)))[0] || null;
+}
 
 async function request(path, options = {}) {
   let response;
@@ -171,13 +185,66 @@ function displayProposalValue(value) {
   return String(value);
 }
 
+function InitiationPackageCard({ confirmation, actions, busy, onAction }) {
+  const action = actions.find((item) => ["initiation.validate", "initiation.submit", "initiation.approve"].includes(item.type));
+  const packageData = confirmation || {};
+  const scope = packageData.scope || {};
+  const readiness = packageData.readiness || {};
+  const plan = packageData.project_plan || {};
+  const resources = packageData.resource_analysis || {};
+  const team = packageData.team_plan || {};
+  const listCount = (value) => Array.isArray(value) ? value.length : 0;
+  const actionLabel = action?.type === "initiation.validate" ? "验证立项方案完整性" : action?.type === "initiation.approve" ? "确认完整方案并正式立项" : "提交完整立项方案，进入一次性审批";
+  return (
+    <section className="initiation-package-card" aria-label="Project Initiation Package">
+      <header className="initiation-package-header">
+        <div><span className="proposal-confirmation-kicker">{packageData.status === "pending_approval" ? "PRODUCT OWNER REVIEW" : packageData.status === "ready_for_approval" ? "READY FOR SUBMISSION" : "INITIATION PACKAGE DRAFT"}</span><h3>项目立项方案</h3></div>
+        <span className={`initiation-package-status ${packageData.status === "pending_approval" ? "pending" : packageData.status === "ready_for_approval" ? "ready" : "draft"}`}>{packageData.status || "draft"}</span>
+      </header>
+      <h4>{packageData.title || packageData.summary || "Project Initiation Package"}</h4>
+      <div className="proposal-confirmation-meta"><span>Proposal ID: {packageData.proposal_id}</span><span>Package: V{packageData.package_version || "—"}</span></div>
+      {packageData.objective && <div className="initiation-package-summary">{packageData.objective}</div>}
+      <div className="initiation-package-grid">
+        {[ ["Business Scope", scope.business], ["Data Scope", scope.data], ["Technical Scope", scope.technical] ].map(([label, value]) => (
+          <div className="initiation-package-tile" key={label}><strong>{label}</strong><span>{value ? "已纳入立项包" : "缺少内容"}</span></div>
+        ))}
+      </div>
+      <div className="initiation-package-detail"><strong>Business Scope</strong><div>{displayProposalValue(scope.business)}</div></div>
+      <div className="initiation-package-detail"><strong>Data Scope</strong><div>{displayProposalValue(scope.data)}</div></div>
+      <div className="initiation-package-detail"><strong>Technical Scope</strong><div>{displayProposalValue(scope.technical)}</div></div>
+      <div className="initiation-package-detail"><strong>Readiness Evidence</strong><div>{displayProposalValue(readiness.items || [])}</div></div>
+      <div className="initiation-package-detail"><strong>Project Plan</strong><div>{displayProposalValue(plan)}</div></div>
+      <div className="initiation-package-detail"><strong>Resource Analysis & Proposed Team</strong><div>{displayProposalValue({ resource_analysis: resources, team_plan: team })}</div></div>
+      <div className="initiation-package-detail"><strong>Deliverables & Risks</strong><div>{displayProposalValue({ deliverables: packageData.deliverables || [], risks: packageData.risks || [] })}</div></div>
+      <div className="initiation-package-metrics">
+        <div><strong>Readiness</strong><span>{readiness.status || "unknown"}</span></div>
+        <div><strong>Tasks</strong><span>{listCount(plan.tasks)}</span></div>
+        <div><strong>Milestones</strong><span>{listCount(plan.milestones)}</span></div>
+        <div><strong>Proposed Agents</strong><span>{listCount(team.members || resources.required_agents)}</span></div>
+        <div><strong>Deliverables</strong><span>{listCount(packageData.deliverables)}</span></div>
+        <div><strong>Risks</strong><span>{listCount(packageData.risks)}</span></div>
+      </div>
+      {Array.isArray(readiness.blocking_items) && readiness.blocking_items.length > 0 && <div className="initiation-package-blockers"><strong>Readiness Blockers</strong><ul>{readiness.blocking_items.map((item, index) => <li key={index}>{typeof item === "string" ? item : JSON.stringify(item)}</li>)}</ul></div>}
+      {packageData.validation?.valid === false && Array.isArray(packageData.validation.errors) && <div className="initiation-package-blockers"><strong>Backend Validation Issues</strong><ul>{packageData.validation.errors.map((item, index) => <li key={index}>{item}</li>)}</ul></div>}
+      {Array.isArray(packageData.acceptance_criteria) && packageData.acceptance_criteria.length > 0 && <div className="initiation-package-detail"><strong>验收标准</strong><ul>{packageData.acceptance_criteria.map((item, index) => <li key={index}>{typeof item === "string" ? item : JSON.stringify(item)}</li>)}</ul></div>}
+      <footer className="proposal-confirmation-footer">
+        <p>{action?.type === "initiation.approve" ? "这是完整立项方案的一次性审批。批准后创建正式 Project 和不可变 Baseline；不会自动授权开始执行。" : packageData.status === "pending_approval" ? "完整立项方案已提交，等待 Product Owner 对当前版本作出一次性决策。" : packageData.status === "ready_for_approval" ? "后端已验证该版本。仍需提交审批并由 Product Owner 作出决定；此状态不代表已批准。" : packageData.status === "changes_requested" ? "该版本已被要求修改。请在聊天框告诉 Main Agent 需要调整的内容，Main Agent 会保留旧版本并生成新的 Package Version。" : "这是立项方案草稿。草稿保存不代表 Readiness 已通过；需要完成后端验证后才能提交审批。"}</p>
+        {action && <div className="proposal-confirmation-actions">
+          {action.type === "initiation.approve" && <button type="button" disabled={busy} className="chat-action-button" onClick={() => onAction({ ...action, type: "initiation.request_changes" })}>要求修改</button>}
+          <button type="button" disabled={busy} className="chat-action-button primary" onClick={() => onAction(action)}>{actionLabel}</button>
+        </div>}
+      </footer>
+    </section>
+  );
+}
+
 function ProposalConfirmationCard({ confirmation, actions, busy, onAction }) {
   const approveAction = actions.find((action) => action.type === "proposal.formal_approve");
   const teamAction = actions.find((action) => action.type === "proposal.team_plan");
   return (
     <section className="proposal-confirmation-card" aria-label="Proposal confirmation content">
       <header className="proposal-confirmation-header">
-        <div><span className="proposal-confirmation-kicker">PRODUCT OWNER REVIEW</span><h3>项目提案确认</h3></div>
+        <div><span className="proposal-confirmation-kicker">PROPOSAL DRAFT REVIEW</span><h3>项目提案草稿</h3></div>
         <span className="proposal-confirmation-status">{confirmation.status || "draft"}</span>
       </header>
       <h4>{confirmation.title || "Untitled Proposal"}</h4>
@@ -190,7 +257,7 @@ function ProposalConfirmationCard({ confirmation, actions, busy, onAction }) {
       <div className="proposal-confirmation-section"><strong>6. 风险</strong><div>{displayProposalValue(confirmation.risks)}</div></div>
       <div className="proposal-confirmation-section"><strong>7. 假设与约束</strong><div>{displayProposalValue(confirmation.assumptions)}</div></div>
       <footer className="proposal-confirmation-footer">
-        <p>确认对象仅限以上 Proposal ID 对应的这份内容快照。若内容发生修改，当前确认将失效。批准后创建正式 Project，但不会自动授权执行。</p>
+        <p>这是立项准备阶段的 Proposal 草稿，不是正式立项审批。请继续在聊天框中完善 Scope、Readiness、Plan 和 Team/Resources，最终统一提交一个完整立项方案。</p>
         <div className="proposal-confirmation-actions">
           {teamAction && <button type="button" disabled={busy} className="chat-action-button" onClick={() => onAction(teamAction)}>Start Team Planning</button>}
           {approveAction && <button type="button" disabled={busy} className="chat-action-button primary" onClick={() => onAction(approveAction)}>确认以上提案并正式立项</button>}
@@ -200,8 +267,36 @@ function ProposalConfirmationCard({ confirmation, actions, busy, onAction }) {
   );
 }
 
+// Reveal a Project's deliverables folder (or whole workspace) in Finder/Explorer.
+async function openProjectFolder(action, setError) {
+  try {
+    const result = await request(`/v1/projects/${action.project_id}/open-folder`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ target: action.target || "artifacts" })
+    });
+    if (!result.opened) setError(`无法自动打开文件夹，请手动打开：${result.path}`);
+  } catch (err) {
+    setError(`无法打开文件夹：${err.message}`);
+  }
+}
+
+// Resume a paused Project from the chat notice button (no model round-trip).
+async function resumeProjectFromChat(action, chatId, setError) {
+  try {
+    await request(`/v1/projects/${action.project_id}/resume-from-chat`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ conversation_id: chatId || null })
+    });
+  } catch (err) {
+    setError(`无法继续执行：${err.message}`);
+  }
+}
+
 function App() {
-  const [activeSection, setActiveSection] = useState("dashboard");
+  const [activeSection, setActiveSection] = useState("chat");
+  const [appVersion, setAppVersion] = useState("");
   const [projectBreadcrumb, setProjectBreadcrumb] = useState(null);
   const [projectBackSignal, setProjectBackSignal] = useState(0);
   const [chats, setChats] = useState([]);
@@ -237,14 +332,38 @@ function App() {
   const composerTextareaRef = useRef(null);
   const [showScrollBottom, setShowScrollBottom] = useState(false);
   const activeChat = chats.find((chat) => chat.id === activeChatId) || null;
+  useEffect(() => { rememberLastChatId(activeChatId); }, [activeChatId]);
+  const latestAssistantMessage = [...(activeChat?.messages || [])].reverse().find(item => item.role === "assistant" && !item.tool_calls?.length) || null;
 
   const refreshChats = useCallback(async (preferredId) => {
     const data = await request("/chats");
     setChats(data);
     const nextId = preferredId || activeChatId;
     if (nextId && data.some((chat) => chat.id === nextId)) setActiveChatId(nextId);
-    else if (data.length && !activeChatId) setActiveChatId(data[0].id);
+    else if (data.length && !activeChatId) {
+      // Open the chat the user used last: remembered locally, else the latest message.
+      const remembered = readLastChatId();
+      setActiveChatId(remembered && data.some((chat) => chat.id === remembered) ? remembered : (mostRecentChat(data)?.id || data[0].id));
+    }
   }, [activeChatId]);
+
+  // Background project execution writes its outcome into the bound Chat after the
+  // chat turn has ended; poll a cheap revision marker and reload only on change.
+  const activeChatProjectId = activeChat?.project_id || null;
+  const activeChatLastSequence = Math.max(0, ...(activeChat?.messages || []).map(item => Number(item.sequence) || 0));
+  useEffect(() => {
+    if (!activeChatId || !activeChatProjectId || busy) return undefined;
+    let cancelled = false;
+    const check = async () => {
+      if (document.visibilityState !== "visible") return;
+      try {
+        const revision = await request(`/chats/${activeChatId}/revision`);
+        if (!cancelled && revision.last_sequence > activeChatLastSequence) await refreshChats(activeChatId);
+      } catch { /* transient; try again on the next tick */ }
+    };
+    const timer = window.setInterval(check, 8000);
+    return () => { cancelled = true; window.clearInterval(timer); };
+  }, [activeChatId, activeChatProjectId, activeChatLastSequence, busy, refreshChats]);
 
   const compactActiveChat = useCallback(async () => {
     if (!activeChatId || compacting) return;
@@ -320,6 +439,7 @@ function App() {
     Promise.all([refreshChats(), refreshFiles(), request("/status"), request("/categories"), request("/project")])
       .then(([, , status, loadedCategories, loadedProject]) => {
         setSearchReady(status.search_ready === "true");
+        setAppVersion(status.version || "");
         setCategories(loadedCategories);
         setProjectSettings(loadedProject);
         setProjectPathDraft(loadedProject.project_root);
@@ -414,7 +534,7 @@ function App() {
     } catch (err) { setError(err.message); }
   }
 
-  async function createChat(category = "工作", projectId = null) {
+  async function createChat(category = DEFAULT_CHAT_CATEGORY, projectId = null) {
     setError("");
     try {
       const chat = await request("/chats", {
@@ -432,7 +552,7 @@ function App() {
     try {
       let targetChat = activeChat;
       if (!targetChat) {
-        targetChat = await request("/chats", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ category: projectId ? "Project" : "工作", project_id: projectId || null }) });
+        targetChat = await request("/chats", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ category: projectId ? "Project" : DEFAULT_CHAT_CATEGORY, project_id: projectId || null }) });
         await refreshChats(targetChat.id);
       } else {
         const updated = await request(`/chats/${targetChat.id}`, { method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ project_id: projectId || null }) });
@@ -573,13 +693,18 @@ function App() {
     } catch (err) { setError(`无法解除 Project 关联：${err.message}`); }
   }
 
-  async function sendMessage(event) {
+  async function sendMessage(event, overrideText = null) {
     event?.preventDefault();
-    if ((!message.trim() && !contextFiles.length) || busy) return;
-    const content = message.trim() || "请分析附件";
-    const submittedContextFiles = [...contextFiles];
-    setMessage("");
-    setContextFiles([]);
+    // overrideText: a card button (e.g. quick project Confirm) sends its fixed
+    // message through the same streaming turn, leaving the composer untouched.
+    const isOverride = typeof overrideText === "string" && overrideText.trim().length > 0;
+    if ((!isOverride && !message.trim() && !contextFiles.length) || busy) return;
+    const content = isOverride ? overrideText.trim() : (message.trim() || "请分析附件");
+    const submittedContextFiles = isOverride ? [] : [...contextFiles];
+    if (!isOverride) {
+      setMessage("");
+      setContextFiles([]);
+    }
     setBusy(true);
     setError("");
     setNotice(content.startsWith("/搜索") ? "正在搜索相关资料…" : "Main Agent 正在处理…");
@@ -592,7 +717,7 @@ function App() {
         targetChat = await request("/chats", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ category: categoryFilter === "全部对话" ? "工作" : categoryFilter }),
+          body: JSON.stringify({ category: categoryFilter === "全部对话" ? DEFAULT_CHAT_CATEGORY : categoryFilter }),
         });
         setActiveChatId(targetChat.id);
         setChats(current => [targetChat, ...current]);
@@ -633,9 +758,22 @@ function App() {
   }
 
   async function executeChatAction(action) {
+    if (action.type === "project.open_folder") { await openProjectFolder(action, setError); return; }
+    if (action.type === "project.resume") { await resumeProjectFromChat(action, activeChatId, setError); await refreshChats(activeChatId); return; }
     if (!activeChatId || busy) return;
-    if (action.type === "proposal.formal_approve") {
-      const confirmed = window.confirm(`确认正式批准以下提案并创建 Project？\n\n${action.proposal_title || action.proposal_id}\nProposal ID: ${action.proposal_id}\n\n本次批准仅针对卡片展示的内容快照。Execution 不会因此获得授权。`);
+    if (action.type?.startsWith("quick_project.")) {
+      await sendMessage(null, action.message);
+      return;
+    }
+    if (action.type === "initiation.request_changes") {
+      const comment = window.prompt("请说明需要修改的内容：");
+      if (comment === null || !comment.trim()) return;
+      action = { ...action, comment: comment.trim() };
+    }
+    if (action.type === "proposal.formal_approve" || action.type === "initiation.approve") {
+      const confirmed = window.confirm(action.type === "initiation.approve"
+        ? `确认批准完整 Project Initiation Package 并创建正式 Project？\n\nProposal ID: ${action.proposal_id}\n\n批准后将建立 Scope、Plan 和 Team Plan Baseline，但不会自动授权执行。`
+        : `确认正式批准以下提案并创建 Project？\n\n${action.proposal_title || action.proposal_id}\nProposal ID: ${action.proposal_id}\n\n本次批准仅针对卡片展示的内容快照。Execution 不会因此获得授权。`);
       if (!confirmed) return;
     }
     setBusy(true);
@@ -645,7 +783,7 @@ function App() {
       const data = await request(`/chats/${activeChatId}/actions`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ action: action.type, proposal_id: action.proposal_id, snapshot_hash: action.snapshot_hash || null }),
+        body: JSON.stringify({ action: action.type, proposal_id: action.proposal_id, snapshot_hash: action.snapshot_hash || null, comment: action.comment || "" }),
       });
       setChats((current) => current.map((chat) => chat.id === data.chat.id ? data.chat : chat));
       if (data.chat.project_id) setNotice(`Project 已创建：${data.chat.project_id}`);
@@ -680,7 +818,7 @@ function App() {
     try {
       let targetChat = activeChat;
       if (!targetChat) {
-        targetChat = await createChat("工作");
+        targetChat = await createChat(DEFAULT_CHAT_CATEGORY);
         if (!targetChat) throw new Error("无法创建 Chat，附件未上传。");
       }
       const uploaded = [];
@@ -848,20 +986,20 @@ function App() {
       <nav className="primary-nav">
         <div className="primary-brand"><div className="primary-brand-mark">LA</div><strong>Local Agent</strong></div>
         <div className="primary-nav-group">
-          <button className={`primary-nav-item ${activeSection === "dashboard" ? "active" : ""}`} onClick={() => setActiveSection("dashboard")}><span>▦</span><b>Projects</b></button>
           <button className={`primary-nav-item ${activeSection === "chat" ? "active" : ""}`} onClick={() => setActiveSection("chat")}><span>▤</span><b>Chat & Inquiry</b></button>
+          <button className={`primary-nav-item ${activeSection === "dashboard" ? "active" : ""}`} onClick={() => setActiveSection("dashboard")}><span>▦</span><b>Projects</b></button>
           <button className={`primary-nav-item ${activeSection === "workspace" ? "active" : ""}`} onClick={() => setActiveSection("workspace")}><span>▰</span><b>Workspace</b></button>
           <button className={`primary-nav-item ${activeSection === "agents" ? "active" : ""}`} onClick={() => setActiveSection("agents")}><span>◈</span><b>Agents</b></button>
           <button className={`primary-nav-item ${activeSection === "tools" ? "active" : ""}`} onClick={() => setActiveSection("tools")}><span>⌘</span><b>Tools</b></button>
           <button className={`primary-nav-item ${activeSection === "capabilities" ? "active" : ""}`} onClick={() => setActiveSection("capabilities")}><span>✧</span><b>Capabilities</b></button>
         </div>
-        <div className="primary-nav-bottom"><button className={`primary-nav-item ${activeSection === "settings" ? "active" : ""}`} onClick={() => setActiveSection("settings")}><span>⚙</span><b>Settings</b></button><div className="primary-local"><i/> Local system</div></div>
+        <div className="primary-nav-bottom"><button className={`primary-nav-item ${activeSection === "settings" ? "active" : ""}`} onClick={() => setActiveSection("settings")}><span>⚙</span><b>Settings</b></button><div className="primary-local" title="Local Agent version"><i/> {appVersion ? `v${appVersion}` : "Local Agent"}</div></div>
       </nav>
       {activeSection === "chat" && <aside className="sidebar">
         <div className="brand"><div className="brand-mark">LA</div><div><strong>Local Agent</strong><small>Chat workspace</small></div><span className="local-dot" title="本机运行" /></div>
 
         <section className="side-section conversation-section chat-hierarchy">
-          <div className="section-heading"><span>对话分类</span><details className="chat-create-menu"><summary title="新建">＋</summary><div className="chat-create-popover"><button onClick={() => createChat(categoryFilter === "全部对话" || categoryFilter === "Project" ? "工作" : categoryFilter)}>新建 Chat</button><button onClick={createCategory}>新建分类</button></div></details></div>
+          <div className="section-heading"><span>对话分类</span><details className="chat-create-menu"><summary title="新建">＋</summary><div className="chat-create-popover"><button onClick={() => createChat(categoryFilter === "全部对话" || categoryFilter === "Project" ? DEFAULT_CHAT_CATEGORY : categoryFilter)}>新建 Chat</button><button onClick={createCategory}>新建分类</button></div></details></div>
           <button className={`category-item ${categoryFilter === "全部对话" ? "active" : ""}`} onClick={() => setCategoryFilter("全部对话")}><span>◷</span>全部对话 <em>{chats.length}</em></button>
           {knownCategories.map((category, index) => {
             const categoryChats = category === "Project"
@@ -878,6 +1016,7 @@ function App() {
                 }, {}))
               : [];
             const independentChats = category === "Project" ? [] : categoryChats;
+            if (!categoryChats.length && !DEFAULT_CATEGORIES.includes(category) && categoryFilter !== category) return null;
             const expanded = expandedChatCategories[category] !== false;
             return <div key={category} className={`category-tree-node ${categoryFilter === category ? "category-selected" : ""}`}>
               <div className="category-row">
@@ -949,6 +1088,7 @@ function App() {
           <div className="context-category-list">
             <div className="context-category-row"><span><i className="context-category-dot system-dot" />System Context</span><strong>{activeChat?.last_context_report?.context_categories?.system_context_tokens?.toLocaleString?.() ?? "—"} tokens</strong></div>
             <div className="context-category-row"><span><i className="context-category-dot project-dot" />Project Context</span><strong>{activeChat?.last_context_report?.context_categories?.project_context_tokens?.toLocaleString?.() ?? "—"} tokens</strong></div>
+            <div className="context-category-row"><span><i className="context-category-dot dynamic-dot" />Session / Task Context (P5)</span><strong>{activeChat?.last_context_report?.context_categories?.session_context_tokens?.toLocaleString?.() ?? "0"} tokens</strong></div>
             <div className="context-category-row"><span><i className="context-category-dot dynamic-dot" />Current Chat Context</span><strong>{activeChat?.last_context_report?.context_categories?.current_chat_context_tokens?.toLocaleString?.() ?? activeChat?.last_context_report?.context_categories?.dynamic_context_tokens?.toLocaleString?.() ?? "—"} tokens</strong></div>
             <div className="context-category-row"><span><i className="context-category-dot retrieved-dot" />Retrieved Context (other Chats)</span><strong>{activeChat?.last_context_report?.context_categories?.retrieved_context_tokens?.toLocaleString?.() ?? "0"} tokens</strong></div>
           </div>
@@ -971,6 +1111,7 @@ function App() {
         <div className="conversation-area" ref={conversationAreaRef} onScroll={(event) => { const el = event.currentTarget; setShowScrollBottom(el.scrollHeight - el.scrollTop - el.clientHeight > 180); }}>
           {activeChat?.messages?.length ? (
             <div className="message-stack">
+              {/* Quick project card buttons are live only on the latest assistant message. */}
               {activeChat.messages.filter((item) => item.role !== "tool" && !(item.role === "assistant" && item.tool_calls?.length)).map((item, index) => (
                 <div key={`${item.created_at || index}-${index}`} className={`message-row ${item.role}`}>
                   {item.role === "assistant" && <div className="assistant-avatar">LA</div>}
@@ -978,8 +1119,9 @@ function App() {
                     {item.role === "assistant" && <div className="message-author">Local Agent</div>}
                     <div className="message-content"><MarkdownContent content={item.content} /></div>
                     {item.context_files?.length > 0 && <div className="message-attachments">{item.context_files.map(path => <a key={path} href={`${API}/attachments/download?path=${encodeURIComponent(path)}`} target="_blank" rel="noreferrer" title="打开或下载附件">▤ {path.split(/[\\\\/]/).pop()}</a>)}</div>}
+                    {item.ui_confirmation?.kind === "initiation_package_confirmation" && <InitiationPackageCard confirmation={item.ui_confirmation} actions={item.ui_actions || []} busy={busy} onAction={executeChatAction}/>}
                     {item.ui_confirmation?.kind === "proposal_confirmation" && <ProposalConfirmationCard confirmation={item.ui_confirmation} actions={item.ui_actions || []} busy={busy} onAction={executeChatAction} />}
-                    {!item.ui_confirmation && item.ui_actions?.length > 0 && <div className="chat-action-panel"><div className="chat-action-heading">可执行操作</div>{item.ui_actions.map((action, actionIndex) => <button key={`${action.type}-${actionIndex}`} className={`chat-action-button ${action.type === "proposal.formal_approve" ? "primary" : ""}`} disabled={busy} onClick={() => executeChatAction(action)}>{action.label}</button>)}</div>}
+                    {!item.ui_confirmation && item.ui_actions?.length > 0 && !(item.ui_actions[0]?.type?.startsWith("quick_project.") && item !== latestAssistantMessage) && <div className="chat-action-panel"><div className="chat-action-heading">{item.ui_actions[0]?.type?.startsWith("quick_project.") ? "" : "可执行操作"}</div>{item.ui_actions.map((action, actionIndex) => <button key={`${action.type}-${actionIndex}`} className={`chat-action-button ${action.type === "proposal.formal_approve" || action.type === "quick_project.confirm" || action.type === "project.resume" ? "primary" : ""}`} disabled={busy && action.type !== "project.open_folder"} onClick={() => executeChatAction(action)}>{action.label}</button>)}</div>}
                     {item.pending && <div className="message-delivery-status">已发送 · 等待 Main Agent 回复</div>}
                     {item.failed && <div className="message-delivery-status failed">发送未完成，请检查连接后重试</div>}
                     {item.actions?.length > 0 && <div className="tool-activity"><strong>执行记录</strong>{item.actions.map((action, actionIndex) => <span key={`${action}-${actionIndex}`}>{formatActivity(action)}</span>)}</div>}
@@ -991,7 +1133,7 @@ function App() {
               {busy && <div className="message-row assistant"><div className="assistant-avatar">LA</div><div className="message-bubble assistant"><div className="typing"><i /><i /><i /> Main Agent 正在处理你的请求</div></div></div>}
             </div>
           ) : (
-            <div className="welcome-state"><div className="welcome-symbol">✳</div><div className="eyebrow">MAIN AGENT</div><h1>你好，今天想处理什么？</h1><p>可以直接提问、讨论想法，或安排 Local Agent 处理项目工作。</p>{!activeChat && <button className="start-chat-button" onClick={() => createChat("工作")}>＋ 新建对话</button>}<div className="suggestion-grid"><button onClick={() => setMessage("解释一下我选中的文件内容")}> <span>▤</span><strong>理解文件</strong><small>勾选工作区文件后提问</small></button><button onClick={() => setMessage("/搜索 今日 AI 相关重要新闻")}> <span>⌕</span><strong>搜索网页</strong><small>用 /搜索 开始一条查询</small></button><button onClick={() => setMessage("帮我梳理这个想法：")}> <span>✎</span><strong>整理想法</strong><small>把零散内容变成清晰计划</small></button></div></div>
+            <div className="welcome-state"><div className="welcome-symbol">✳</div><div className="eyebrow">MAIN AGENT</div><h1>你好，今天想处理什么？</h1><p>可以直接提问、讨论想法，或安排 Local Agent 处理项目工作。</p>{!activeChat && <button className="start-chat-button" onClick={() => createChat("工作")}>＋ 新建对话</button>}<div className="suggestion-grid"><button onClick={() => setMessage("解释一下我选中的文件内容")}> <span>▤</span><strong>理解文件</strong><small>勾选工作区文件后提问</small></button><button onClick={() => setMessage("/搜索 今日 AI 相关重要新闻")}> <span>⌕</span><strong>搜索网页</strong><small>用 /搜索 开始一条查询</small></button><button onClick={() => setMessage("帮我启动一个新项目：先澄清需求，再准备完整立项方案，包含 Business、Data、Technical Scope、Readiness、任务计划和团队资源；准备好后提交一次立项审批，不要提前创建正式 Project。")}> <span>▣</span><strong>项目立项</strong><small>通过聊天准备完整项目方案</small></button><button onClick={() => setMessage("帮我梳理这个想法：")}> <span>✎</span><strong>整理想法</strong><small>把零散内容变成清晰计划</small></button></div></div>
           )}
         </div>
 
@@ -1013,7 +1155,29 @@ function App() {
 }
 
 function projectStatusLabel(status) {
-  return ({ planning: "Planning", active: "Active", on_hold: "On Hold", completed: "Completed", closed: "Closed", cancelled: "Cancelled" })[status] || status || "Unknown";
+  return ({ new: "New", proposal_submitted: "Pending Approval", planning_authorized: "Ready to Start", formal_project_approved: "Ready to Start", execution_authorized: "Ready to Start", in_progress: "Executing", executing: "Executing", paused: "Paused", blocked: "Blocked", failed: "Failed", accepted: "Completed", completed: "Completed", archived: "Archived", rejected: "Cancelled", cancelled: "Cancelled", planning: "New", active: "Executing", on_hold: "Paused", closed: "Archived" })[status] || status || "Unknown";
+}
+function projectDisplayStatus(project) {
+  if (!project) return "Unknown";
+  const lifecycle = project.lifecycle_status;
+  // A finished Project stays Completed even though lifecycle may still read in_progress.
+  if (project.status === "completed" || lifecycle === "completed" || lifecycle === "accepted") return "Completed";
+  // A paused/failed latest Run overrides the long-lived lifecycle marker.
+  // Otherwise lifecycle=in_progress would keep displaying Executing forever.
+  if (project.status === "on_hold" || project.latest_run?.status === "paused" || project.latest_run?.status === "failed") return project.latest_run?.status === "failed" ? "Failed" : "Paused";
+  if (lifecycle === "in_progress" || project.active_execution_run || project.active_run || project.dispatch_worker_running) return "Executing";
+  if (Number(project.blocked_task_count || project.task_counts?.blocked || 0) > 0) return "Blocked";
+  if (Number(project.failed_execution_count || 0) > 0 && !project.active_execution_run) return "Failed";
+  if (lifecycle === "accepted" || lifecycle === "completed" || project.status === "completed") return "Completed";
+  if (lifecycle === "archived" || project.status === "closed") return "Archived";
+  if (lifecycle === "rejected" || project.status === "cancelled") return "Cancelled";
+  if (lifecycle === "proposal_submitted") return "Pending Approval";
+  if (["formal_project_approved", "execution_authorized", "planning_authorized"].includes(lifecycle)) return "Ready to Start";
+  if (project.status === "on_hold") return "Paused";
+  return "New";
+}
+function projectStatusClass(status) {
+  return ({ Executing: "status-active", Completed: "status-done", "Pending Approval": "status-pending", "Ready to Start": "status-pending", Paused: "status-paused", Blocked: "status-blocked", Failed: "status-failed", Archived: "status-archived" })[status] || "status-pending";
 }
 function taskStatusLabel(status) {
   return ({ not_started: "Not Started", in_progress: "In Progress", blocked: "Blocked", under_review: "Under Review", rework_required: "Rework Required", completed: "Completed", cancelled: "Cancelled" })[status] || status || "Unknown";
@@ -1035,6 +1199,7 @@ function Dashboard({ onChatsChanged, onProjectSelection, projectBackSignal }) {
   const [promptModalSaving, setPromptModalSaving] = useState(false);
   const [selectedProjectId, setSelectedProjectId] = useState(null);
   const [projectDetail, setProjectDetail] = useState(null);
+  const [projectOverview, setProjectOverview] = useState(null);
   const [projectTasks, setProjectTasks] = useState([]);
   const [projectChats, setProjectChats] = useState([]);
   const [lastOpenedChatId, setLastOpenedChatId] = useState(null);
@@ -1058,6 +1223,9 @@ function Dashboard({ onChatsChanged, onProjectSelection, projectBackSignal }) {
   const [taskPlanVersions, setTaskPlanVersions] = useState([]);
   const [selectedTaskPlanVersion, setSelectedTaskPlanVersion] = useState(null);
   const [taskPlanVersionLoading, setTaskPlanVersionLoading] = useState(false);
+  const [showPlanHistory, setShowPlanHistory] = useState(false);
+  const [selectedExecutionTask, setSelectedExecutionTask] = useState(null);
+  const [taskDetailTab, setTaskDetailTab] = useState("steps");
   const [taskPlanBusy, setTaskPlanBusy] = useState(false);
   const [executionOverview, setExecutionOverview] = useState(null);
   const [executionBusy, setExecutionBusy] = useState(false);
@@ -1075,12 +1243,21 @@ function Dashboard({ onChatsChanged, onProjectSelection, projectBackSignal }) {
       const data = await request("/v1/projects");
       setProjects(Array.isArray(data) ? data : []);
       if (selectedProjectId && !data.some((p) => p.id === selectedProjectId)) {
-        setSelectedProjectId(null); setProjectDetail(null); setProjectTasks([]); setSelectedProjectChat(null);
+        setSelectedProjectId(null); setProjectDetail(null); setProjectOverview(null); setProjectTasks([]); setSelectedProjectChat(null);
       }
     } catch (err) { setError(`无法读取项目列表：${err.message}`); }
     finally { setLoading(false); }
   }, [selectedProjectId]);
   useEffect(() => { loadProjects(); }, [loadProjects]);
+  useEffect(() => {
+    if (selectedProjectId) return undefined;
+    let cancelled = false;
+    const refreshStatuses = async () => {
+      try { const data = await request("/v1/projects"); if (!cancelled) setProjects(Array.isArray(data) ? data : []); } catch { /* Keep last known list; status polling is read-only. */ }
+    };
+    const timer = window.setInterval(refreshStatuses, 6000);
+    return () => { cancelled = true; window.clearInterval(timer); };
+  }, [selectedProjectId]);
   useEffect(() => {
     if (!projectBackSignal) return;
     setSelectedProjectId(null); setProjectDetail(null); setProjectTasks([]); setSelectedProjectChat(null); setTaskPlanVersions([]); setSelectedTaskPlanVersion(null);
@@ -1090,9 +1267,21 @@ function Dashboard({ onChatsChanged, onProjectSelection, projectBackSignal }) {
     else onProjectSelection?.(null);
   }, [selectedProjectId, projectDetail?.name, projectDetail?.status, onProjectSelection]);
   useEffect(() => {
+    if (!selectedProjectId || workspaceTab !== "overview") return;
+    let active = true;
+    request(`/v1/projects/${selectedProjectId}/overview`)
+      .then(data => { if (active) setProjectOverview(data); })
+      .catch(err => { if (active) setError(`无法刷新项目 Overview：${err.message}`); });
+    return () => { active = false; };
+  }, [selectedProjectId, workspaceTab]);
+  useEffect(() => {
     request("/ollama-runtime-config").then(setProjectContextConfig).catch(() => setProjectContextConfig(null));
   }, []);
 
+  const latestTaskPlanVersion = taskPlanVersions.reduce((latest, version) => (
+    !latest || Number(version.version || 0) > Number(latest.version || 0) ? version : latest
+  ), null);
+  const latestTaskPlanApproved = latestTaskPlanVersion?.status === "approved";
   const projectContextBudget = Number(projectContextConfig?.config?.application_budget_tokens || 28672);
   const projectContextReport = selectedProjectChat?.last_context_report || null;
   const projectContextCategories = projectContextReport?.context_categories || {};
@@ -1117,48 +1306,70 @@ function Dashboard({ onChatsChanged, onProjectSelection, projectBackSignal }) {
   async function openProject(id) {
     projectChatSelectionRequestRef.current += 1;
     setSelectedProjectId(id); setDetailLoading(true); setPromptLoading(true); setProjectPrompt(null); setPromptDraft(""); setError("");
+    setTeamPlan(null); setProjectTeam(null); setCapabilityGaps([]); setExecutionOverview(null);
+    setTaskPlanAnalysis(null); setTaskPlanVersions([]); setProjectOverview(null); setShowPlanHistory(false); setSelectedExecutionTask(null);
     try {
-      const [detail, tasks, chatWorkspace] = await Promise.all([
-        request(`/v1/projects/${id}`), request(`/v1/projects/${id}/tasks`), request(`/v1/projects/${id}/chats`)
+      // Project Detail is a read-only page load. All data below is fetched from
+      // persisted APIs; no Main Agent / Ollama inference is allowed here.
+      const [detail, tasks, chatWorkspace, overview] = await Promise.all([
+        request(`/v1/projects/${id}`), request(`/v1/projects/${id}/tasks`), request(`/v1/projects/${id}/chats`),
+        request(`/v1/projects/${id}/overview`)
       ]);
-      setProjectDetail(detail); setProjectTasks(Array.isArray(tasks) ? tasks : []);
-      try { setExecutionOverview(await request(`/v1/projects/${id}/execution/overview`)); } catch { setExecutionOverview(null); }
-      try {
-        const [analysis, versions] = await Promise.all([request(`/v1/projects/${id}/task-plan/analysis`), request(`/v1/projects/${id}/task-plan/versions`)]);
-        setTaskPlanAnalysis(analysis); setTaskPlanVersions(Array.isArray(versions) ? versions : []);
-      } catch { setTaskPlanAnalysis(null); setTaskPlanVersions([]); }
+      setProjectDetail(detail); setProjectOverview(overview); setProjectTasks(Array.isArray(tasks) ? tasks : []);
       setProjectChats(chatWorkspace.chats || []); setLastOpenedChatId(chatWorkspace.last_opened_chat_id || null);
       setSelectedProjectChat(null); setProjectChatDraft("");
       setWorkspaceTab("workspace");
-      const preferredChatId = chatWorkspace.last_opened_chat_id || chatWorkspace.chats?.[0]?.id;
-      if (preferredChatId) await selectProjectChat(preferredChatId, id);
-      try {
-        let plan = await request(`/v1/projects/${id}/team-plan`);
-        if (!plan) {
-          // MainAgent's team-planning capability fills a missing plan on demand.
-          plan = await request(`/v1/projects/${id}/team-plan/analyze`, { method: "POST" });
-        }
-        setTeamPlan(plan || null);
-      } catch (planError) {
-        console.warn("Team Plan could not be loaded or generated:", planError);
-        setTeamPlan(null);
-      }
-      try { const team = await request(`/v1/projects/${id}/team`); setProjectTeam(team); }
-      catch { setProjectTeam(null); }
-      try { const gaps = await request(`/v1/capability-requests?project_id=${encodeURIComponent(id)}`); setCapabilityGaps(Array.isArray(gaps) ? gaps : []); }
-      catch { setCapabilityGaps([]); }
-      await request(`/v1/projects/${id}/prompt/initialize`, { method: "POST" });
-      const [prompt, knowledge, promptHistory] = await Promise.all([
+
+      // Load secondary workspace records concurrently. Team Plan is read only;
+      // Resource Analysis is started exclusively by the explicit user action.
+      const secondary = await Promise.allSettled([
+        request(`/v1/projects/${id}/execution/overview`),
+        request(`/v1/projects/${id}/task-plan/analysis`),
+        request(`/v1/projects/${id}/task-plan/versions`),
+        request(`/v1/projects/${id}/team-plan`),
+        request(`/v1/projects/${id}/team`),
+        request(`/v1/capability-requests?project_id=${encodeURIComponent(id)}`),
+      ]);
+      const [executionResult, analysisResult, versionsResult, teamPlanResult, teamResult, gapsResult] = secondary;
+      setExecutionOverview(executionResult.status === "fulfilled" ? executionResult.value : null);
+      setTaskPlanAnalysis(analysisResult.status === "fulfilled" ? analysisResult.value : null);
+      setTaskPlanVersions(versionsResult.status === "fulfilled" && Array.isArray(versionsResult.value) ? versionsResult.value : []);
+      setTeamPlan(teamPlanResult.status === "fulfilled" ? teamPlanResult.value || null : null);
+      setProjectTeam(teamResult.status === "fulfilled" ? teamResult.value : null);
+      setCapabilityGaps(gapsResult.status === "fulfilled" && Array.isArray(gapsResult.value) ? gapsResult.value : []);
+
+      const promptData = await Promise.allSettled([
         request(`/v1/projects/${id}/prompt`),
         request(`/v1/projects/${id}/knowledge?status=all`),
         request(`/v1/projects/${id}/prompt/versions`),
       ]);
-      setProjectPrompt(prompt);
-      setPromptDraft(prompt.content || "");
-      setProjectKnowledge(Array.isArray(knowledge) ? knowledge : []);
-      setPromptVersions(Array.isArray(promptHistory) ? promptHistory : []);
-    } catch (err) { setError(`无法读取项目详情：${err.message}`); setProjectDetail(null); setProjectTasks([]); }
-    finally { setDetailLoading(false); setPromptLoading(false); }
+      const [promptResult, knowledgeResult, promptHistoryResult] = promptData;
+      if (promptResult.status === "fulfilled") {
+        setProjectPrompt(promptResult.value);
+        setPromptDraft(promptResult.value.content || "");
+      }
+      setProjectKnowledge(knowledgeResult.status === "fulfilled" && Array.isArray(knowledgeResult.value) ? knowledgeResult.value : []);
+      setPromptVersions(promptHistoryResult.status === "fulfilled" && Array.isArray(promptHistoryResult.value) ? promptHistoryResult.value : []);
+
+      // Chat content is independent of the Project Detail shell. Start loading it
+      // without making the workspace's initial render wait for the full history.
+      const preferredChatId = chatWorkspace.last_opened_chat_id || chatWorkspace.chats?.[0]?.id;
+      if (preferredChatId) selectProjectChat(preferredChatId, id);
+    } catch (err) {
+      setError(`无法读取项目详情：${err.message}`); setProjectDetail(null); setProjectOverview(null); setProjectTasks([]);
+    } finally { setDetailLoading(false); setPromptLoading(false); }
+  }
+
+  async function refreshProjectTeamState(projectId = selectedProjectId) {
+    if (!projectId) return;
+    const [planResult, teamResult, gapsResult] = await Promise.allSettled([
+      request(`/v1/projects/${projectId}/team-plan`),
+      request(`/v1/projects/${projectId}/team`),
+      request(`/v1/capability-requests?project_id=${encodeURIComponent(projectId)}`),
+    ]);
+    if (planResult.status === "fulfilled") setTeamPlan(planResult.value || null);
+    if (teamResult.status === "fulfilled") setProjectTeam(teamResult.value || null);
+    if (gapsResult.status === "fulfilled") setCapabilityGaps(Array.isArray(gapsResult.value) ? gapsResult.value : []);
   }
 
   async function refreshProjectChats(projectId = selectedProjectId) {
@@ -1167,6 +1378,25 @@ function Dashboard({ onChatsChanged, onProjectSelection, projectBackSignal }) {
     setProjectChats(data.chats || []);
     setLastOpenedChatId(data.last_opened_chat_id || null);
   }
+
+  const selectedProjectChatId = selectedProjectChat?.id || null;
+  const selectedProjectChatLoading = Boolean(selectedProjectChat?.loading);
+  const selectedProjectChatLastSequence = Math.max(0, ...(selectedProjectChat?.messages || []).map(item => Number(item.sequence) || 0));
+  useEffect(() => {
+    if (!selectedProjectId || !selectedProjectChatId || selectedProjectChatLoading || projectChatBusy) return undefined;
+    let cancelled = false;
+    const check = async () => {
+      if (document.visibilityState !== "visible") return;
+      try {
+        const revision = await request(`/chats/${selectedProjectChatId}/revision`);
+        if (cancelled || revision.last_sequence <= selectedProjectChatLastSequence) return;
+        const chat = await request(`/v1/projects/${selectedProjectId}/chats/${selectedProjectChatId}`);
+        if (!cancelled) setSelectedProjectChat(current => current?.id === selectedProjectChatId ? { ...chat, loading: false } : current);
+      } catch { /* transient; try again on the next tick */ }
+    };
+    const timer = window.setInterval(check, 8000);
+    return () => { cancelled = true; window.clearInterval(timer); };
+  }, [selectedProjectId, selectedProjectChatId, selectedProjectChatLoading, selectedProjectChatLastSequence, projectChatBusy]);
 
   async function selectProjectChat(chatId, projectId = selectedProjectId) {
     if (!chatId || !projectId) return;
@@ -1211,14 +1441,30 @@ function Dashboard({ onChatsChanged, onProjectSelection, projectBackSignal }) {
   }
 
   async function executeProjectChatAction(action) {
+    if (action.type === "project.open_folder") { await openProjectFolder(action, setError); return; }
+    if (action.type === "project.resume") {
+      await resumeProjectFromChat(action, selectedProjectChat?.id, setError);
+      if (selectedProjectChat?.id && selectedProjectId) {
+        const chat = await request(`/v1/projects/${selectedProjectId}/chats/${selectedProjectChat.id}`).catch(() => null);
+        if (chat) setSelectedProjectChat({ ...chat, loading: false });
+      }
+      return;
+    }
     if (!selectedProjectChat || projectChatBusy) return;
-    if (action.type === "proposal.formal_approve") {
-      const confirmed = window.confirm(`Confirm formal approval and Project creation?\n\n${action.proposal_title || action.proposal_id}\nProposal ID: ${action.proposal_id}\n\nExecution will not be authorised by this approval.`);
+    if (action.type === "initiation.request_changes") {
+      const comment = window.prompt("Describe the changes required:");
+      if (comment === null || !comment.trim()) return;
+      action = { ...action, comment: comment.trim() };
+    }
+    if (action.type === "proposal.formal_approve" || action.type === "initiation.approve") {
+      const confirmed = window.confirm(action.type === "initiation.approve"
+        ? `Approve the complete Project Initiation Package and create the formal Project?\n\nProposal ID: ${action.proposal_id}\n\nThis creates the approved baseline but does not authorise execution.`
+        : `Confirm formal approval and Project creation?\n\n${action.proposal_title || action.proposal_id}\nProposal ID: ${action.proposal_id}\n\nExecution will not be authorised by this approval.`);
       if (!confirmed) return;
     }
     setProjectChatBusy(true);
     try {
-      const result = await request(`/chats/${selectedProjectChat.id}/actions`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ action: action.type, proposal_id: action.proposal_id, snapshot_hash: action.snapshot_hash || null }) });
+      const result = await request(`/chats/${selectedProjectChat.id}/actions`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ action: action.type, proposal_id: action.proposal_id, snapshot_hash: action.snapshot_hash || null, comment: action.comment || "" }) });
       setSelectedProjectChat(result.chat);
       await refreshProjectChats();
     } catch (err) { setError(`Action failed: ${err.message}`); }
@@ -1291,6 +1537,9 @@ function Dashboard({ onChatsChanged, onProjectSelection, projectBackSignal }) {
       }));
       if (result.chat) setSelectedProjectChat(result.chat);
       await refreshProjectChats();
+      if (/(?:安排|组建|组织|配置).{0,20}(?:团队|team)|(?:团队|team).{0,20}(?:安排|组建|规划|配置)|(?:generate|form|organise|organize|staff).{0,20}team/i.test(content)) {
+        await refreshProjectTeamState();
+      }
     } catch (err) {
       setError(`消息发送失败：${err.message}`);
       setSelectedProjectChat(current => current?.id === chatId ? {
@@ -1353,11 +1602,41 @@ function Dashboard({ onChatsChanged, onProjectSelection, projectBackSignal }) {
 
   async function refreshExecutionOverview() {
     if (!selectedProjectId) return;
-    const data = await request(`/v1/projects/${selectedProjectId}/execution/overview`);
-    setExecutionOverview(data);
-    const tasks = await request(`/v1/projects/${selectedProjectId}/tasks`);
+    const [overview, tasks, analysis, versions, team] = await Promise.all([
+      request(`/v1/projects/${selectedProjectId}/execution/overview`),
+      request(`/v1/projects/${selectedProjectId}/tasks`),
+      request(`/v1/projects/${selectedProjectId}/task-plan/analysis`),
+      request(`/v1/projects/${selectedProjectId}/task-plan/versions`),
+      request(`/v1/projects/${selectedProjectId}/team`),
+    ]);
+    setExecutionOverview(overview);
     setProjectTasks(Array.isArray(tasks) ? tasks : []);
+    setTaskPlanAnalysis(analysis);
+    setTaskPlanVersions(Array.isArray(versions) ? versions : []);
+    setProjectTeam(team || null);
   }
+
+  useEffect(() => {
+    if (workspaceTab === "tasks") setWorkspaceTab("execution");
+    if (!selectedProjectId) return undefined;
+    let cancelled = false;
+    const sync = async () => {
+      try {
+        const requests = [request(`/v1/projects/${selectedProjectId}/execution/overview`), request(`/v1/projects/${selectedProjectId}`)];
+        if (workspaceTab === "execution" || workspaceTab === "team") requests.push(request(`/v1/projects/${selectedProjectId}/tasks`), request(`/v1/projects/${selectedProjectId}/team`));
+        if (workspaceTab === "execution") requests.push(request(`/v1/projects/${selectedProjectId}/task-plan/analysis`), ...(showPlanHistory ? [request(`/v1/projects/${selectedProjectId}/task-plan/versions`)] : []));
+        const values = await Promise.all(requests);
+        if (cancelled) return;
+        setExecutionOverview(values[0]); setProjectDetail(current => current ? { ...current, ...values[1] } : values[1]);
+        let index = 2;
+        if (workspaceTab === "execution" || workspaceTab === "team") { setProjectTasks(Array.isArray(values[index]) ? values[index] : []); setProjectTeam(values[index + 1] || null); index += 2; }
+        if (workspaceTab === "execution") { setTaskPlanAnalysis(values[index]); index += 1; if (showPlanHistory) setTaskPlanVersions(Array.isArray(values[index]) ? values[index] : []); }
+      } catch { /* Keep the last known snapshot; automatic polling does not create activity logs. */ }
+    };
+    sync();
+    const timer = window.setInterval(sync, 6000);
+    return () => { cancelled = true; window.clearInterval(timer); };
+  }, [selectedProjectId, workspaceTab, showPlanHistory]);
 
   async function runExecutionAction(path, body = {}) {
     if (!selectedProjectId) return;
@@ -1474,6 +1753,21 @@ function Dashboard({ onChatsChanged, onProjectSelection, projectBackSignal }) {
     finally { setTeamFormationBusy(false); }
   }
 
+  async function initializeProjectPrompt() {
+    if (!selectedProjectId) return;
+    setPromptLoading(true); setError("");
+    try {
+      await request(`/v1/projects/${selectedProjectId}/prompt/initialize`, { method: "POST" });
+      const [prompt, history] = await Promise.all([
+        request(`/v1/projects/${selectedProjectId}/prompt`),
+        request(`/v1/projects/${selectedProjectId}/prompt/versions`),
+      ]);
+      setProjectPrompt(prompt); setPromptDraft(prompt.content || "");
+      setPromptVersions(Array.isArray(history) ? history : []);
+    } catch (err) { setError(`无法初始化 Project Prompt：${err.message}`); }
+    finally { setPromptLoading(false); }
+  }
+
   async function openPromptVersion(version) {
     if (!selectedProjectId) return;
     setPromptModalLoading(true);
@@ -1563,14 +1857,14 @@ function Dashboard({ onChatsChanged, onProjectSelection, projectBackSignal }) {
 
   const filtered = projects.filter((p) => {
     const haystack = `${p.name || ""} ${p.description || ""} ${p.objective || ""}`.toLowerCase();
-    return haystack.includes(search.trim().toLowerCase()) && (statusFilter === "all" || p.status === statusFilter);
+    return haystack.includes(search.trim().toLowerCase()) && (statusFilter === "all" || projectDisplayStatus(p) === statusFilter);
   });
 
   if (selectedProjectId) return <div className="dashboard-page project-detail-dashboard-page">
     {error && <div className="project-error">{error}</div>}
     {detailLoading ? <section className="project-empty">Loading project details…</section> : projectDetail && <>
       <section className={`project-workspace-panel ${workspaceTab === "workspace" ? "is-chat-tab" : "is-project-tab"}`}>
-        <div className="project-workspace-heading"><div><div className="detail-section-label">PROJECT WORKSPACE</div><div className="project-workspace-heading-subtitle">Project workspace</div></div>{workspaceTab === "workspace" && selectedProjectChat && <button type="button" className="quiet-button project-context-toggle" onClick={() => setShowProjectContext(value => !value)}>Chat Context {projectContextEstimate.toLocaleString()} / {projectContextBudget.toLocaleString()} <span className="context-count">{selectedProjectChat.messages?.length || 0}</span></button>}</div>
+        <div className="project-workspace-heading"><div className="project-status-heading"><div className="detail-section-label">PROJECT STATUS</div><div className="project-status-line"><span className={`status-pill ${projectStatusClass(projectDisplayStatus({ ...projectDetail, ...(executionOverview || {}) }))}`}>{projectStatusLabel(projectDisplayStatus({ ...projectDetail, ...(executionOverview || {}) }))}</span><small>Last updated: {projectDetail?.updated_at ? new Date(projectDetail.updated_at).toLocaleTimeString() : "—"}</small></div></div><div className="project-header-right">{workspaceTab === "workspace" && selectedProjectChat && <button type="button" className="quiet-button project-context-toggle" onClick={() => setShowProjectContext(value => !value)}>Chat Context {projectContextEstimate.toLocaleString()} / {projectContextBudget.toLocaleString()} <span className="context-count">{selectedProjectChat.messages?.length || 0}</span></button>}<span className="project-runtime-provider">Ollama local</span></div></div>
         {showProjectContext && selectedProjectChat && <div className="context-panel project-context-panel">
           <div className="context-panel-head"><div><strong>Context</strong><small>Current request context for this Project Chat.</small></div><button className="icon-button" onClick={() => setShowProjectContext(false)}>×</button></div>
           <div className="context-usage-block">
@@ -1582,6 +1876,7 @@ function Dashboard({ onChatsChanged, onProjectSelection, projectBackSignal }) {
           <div className="context-category-list">
             <div className="context-category-row"><span><i className="context-category-dot system-dot" />System Context</span><strong>{projectContextCategories.system_context_tokens?.toLocaleString?.() ?? "—"} tokens</strong></div>
             <div className="context-category-row"><span><i className="context-category-dot project-dot" />Project Context</span><strong>{projectContextCategories.project_context_tokens?.toLocaleString?.() ?? "—"} tokens</strong></div>
+            <div className="context-category-row"><span><i className="context-category-dot dynamic-dot" />Session / Task Context (P5)</span><strong>{projectContextCategories.session_context_tokens?.toLocaleString?.() ?? "0"} tokens</strong></div>
             <div className="context-category-row"><span><i className="context-category-dot dynamic-dot" />Current Chat Context</span><strong>{projectContextCategories.current_chat_context_tokens?.toLocaleString?.() ?? projectContextCategories.dynamic_context_tokens?.toLocaleString?.() ?? "—"} tokens</strong></div>
             <div className="context-category-row"><span><i className="context-category-dot retrieved-dot" />Retrieved Context (other Chats)</span><strong>{projectContextCategories.retrieved_context_tokens?.toLocaleString?.() ?? "0"} tokens</strong></div>
           </div>
@@ -1598,7 +1893,7 @@ function Dashboard({ onChatsChanged, onProjectSelection, projectBackSignal }) {
           <div className="context-compact-row"><div><strong>Compact to Minimum</strong><small>Summarize older messages and preserve the original chat history.</small></div><button className="primary-button compact-action" disabled={projectCompacting || !(selectedProjectChat.messages?.length)} onClick={compactProjectChat}>{projectCompacting ? "Compacting…" : "Compact to Minimum"}</button></div>
           {projectCompactionResult && <div className="context-compact-result"><strong>{projectCompactionResult.status === "already_minimized" ? "Context is already at minimum" : projectCompactionResult.status === "no_savings" ? "No further token reduction" : `Compaction complete · Summary V${projectCompactionResult.summary_version}`}</strong><span>{Number(projectCompactionResult.tokens_before || 0).toLocaleString()} → {Number(projectCompactionResult.tokens_after || 0).toLocaleString()} estimated tokens</span></div>}
         </div>}
-        <div className="project-workspace-tabs">{[["workspace","Workspace"],["overview","Overview"],["tasks","Tasks"],["execution","Execution"],["team","Team"],["prompt","Project Prompt"],["knowledge","Knowledge"]].map(([key,label]) => <button key={key} className={workspaceTab === key ? "active" : ""} onClick={() => setWorkspaceTab(key)}>{label}</button>)}</div>
+        <div className="project-workspace-tabs">{[["workspace","Workspace"],["overview","Overview"],["execution","Execution"],["team","Team"],["prompt","Project Prompt"],["knowledge","Knowledge"]].map(([key,label]) => <button key={key} className={workspaceTab === key ? "active" : ""} onClick={() => setWorkspaceTab(key)}>{label}</button>)}</div>
         {["overview", "prompt", "knowledge"].includes(workspaceTab) && <div className="project-context-overview" aria-label="Project context overview">
           <div className="project-context-overview-title"><div><strong>Project Context</strong><small>Project-level knowledge and instructions · not a Chat request budget</small></div><span>PROJECT LEVEL</span></div>
           <div className="project-context-overview-metrics">
@@ -1621,7 +1916,7 @@ function Dashboard({ onChatsChanged, onProjectSelection, projectBackSignal }) {
           <section className="project-chat-window">
             {!selectedProjectChat ? <div className="project-chat-preview"><div className="project-chat-preview-icon">▤</div><strong>{projectChats.length ? "Select a chat to continue" : "No project chats yet"}</strong><p>Choose a chat from the list, or use New Chat on the left to start a conversation in this Project.</p></div> : <>
               <div className="project-chat-window-header"><div><strong>{selectedProjectChat.title}</strong><small>{selectedProjectChat.messages?.length || 0} messages · Project conversation</small></div></div>
-              <div className="project-chat-messages" ref={projectChatMessagesRef}>{selectedProjectChat.loading ? <div className="project-chat-loading">Loading conversation…</div> : (selectedProjectChat.messages || []).filter(item => item.role !== "tool" && !(item.role === "assistant" && item.tool_calls?.length)).map((item, index) => <div key={`${item.created_at || index}-${index}`} className={`project-chat-message ${item.role}`}><div className="project-chat-message-role">{item.role === "assistant" ? "Local Agent" : "You"}</div><div className="project-chat-message-content"><MarkdownContent content={item.content} />{item.context_files?.length > 0 && <div className="message-attachments">{item.context_files.map(path => <a key={path} href={`${API}/attachments/download?path=${encodeURIComponent(path)}`} target="_blank" rel="noreferrer">▤ {path.split(/[\\/]/).pop()}</a>)}</div>}{item.streaming && <small> · Main Agent 正在生成…</small>}{item.failed && <small className="failed"> · Failed to send</small>}</div>{item.ui_confirmation?.kind === "proposal_confirmation" && <ProposalConfirmationCard confirmation={item.ui_confirmation} actions={item.ui_actions || []} busy={projectChatBusy} onAction={executeProjectChatAction} />}{!item.ui_confirmation && item.ui_actions?.length > 0 && <div className="chat-action-panel">{item.ui_actions.map((action, actionIndex) => <button key={`${action.type}-${actionIndex}`} className="chat-action-button" disabled={projectChatBusy} onClick={() => executeProjectChatAction(action)}>{action.label}</button>)}</div>}{item.artifacts?.length > 0 && <div className="chat-artifacts"><strong>Generated files</strong>{item.artifacts.map(artifact => <div className="chat-artifact" key={artifact.artifact_id}><div><b>{artifact.artifact_name}</b><small>{artifact.artifact_type?.toUpperCase()} · {Number(artifact.file_size || 0).toLocaleString()} bytes</small></div><a href={`http://127.0.0.1:8000${artifact.download_url}`} target="_blank" rel="noreferrer">Download</a></div>)}</div>}</div>)}{projectChatBusy && <div className="project-chat-typing">Main Agent is responding…</div>}</div>
+              <div className="project-chat-messages" ref={projectChatMessagesRef}>{selectedProjectChat.loading ? <div className="project-chat-loading">Loading conversation…</div> : (selectedProjectChat.messages || []).filter(item => item.role !== "tool" && !(item.role === "assistant" && item.tool_calls?.length)).map((item, index) => <div key={`${item.created_at || index}-${index}`} className={`project-chat-message ${item.role}`}><div className="project-chat-message-role">{item.role === "assistant" ? "Local Agent" : "You"}</div><div className="project-chat-message-content"><MarkdownContent content={item.content} />{item.context_files?.length > 0 && <div className="message-attachments">{item.context_files.map(path => <a key={path} href={`${API}/attachments/download?path=${encodeURIComponent(path)}`} target="_blank" rel="noreferrer">▤ {path.split(/[\\/]/).pop()}</a>)}</div>}{item.streaming && <small> · Main Agent 正在生成…</small>}{item.failed && <small className="failed"> · Failed to send</small>}</div>{item.ui_confirmation?.kind === "initiation_package_confirmation" && <InitiationPackageCard confirmation={item.ui_confirmation} actions={item.ui_actions || []} busy={projectChatBusy} onAction={executeProjectChatAction}/>}{item.ui_confirmation?.kind === "proposal_confirmation" && <ProposalConfirmationCard confirmation={item.ui_confirmation} actions={item.ui_actions || []} busy={projectChatBusy} onAction={executeProjectChatAction} />}{!item.ui_confirmation && item.ui_actions?.length > 0 && <div className="chat-action-panel">{item.ui_actions.map((action, actionIndex) => <button key={`${action.type}-${actionIndex}`} className="chat-action-button" disabled={projectChatBusy} onClick={() => executeProjectChatAction(action)}>{action.label}</button>)}</div>}{item.artifacts?.length > 0 && <div className="chat-artifacts"><strong>Generated files</strong>{item.artifacts.map(artifact => <div className="chat-artifact" key={artifact.artifact_id}><div><b>{artifact.artifact_name}</b><small>{artifact.artifact_type?.toUpperCase()} · {Number(artifact.file_size || 0).toLocaleString()} bytes</small></div><a href={`http://127.0.0.1:8000${artifact.download_url}`} target="_blank" rel="noreferrer">Download</a></div>)}</div>}</div>)}{projectChatBusy && <div className="project-chat-typing">Main Agent is responding…</div>}</div>
               <form className="project-chat-composer" onSubmit={sendProjectChatMessage}>
                 <input ref={projectChatFileInputRef} type="file" multiple hidden onChange={event => { uploadProjectChatAttachments(event.target.files); event.target.value = ""; }} />
                 {projectChatAttachments.length > 0 && <div className="project-chat-attached-context">附件：{projectChatAttachments.map(item => <span key={item.path}>{item.filename || item.name || item.path.split(/[\\\\/]/).pop()} <button type="button" aria-label="移除附件" onClick={() => setProjectChatAttachments(current => current.filter(file => file.path !== item.path))}>×</button></span>)}</div>}
@@ -1631,47 +1926,46 @@ function Dashboard({ onChatsChanged, onProjectSelection, projectBackSignal }) {
           </section>
         </div>}
       </section>
-      {workspaceTab === "overview" && <section className="project-detail-overview"><div className="detail-section-label">PROJECT OBJECTIVE</div><p className="project-objective">{projectDetail.objective || projectDetail.description || "No objective has been recorded."}</p>{projectDetail.description && projectDetail.objective && <p className="project-description">{projectDetail.description}</p>}
-        <div className="project-detail-metrics"><div><span>Priority</span><strong>{projectDetail.priority || "—"}</strong></div><div><span>Tasks</span><strong>{projectDetail.task_count ?? projectTasks.length}</strong></div><div><span>Completed</span><strong>{projectDetail.completed_task_count ?? projectTasks.filter(t => t.status === "completed").length}</strong></div><div><span>Task Progress</span><strong>{projectDetail.task_progress ?? 0}%</strong></div></div>
-        <div className="project-progress-track"><i style={{ width: `${Math.max(0, Math.min(100, projectDetail.task_progress || 0))}%` }} /></div>
-        <div className="project-dates"><span>Baseline due <b>{projectDetail.baseline_due_date || "—"}</b></span><span>Current due <b>{projectDetail.current_due_date || "—"}</b></span><span>Forecast due <b>{projectDetail.forecast_due_date || "—"}</b></span></div>
-      </section>}
+      {workspaceTab === "overview" && <div className="project-overview-stack">
+        <section className="project-detail-overview">
+          <div className="project-overview-identity"><div><div className="detail-section-label">PROJECT OBJECTIVE</div><p className="project-objective">{projectDetail.objective || projectDetail.description || "No objective has been recorded."}</p>{projectDetail.description && projectDetail.objective && <p className="project-description">{projectDetail.description}</p>}</div><div className="project-overview-badges"><span className={`status-pill status-${projectDetail.status}`}>{projectStatusLabel(projectDetail.status)}</span><span className="status-pill">{projectDetail.status === "completed" ? "delivered" : (projectOverview?.lifecycle?.lifecycle_status?.replaceAll("_", " ") || "Lifecycle not recorded")}</span></div></div>
+          <div className="project-detail-metrics"><div><span>Priority</span><strong>{projectDetail.priority || "—"}</strong></div><div><span>Tasks</span><strong>{projectOverview?.tasks?.total ?? projectDetail.task_count ?? projectTasks.length}</strong></div><div><span>Completed</span><strong>{projectOverview?.tasks?.by_status?.completed ?? projectDetail.completed_task_count ?? projectTasks.filter(t => t.status === "completed").length}</strong></div><div><span>Task Progress</span><strong>{projectDetail.task_progress ?? 0}%</strong></div></div>
+          <div className="project-progress-track"><i style={{ width: `${Math.max(0, Math.min(100, projectDetail.task_progress || 0))}%` }} /></div>
+          <div className="project-dates"><span>Baseline due <b>{projectDetail.baseline_due_date || "—"}</b></span><span>Current due <b>{projectDetail.current_due_date || "—"}</b></span><span>Forecast due <b>{projectDetail.forecast_due_date || "—"}</b></span></div>
+        </section>
+        <section className="project-overview-grid">
+          <article className="project-overview-card"><div className="project-overview-card-title"><strong>Task Status</strong><span>{projectOverview?.tasks?.total ?? 0} total</span></div>{["not_started","in_progress","blocked","under_review","rework_required","completed","cancelled"].map(status => { const count = Number(projectOverview?.tasks?.by_status?.[status] || 0); return <div className="project-status-breakdown" key={status}><span>{taskStatusLabel(status)}</span><strong>{count}</strong></div>; })}</article>
+          <article className="project-overview-card"><div className="project-overview-card-title"><strong>Project Resources</strong><span>Current records</span></div><div className="project-overview-stat"><strong>{Math.max(projectOverview?.team?.member_count ?? 0, projectOverview?.team?.assigned_specialist_count ?? 0)}</strong><span>Assigned specialists</span></div><div className="project-overview-stat"><strong>{projectOverview?.conversations?.chat_count ?? 0}</strong><span>Project conversations</span></div><div className="project-overview-stat"><strong>{Object.values(projectOverview?.execution_runs || {}).reduce((sum, value) => sum + Number(value || 0), 0)}</strong><span>Execution runs recorded</span></div>{projectOverview?.team && <small className="project-overview-muted">{projectOverview.team.name} · {projectOverview.team.status}</small>}</article>
+          <article className="project-overview-card"><div className="project-overview-card-title"><strong>Planning & Milestones</strong><span>{projectOverview?.latest_task_plan ? `Plan v${projectOverview.latest_task_plan.version}` : "No task plan"}</span></div>{projectOverview?.latest_task_plan ? <><div className="project-overview-stat"><strong>{projectOverview.latest_task_plan.status}</strong><span>Latest task plan status</span></div><p className="project-overview-muted">{projectOverview.latest_task_plan.change_summary || "No change summary recorded."}</p></> : <p className="project-overview-muted">A task plan has not been recorded yet.</p>}{projectOverview?.milestones?.length > 0 ? <div className="project-overview-muted">{projectOverview.milestones.length} proposal milestone(s) in the approved baseline.</div> : <div className="project-overview-muted">No milestone records are linked to this project baseline.</div>}</article>
+          <article className="project-overview-card"><div className="project-overview-card-title"><strong>Needs Attention</strong><span>{projectOverview?.pending_approvals?.length || 0}</span></div>{projectOverview?.pending_approvals?.length ? projectOverview.pending_approvals.map(item => <div className="project-overview-event" key={item.id}><strong>{item.subject_type.replaceAll("_", " ")}</strong><small>{item.created_at ? new Date(item.created_at).toLocaleString() : "Pending approval"}</small></div>) : <p className="project-overview-muted">No pending approvals associated with this project were found.</p>}</article>
+          <article className="project-overview-card project-overview-events"><div className="project-overview-card-title"><strong>Recent Project Activity</strong><span>{projectOverview?.recent_events?.length || 0} events</span></div>{projectOverview?.recent_events?.length ? projectOverview.recent_events.map(event => <div className="project-overview-event" key={event.id}><strong>{String(event.action || "event").replaceAll(".", " · ").replaceAll("_", " ")}</strong><small>{event.actor_type || "system"} · {event.created_at ? new Date(event.created_at).toLocaleString() : ""}</small></div>) : <p className="project-overview-muted">No project activity has been recorded yet.</p>}</article>
+        </section>
+      </div>}
       {workspaceTab === "team" && <section className="project-task-section">
-        <div className="section-title-row"><div><h2>Project Team</h2><p>Main Agent 的团队匹配建议与能力缺口；此阶段不会启动 Specialist 执行。</p></div><button className="primary-action" onClick={generateTeamPlan} disabled={teamPlanBusy}>{teamPlanBusy ? "Analysing…" : "Generate Team Plan"}</button></div>
-        {projectTeam?.team && <div className="project-team-persisted"><div className="section-title-row"><div><h3>{projectTeam.team.name}</h3><p>正式团队记录 · {projectTeam.members?.filter(member => member.status === "active").length || 0} active members</p></div><span className={`status-pill status-${projectTeam.team.status}`}>{projectTeam.team.status}</span></div>{(projectTeam.members || []).map(member => <div className="project-team-member" key={member.id}><strong>{member.agent_name || member.agent_id}</strong><span>{member.role}</span><small>{member.responsibilities || member.selection_rationale}</small><em>{member.status}</em></div>)}</div>}
-        {!teamPlan ? <div className="project-empty compact">尚未生成团队方案。请先完成并批准 Task Plan；Main Agent 将基于已保存任务进行 Resource Analysis。</div> : <>
-          <div className="project-prompt-meta">Plan v{teamPlan.version} · {teamPlan.status} · Source: {teamPlan.analysis_method} · Model: {teamPlan.model_used || "—"}</div>
-          {teamPlan.project_summary && <p className="project-objective">{teamPlan.project_summary}</p>}
-          <div className="project-task-table"><div className="project-task-row project-task-header"><span>Required Capability</span><span>Suggested Agent</span><span>Model</span><span>Status</span></div>{(teamPlan.matches || []).map(match => <div className="project-task-row" key={match.required_capability}><strong>{match.required_capability}</strong><span>{match.candidates?.[0]?.agent_name || "—"}</span><span>{match.candidates?.[0]?.model || "—"}</span><span><i className={`task-status-dot task-${match.candidates?.[0]?.status === "ready" ? "completed" : "blocked"}`} />{match.candidates?.[0]?.status || match.status || "needs_review"}</span></div>)}</div>
-          {(teamPlan.workstreams || []).length > 0 && <><h3>Proposed Workstreams</h3>{teamPlan.workstreams.map((stream, index) => <div className="project-task-row" key={`${stream.name}-${index}`}><div><strong>{stream.name}</strong><small>{stream.objective}</small><small>Capabilities: {(stream.required_capabilities || []).map(c => c.capability_id).join(", ") || "None"}</small><small>Tools: {(stream.required_tools || []).map(t => t.name || t.tool_id || t.function_name || t.tool).join(", ") || "None"}</small></div><span>{Math.round((stream.confidence || 0) * 100)}% confidence</span><span>{(stream.candidate_agents || []).map(a => `${a.agent_name} (${a.status})`).join(", ") || "No candidate"}</span></div>)}</>}
-          {(teamPlan.capability_gaps || []).length > 0 && <><h3>Capability / Configuration Gaps</h3>{(teamPlan.capability_gaps || []).map(gap => <div className="project-error" key={gap.gap_id}><strong>{gap.gap_type}: {gap.required_capability}</strong><p>{gap.reason}</p><small>{gap.recommendation}</small></div>)}</>}
-          {(teamPlan.risks || []).length > 0 && <><h3>Risks</h3><ul>{teamPlan.risks.map((item, index) => <li key={index}>{item}</li>)}</ul></>}
-          {(teamPlan.assumptions || []).length > 0 && <><h3>Assumptions</h3><ul>{teamPlan.assumptions.map((item, index) => <li key={index}>{item}</li>)}</ul></>}
-          {(teamPlan.questions_for_owner || []).length > 0 && <><h3>Questions for Product Owner</h3><ul>{teamPlan.questions_for_owner.map((item, index) => <li key={index}>{item}</li>)}</ul></>}
-          <div className="page-actions"><button className="primary-action" onClick={approveTeamPlan} disabled={teamPlan.status === "owner_approved" || capabilityGaps.some(g => g.status !== "resolved")}>Approve Team Plan</button><span className="prototype-note">批准团队方案不等于项目执行授权。配置变更后请重新生成方案，以刷新模型、Tool 和权限校验结果。</span></div>
-          {teamPlan.status === "owner_approved" && <div className="page-actions"><button className="primary-action" onClick={formProjectTeam} disabled={teamFormationBusy}>{teamFormationBusy ? "Forming Team…" : projectTeam?.team ? "Reconcile Team Members" : "Create Formal Team"}</button><span className="prototype-note">仅将已批准方案中状态为 Ready 的 Agent 写入正式 Team Member 记录；不会启动任务执行。</span></div>}
-        </>}
-        {capabilityGaps.length > 0 && <div><h3>Product Owner Capability Requests</h3>{capabilityGaps.map(gap => <div className="project-task-row" key={gap.gap_id}><div><strong>{gap.required_capability}</strong><small>{gap.reason}</small></div><span className={`status-pill ${gap.status === "open" ? "status-pending" : "status-done"}`}>{gap.status}</span>{gap.status === "open" && <div className="page-actions"><button className="secondary-action" onClick={() => decideCapabilityGap(gap.gap_id, "resolved")}>Mark resolved</button><button className="secondary-action" onClick={() => decideCapabilityGap(gap.gap_id, "deferred")}>Defer</button><button className="secondary-action" onClick={() => decideCapabilityGap(gap.gap_id, "rejected")}>Reject</button></div>}</div>)}</div>}
-      </section>}
-      {workspaceTab === "tasks" && <section className="project-task-section"><div className="section-title-row"><div><h2>Project Tasks</h2><p>Task Decomposition、Dependency Analysis 与 Rolling Planning</p></div><div className="page-actions"><button className="secondary-action" onClick={refreshTaskPlan}>Refresh Analysis</button><button className="primary-action" onClick={saveTaskPlanVersion} disabled={!projectTasks.length || taskPlanBusy}>{taskPlanBusy ? "Saving…" : "Submit Task Plan"}</button></div></div>
-        {taskPlanAnalysis && <div className="task-plan-analysis"><span>{taskPlanAnalysis.task_count} tasks</span><span>{taskPlanAnalysis.dependency_count} dependencies</span><span>{taskPlanAnalysis.has_dependency_cycle ? "Dependency cycle detected" : "Dependency graph valid"}</span><span>{taskPlanAnalysis.unassigned_task_ids?.length || 0} unassigned</span></div>}
-        {taskPlanVersions.length > 0 && <div className="task-plan-versions"><div className="task-plan-versions-heading"><strong>Task Plan Versions</strong><small>Version history · select a version to inspect its saved snapshot</small></div>{taskPlanVersions.map(version => <div className="task-plan-version-row" key={version.id}><button type="button" className="task-plan-version-view" onClick={() => viewTaskPlanVersion(version.id)} disabled={taskPlanVersionLoading}><span>v{version.version}</span><em className={`plan-version-status status-${version.status}`}>{version.status.replaceAll("_", " ")}</em><small>{version.change_summary || "—"}</small><span className="version-view-hint">View details →</span></button>{["draft", "pending_approval"].includes(version.status) && <button className="secondary-action" disabled={taskPlanBusy} onClick={() => approveTaskPlanVersion(version.id)}>Approve</button>}</div>)}</div>}
-        {projectTasks.length ? <div className="project-task-table"><div className="project-task-row project-task-header"><span>Task</span><span>Assigned Agent</span><span>Priority</span><span>Status</span><span>Due</span></div>{projectTasks.map(task => <div className="project-task-row" key={task.id}><div className="task-name-cell"><strong>{task.name}</strong>{task.description && <small>{task.description}</small>}</div><span>{task.assigned_agent || "Unassigned"}</span><span className={`priority-text priority-${task.priority}`}>{task.priority || "—"}</span><span><i className={`task-status-dot task-${task.status}`} />{taskStatusLabel(task.status)}</span><span>{task.planned_due || task.forecast_due || "—"}</span></div>)}</div> : <div className="project-empty compact">No tasks have been added to this project yet.</div>}
+        <div className="section-title-row"><div><h2>Project Team</h2><p>Specialists assigned to this Project's Tasks. Updates automatically during execution; manage all Specialists on the Agents page.</p></div><button className="secondary-action" onClick={refreshExecutionOverview} disabled={executionBusy}>Refresh Team</button></div>
+        <h3>Assigned Specialists</h3>
+        {(projectTeam?.assigned_specialists || []).length ? <div className="project-task-table"><div className="project-task-row project-task-header"><span>Specialist</span><span>Role</span><span>Assigned Tasks</span><span>Agent Status</span></div>{projectTeam.assigned_specialists.map(agent => <div className="project-task-row" key={agent.agent_id}><div className="task-name-cell"><strong>{agent.agent_name}</strong><small>{agent.agent_id}</small></div><span>{agent.agent_role || "Specialist"}</span><span>{agent.assigned_task_count}<small>{agent.assigned_task_names || ""}</small></span><span>{agent.agent_status}</span></div>)}</div> : <div className="project-empty compact">No active Specialist task assignments have been persisted. Available Specialists are listed above; tasks will appear here only after the backend confirms their assignments.</div>}
+        {projectTeam?.team && <><h3>Formal Team</h3><div className="project-team-persisted"><div className="section-title-row"><div><strong>{projectTeam.team.name}</strong><p>{projectTeam.members?.filter(member => member.status === "active").length || 0} active formal members</p></div><span className={`status-pill status-${projectTeam.team.status}`}>{projectTeam.team.status}</span></div>{(projectTeam.members || []).map(member => <div className="project-team-member" key={member.id}><strong>{member.agent_name || member.agent_id}</strong><span>{member.role}</span><small>{member.responsibilities || member.selection_rationale}</small><em>{member.status}</em></div>)}</div></>}
+        {teamPlan && <><h3>Resource Analysis</h3><div className="project-prompt-meta">Plan v{teamPlan.version} · {teamPlan.status} · {teamPlan.analysis_method} · {teamPlan.model_used || "—"}</div>{teamPlan.project_summary && <p className="project-objective">{teamPlan.project_summary}</p>}{(teamPlan.capability_gaps || []).length > 0 && (teamPlan.capability_gaps || []).map(gap => <div className="project-error" key={gap.gap_id}><strong>{gap.gap_type}: {gap.required_capability}</strong><p>{gap.reason}</p><small>{gap.recommendation}</small></div>)}</>}
       </section>}
       {workspaceTab === "execution" && <section className="project-task-section project-execution-section">
-        <div className="section-title-row"><div><h2>Autonomous Project Execution</h2><p>Main Agent orchestration · serial Specialist dispatch · result review</p></div><button className="secondary-action" onClick={refreshExecutionOverview} disabled={executionBusy}>Refresh</button></div>
-        <div className="task-plan-analysis"><span>{executionOverview?.execution_authorized ? "Execution authorised" : "Execution not authorised"}</span><span>{executionOverview?.task_total ?? projectTasks.length} tasks</span><span>{executionOverview?.completed_tasks ?? 0} completed</span><span>{executionOverview?.progress_percent ?? 0}% progress</span><span>Single-model · Serial</span></div>
-        {!executionOverview?.active_project_prompt && <div className="project-error"><strong>Project Prompt (P4) is not active.</strong><p>Activate a Project Prompt version before starting execution. Formal project approval plus the Start command records the one-time execution authorisation.</p></div>}
-        <div className="page-actions"><button className="primary-action" disabled={executionBusy || !executionOverview?.active_project_prompt || !["formal_project_approved", "execution_authorized", "in_progress"].includes(executionOverview?.lifecycle_status)} onClick={() => runExecutionAction(`/v1/projects/${selectedProjectId}/execution/start`)}>{executionBusy ? "Working…" : executionOverview?.active_run ? "Continue Project Execution" : "Start & Dispatch First Task"}</button><button className="secondary-action" disabled={executionBusy || !executionOverview?.execution_authorized} onClick={() => runExecutionAction(`/v1/projects/${selectedProjectId}/execution/plan-assignments`)}>Auto-assign Specialists</button><button className="secondary-action" disabled={executionBusy || !executionOverview?.active_run} onClick={() => runExecutionAction(`/v1/projects/${selectedProjectId}/execution/advance`)}>Run Next Ready Task</button><button className="secondary-action" disabled={executionBusy} onClick={refreshExecutionOverview}>Refresh Status</button></div>
-        <h3>Ready Tasks</h3>
-        {(executionOverview?.ready_tasks || []).length ? <div className="project-task-table"><div className="project-task-row project-task-header"><span>Task</span><span>Assigned Specialist</span><span>Priority</span><span>Status</span><span>Action</span></div>{executionOverview.ready_tasks.map(task => <div className="project-task-row" key={task.id}><div className="task-name-cell"><strong>{task.name}</strong><small>{task.description || task.completion_criteria}</small></div><span>{task.assigned_agent_name || task.assigned_agent_id || "Unassigned"}</span><span>{task.priority}</span><span>{task.status}</span><span><button className="primary-action" disabled={executionBusy || !task.assigned_agent_id} onClick={() => executeProjectTask(task.id)}>Execute</button></span></div>)}</div> : <div className="project-empty compact">No dependency-ready tasks are currently available. Check task dependencies, assignments, and execution status.</div>}
-        <h3>Recent Specialist Executions</h3>
-        {(executionOverview?.recent_executions || []).length ? <div className="project-execution-results">{executionOverview.recent_executions.map(item => <article className="project-task-row" key={item.execution_id}><div><strong>{projectTasks.find(task => task.id === item.task_id)?.name || item.task_id}</strong><small>Attempt {item.attempt_number} · {item.execution_status} · {item.started_at}</small>{item.result_text && <p>{item.result_text}</p>}{item.error_message && <small className="project-error-text">{item.error_message}</small>}{item.review_comment && <small>{item.review_comment}</small>}</div><span>{item.agent_id || "Agent unavailable"}</span><span>{item.review_status || "—"}</span>{item.review_status === "pending" && <div className="page-actions"><button className="primary-action" disabled={executionBusy} onClick={() => reviewProjectTask(item.task_id, "accept")}>Accept</button><button className="secondary-action" disabled={executionBusy} onClick={() => reviewProjectTask(item.task_id, "revise")}>Request Revision</button><button className="secondary-action" disabled={executionBusy} onClick={() => reviewProjectTask(item.task_id, "reject")}>Reject</button></div>}</article>)}</div> : <div className="project-empty compact">No Specialist execution records yet.</div>}
+        <div className="section-title-row"><div><h2>Execution</h2><p>Project progress, background runtime and the current Task Plan.</p></div><button className="secondary-action" onClick={refreshExecutionOverview} disabled={executionBusy}>Refresh</button></div>
+        <section className="execution-overview-panel"><div className="execution-section-heading"><strong>Overview</strong><span>{executionOverview?.task_total ?? projectTasks.length} Tasks</span></div><div className="execution-kpi-grid"><div><strong>{executionOverview?.task_total ?? projectTasks.length}</strong><span>Total Tasks</span></div><div><strong>{executionOverview?.completed_tasks ?? 0}</strong><span>Completed</span></div><div><strong>{executionOverview?.task_counts?.in_progress ?? 0}</strong><span>In Progress</span></div><div><strong>{executionOverview?.task_counts?.not_started ?? 0}</strong><span>Pending</span></div></div><div className="execution-progress-meta"><span>Task Completion</span><strong>{executionOverview?.progress_percent ?? 0}%</strong></div><div className="execution-progress-track"><span style={{ width: `${Math.max(0, Math.min(100, Number(executionOverview?.progress_percent || 0)))}%` }} /></div></section>
+        <section className="project-qa-panel"><div className="execution-section-heading"><strong>Project QA</strong><span>{(executionOverview?.qa_reviews || []).filter(item => !item.task_id).length} project-level reviews</span></div>{(executionOverview?.qa_reviews || []).filter(item => !item.task_id).length ? (executionOverview.qa_reviews.filter(item => !item.task_id).slice(0,4).map(item => <article className="project-qa-review-row" key={item.id}><div><strong>{item.test_level} · {item.status}</strong><small>{item.reviewer_name || "QA Agent"} · {item.created_at}</small></div><p>{item.summary || "No summary recorded."}</p></article>)) : <p className="runtime-monitor-note">No integration, system, regression or final delivery QA records yet.</p>}</section>
+        <section className="runtime-monitor-panel"><div className="execution-section-heading"><strong>Runtime Monitor</strong><span className={`runtime-health ${executionOverview?.dispatch_worker_running ? "is-running" : "is-idle"}`}>{executionOverview?.dispatch_worker_running ? "Worker Running" : executionOverview?.latest_run?.status === "paused" ? "Paused" : executionOverview?.latest_run?.status === "failed" ? "Failed" : executionOverview?.active_run ? "Run Active" : "Idle"}</span></div><div className="runtime-monitor-grid"><div><span>Orchestrator</span><strong>{executionOverview?.dispatch_worker_running ? "Running" : executionOverview?.latest_run?.status === "paused" ? "Paused" : executionOverview?.latest_run?.status === "failed" ? "Failed" : executionOverview?.active_run ? "Active" : "Idle"}</strong></div><div><span>Active Execution Jobs</span><strong>{(executionOverview?.recent_executions || []).filter(item => ["queued", "starting", "running", "in_progress", "waiting", "retrying"].includes(String(item.execution_status).toLowerCase())).length}</strong></div><div><span>Agents Working</span><strong>{(projectTeam?.assigned_specialists || []).filter(agent => String(agent.agent_status).toLowerCase() === "busy").length}</strong></div><div><span>Queue / Pending Tasks</span><strong>{executionOverview?.task_counts?.not_started ?? 0}</strong></div><div><span>Model Runtime</span><strong>{executionOverview?.dispatch_worker_running ? "Worker may be invoking model" : "Not observed / idle"}</strong></div><div><span>Runtime Mode</span><strong>{executionOverview?.execution_mode === "single_model_serial" ? "Serial" : executionOverview?.execution_mode || "—"}</strong></div></div><p className="runtime-monitor-note">Runtime indicators are based on persisted execution state and worker availability. Model unloaded/idle does not by itself indicate failure.</p></section>
+        {!executionOverview?.active_project_prompt && !["completed", "cancelled"].includes(projectDetail?.status) && <div className="project-error"><strong>Project Prompt (P4) is not active.</strong><p>The initial P4 baseline is activated automatically when the Product Owner starts execution.</p></div>}
+        <div className="page-actions"><button className="primary-action" disabled={executionBusy || !executionOverview?.active_project_prompt || !["formal_project_approved", "execution_authorized", "in_progress"].includes(executionOverview?.lifecycle_status) || (executionOverview?.task_total > 0 && executionOverview?.completed_tasks === executionOverview?.task_total)} onClick={() => runExecutionAction(`/v1/projects/${selectedProjectId}/execution/start`)}>{executionBusy ? "Starting…" : executionOverview?.task_total > 0 && executionOverview?.completed_tasks === executionOverview?.task_total ? "Project Tasks Completed" : (executionOverview?.active_run || executionOverview?.latest_run?.status === "paused") ? "Continue Project Execution" : "Start Project Execution"}</button><span className="prototype-note">Background execution status refreshes automatically. Polling does not create activity logs.</span></div>
+        <section className="task-plan-panel"><div className="task-plan-panel-heading"><div><h3>Task Plan</h3><small>Current plan · latest task baseline</small></div><button type="button" className="secondary-action" onClick={() => setShowPlanHistory(value => !value)}>{showPlanHistory ? "Hide Change History" : "Plan Change History"}</button></div>
+          {showPlanHistory && <div className="task-plan-history-inline">{taskPlanVersions.length ? taskPlanVersions.map(version => <button type="button" className="task-plan-history-item" key={version.id} onClick={() => viewTaskPlanVersion(version.id)} disabled={taskPlanVersionLoading}><strong>Change {version.version}</strong><span>{version.created_at || ""}</span><small>{version.change_summary || version.status || "Plan updated"}</small></button>) : <p>No plan change history available.</p>}</div>}
+          {taskPlanAnalysis && <div className="task-plan-analysis task-plan-analysis-compact"><span>Dependencies: {taskPlanAnalysis.dependency_count}</span><span>{taskPlanAnalysis.has_dependency_cycle ? "Dependency cycle detected" : "Dependency graph valid"}</span><span>{taskPlanAnalysis.unassigned_task_ids?.length || 0} unassigned</span></div>}
+          {projectTasks.length ? <div className="project-task-table execution-task-table"><div className="project-task-row project-task-header"><span>Task</span><span>Assigned Agent</span><span>Start Time</span><span>End Time</span><span>Status</span></div>{projectTasks.map(task => <button type="button" className="project-task-row execution-task-row" key={task.id} onClick={() => { setSelectedExecutionTask(task); setTaskDetailTab("steps"); }}><div className="task-name-cell"><strong>{task.name}</strong><small>{task.description || task.completion_criteria}</small></div><span>{task.assigned_agent || "Unassigned"}</span><span>{task.actual_started_at || task.started_at || task.start_date || "—"}</span><span>{task.actual_completed_at || task.completed_at || task.end_date || "—"}</span><span className="task-status-stack"><span><i className={`task-status-dot task-${task.status}`} />{taskStatusLabel(task.status)}</span>{task.qa_required ? <small className={`qa-inline-status qa-${task.qa_status || "not_tested"}`}>QA: {String(task.qa_status || "not_tested").replaceAll("_", " ")}</small> : null}</span></button>)}</div> : <div className="project-empty compact">No Project Tasks have been persisted. Ask Main Agent to continue project preparation; task planning is handled through the Project conversation.</div>}
+        </section>
       </section>}
+      {selectedExecutionTask && <div className="task-plan-version-backdrop" role="presentation" onClick={() => setSelectedExecutionTask(null)}><section className="task-detail-modal" role="dialog" aria-modal="true" aria-label={`Task details: ${selectedExecutionTask.name}`} onClick={event => event.stopPropagation()}><header><div><span>TASK DETAIL</span><h2>{selectedExecutionTask.name}</h2><p>{selectedExecutionTask.assigned_agent || "Unassigned"} · {taskStatusLabel(selectedExecutionTask.status)}</p></div><button className="icon-button" onClick={() => setSelectedExecutionTask(null)} aria-label="Close">×</button></header><nav className="task-detail-tabs"><button className={taskDetailTab === "steps" ? "active" : ""} onClick={() => setTaskDetailTab("steps")}>Steps</button><button className={taskDetailTab === "jobs" ? "active" : ""} onClick={() => setTaskDetailTab("jobs")}>Execution Jobs</button><button className={taskDetailTab === "qa" ? "active" : ""} onClick={() => setTaskDetailTab("qa")}>QA &amp; Tests</button><button className={taskDetailTab === "results" ? "active" : ""} onClick={() => setTaskDetailTab("results")}>Results</button></nav><div className="task-detail-content">{taskDetailTab === "steps" && <><p>{selectedExecutionTask.description || selectedExecutionTask.completion_criteria || "No task step details have been recorded."}</p><dl><dt>Priority</dt><dd>{selectedExecutionTask.priority || "—"}</dd><dt>Start</dt><dd>{selectedExecutionTask.actual_started_at || selectedExecutionTask.started_at || selectedExecutionTask.start_date || "—"}</dd><dt>End</dt><dd>{selectedExecutionTask.actual_completed_at || selectedExecutionTask.completed_at || selectedExecutionTask.end_date || "—"}</dd></dl></>}{taskDetailTab === "jobs" && ((executionOverview?.recent_executions || []).filter(item => item.task_id === selectedExecutionTask.id).length ? (executionOverview.recent_executions.filter(item => item.task_id === selectedExecutionTask.id).map(item => <article className="task-detail-job" key={item.execution_id}><strong>Attempt {item.attempt_number} · {item.execution_status}</strong><small>{item.agent_id || "Agent unavailable"} · {item.started_at || "Start unknown"} · {item.completed_at || "Not completed"}</small>{item.error_message && <p className="project-error-text">{item.error_message}</p>}{item.result_text && <p>{item.result_text}</p>}</article>)) : <p>No Execution Jobs recorded for this Task.</p>)}{taskDetailTab === "qa" && <><div className="task-qa-summary"><strong>QA Status</strong><span className={`status-pill status-${selectedExecutionTask.qa_status || "not_tested"}`}>{String(selectedExecutionTask.qa_status || "not_tested").replaceAll("_", " ")}</span><p>Task execution and QA verification are tracked separately. An interrupted or failed latest Job cannot pass QA.</p></div>{((executionOverview?.qa_reviews || []).filter(item => item.task_id === selectedExecutionTask.id)).length ? (executionOverview.qa_reviews.filter(item => item.task_id === selectedExecutionTask.id).map(item => <article className="task-detail-job" key={item.id}><strong>{item.test_level} · {item.status}</strong><small>{item.reviewer_name || "QA reviewer unavailable"} · {item.created_at}</small><p>{item.summary || "No QA summary recorded."}</p>{(item.findings || []).map((finding, index) => <small key={index}>{finding}</small>)}</article>)) : <p>No QA test records have been recorded for this Task.</p>}</>}{taskDetailTab === "results" && <><p>{selectedExecutionTask.completion_criteria || "Completion criteria not specified."}</p>{(executionOverview?.recent_executions || []).filter(item => item.task_id === selectedExecutionTask.id).map(item => <article className="task-detail-job" key={item.execution_id}><strong>{item.review_status || item.execution_status}</strong><p>{item.result_text || item.error_message || "No result text recorded."}</p>{item.review_comment && <small>{item.review_comment}</small>}</article>)}</>}</div></section></div>}
       {selectedTaskPlanVersion && <div className="task-plan-version-backdrop" role="presentation" onClick={() => setSelectedTaskPlanVersion(null)}><section className="task-plan-version-modal" role="dialog" aria-modal="true" aria-label={`Task Plan version ${selectedTaskPlanVersion.version}`} onClick={event => event.stopPropagation()}><header><div><span>HISTORICAL TASK PLAN</span><h2>Version {selectedTaskPlanVersion.version}</h2><p>{selectedTaskPlanVersion.status} · {selectedTaskPlanVersion.created_at || ""}</p></div><button className="icon-button" onClick={() => setSelectedTaskPlanVersion(null)} aria-label="Close">×</button></header><div className="task-plan-version-summary">{selectedTaskPlanVersion.change_summary || "No change summary"}</div><div className="task-plan-version-content"><h3>Tasks ({selectedTaskPlanVersion.snapshot?.tasks?.length || 0})</h3>{(selectedTaskPlanVersion.snapshot?.tasks || []).map((task, index) => <article className="task-plan-history-task" key={task.id || index}><div><strong>{task.name || "Untitled task"}</strong><small>{task.description || task.completion_criteria || "No description recorded"}</small></div><span>{task.priority || "medium"}</span><span>{task.status || "not_started"}</span></article>)}<h3>Dependencies ({selectedTaskPlanVersion.snapshot?.dependencies?.length || 0})</h3>{(selectedTaskPlanVersion.snapshot?.dependencies || []).length ? (selectedTaskPlanVersion.snapshot.dependencies).map((edge, index) => { const tasks = selectedTaskPlanVersion.snapshot.tasks || []; const from = tasks.find(task => task.id === edge.task_id)?.name || edge.task_id; const to = tasks.find(task => task.id === edge.depends_on_task_id)?.name || edge.depends_on_task_id; return <div className="task-plan-history-dependency" key={edge.id || index}>{from} depends on {to}</div>; }) : <p className="task-plan-history-empty">No dependencies in this version.</p>}</div><footer><span>This is a read-only historical snapshot. It does not change the active task list.</span><button className="secondary-action" onClick={() => setSelectedTaskPlanVersion(null)}>Close</button></footer></section></div>}
       {workspaceTab === "prompt" && <section className="project-task-section project-prompt-section">
         <div className="section-title-row"><div><h2>Project Prompt (P4)</h2><p>此文件由 Project ID 唯一关联，并由该项目内所有 Agent 共享。</p></div><span className={`status-pill ${projectPrompt?.status === "active" ? "status-done" : "status-pending"}`}>{projectPrompt?.status || "Loading"}</span></div>
-        {promptLoading ? <div className="project-empty compact">Loading Project Prompt…</div> : <>
+        {promptLoading ? <div className="project-empty compact">Loading Project Prompt…</div> : !projectPrompt ? <div className="project-empty compact"><p>此项目尚未初始化 Project Prompt。初始化只创建项目级 Prompt 草稿，不会调用模型。</p><button className="primary-action" onClick={initializeProjectPrompt}>Initialize Project Prompt</button></div> : <>
           <div className="project-prompt-meta">Project ID: {selectedProjectId} · Candidate version: {projectPrompt?.version || 0} · Active version: {projectPrompt?.active_version || "None"} · Status: {projectPrompt?.status || "missing"}</div>
           <div className="project-prompt-history project-prompt-history-list"><strong>Version history</strong><p className="project-prompt-history-hint">选择版本查看内容；编辑并保存会创建一个新的候选版本，不会改写历史版本。</p>{promptVersions.map(item => <button type="button" className={`project-prompt-version-row ${Number(item.version) === Number(projectPrompt?.active_version) ? "is-active-version" : ""}`} key={item.version} onClick={() => openPromptVersion(item.version)}><span className="project-prompt-version-name">v{item.version} · {item.status}{Number(item.version) === Number(projectPrompt?.active_version) ? " · CURRENT P4" : ""}</span><small>{item.change_summary || "—"}</small><span className="project-prompt-version-open">View / Edit →</span></button>)}</div>
           <div className="project-prompt-policy-note">Agents use the <strong>Active P4 version</strong>. A newer pending candidate does not replace the active prompt until Product Owner approval. If no version has ever been activated, the initial pending baseline is supplied with an explicit draft status.</div>
@@ -1688,16 +1982,16 @@ function Dashboard({ onChatsChanged, onProjectSelection, projectBackSignal }) {
   </div>;
 
   return <div className="dashboard-page"><div className="page-heading"><div><div className="eyebrow">PROJECT MANAGEMENT</div><h1>Projects</h1><p>查询已正式立项的项目，并查看项目计划、任务和执行情况。</p></div><button className="secondary-action" onClick={loadProjects} disabled={loading}>↻ Refresh</button></div>
-    <section className="project-search-panel"><div className="project-search-controls"><label className="project-search-input"><span>⌕</span><input value={search} onChange={e => setSearch(e.target.value)} placeholder="Search projects by name or objective…" /></label><select value={statusFilter} onChange={e => setStatusFilter(e.target.value)} aria-label="Filter projects by status"><option value="all">All statuses</option><option value="planning">Planning</option><option value="active">Active</option><option value="on_hold">On Hold</option><option value="completed">Completed</option><option value="closed">Closed</option><option value="cancelled">Cancelled</option></select></div>
+    <section className="project-search-panel"><div className="project-search-controls"><label className="project-search-input"><span>⌕</span><input value={search} onChange={e => setSearch(e.target.value)} placeholder="Search projects by name or objective…" /></label><select value={statusFilter} onChange={e => setStatusFilter(e.target.value)} aria-label="Filter projects by status"><option value="all">All statuses</option><option value="New">New</option><option value="Pending Approval">Pending Approval</option><option value="Ready to Start">Ready to Start</option><option value="Executing">Executing</option><option value="Paused">Paused</option><option value="Blocked">Blocked</option><option value="Failed">Failed</option><option value="Completed">Completed</option><option value="Archived">Archived</option></select></div>
       <div className="project-list-summary"><span>{filtered.length} project(s)</span><span>Only approved, formally created projects are listed here.</span></div>
       {error && <div className="project-error">{error}</div>}
-      {loading ? <div className="project-empty">Loading projects…</div> : filtered.length ? <div className="project-list">{filtered.map(project => <button className="project-list-item" key={project.id} onClick={() => openProject(project.id)}><div className="project-list-main"><div className="project-list-title"><strong>{project.name}</strong><span className={`status-pill status-${project.status}`}>{projectStatusLabel(project.status)}</span></div><p>{project.objective || project.description || "No project objective recorded."}</p><div className="project-list-meta"><span>Priority: <b>{project.priority || "—"}</b></span><span>Tasks: <b>{project.completed_task_count || 0}/{project.task_count || 0}</b></span><span>Team: <b>{project.team_count || 0}</b></span><span>Chats: <b>{project.chat_count || 0}</b></span><span>Updated: <b>{project.updated_at ? new Date(project.updated_at).toLocaleDateString() : "—"}</b></span></div></div><span className="project-open-indicator">View details →</span></button>)}</div> : <div className="project-empty"><div className="project-empty-icon">▤</div><strong>{projects.length ? "No matching projects" : "No projects yet"}</strong><p>{projects.length ? "Try changing the search term or status filter." : "Approved projects created by Main Agent will appear here. Start in Chat & Inquiry to discuss a project proposal."}</p></div>}
+      {loading ? <div className="project-empty">Loading projects…</div> : filtered.length ? <div className="project-list">{filtered.map(project => <button className="project-list-item" key={project.id} onClick={() => openProject(project.id)}><div className="project-list-main"><div className="project-list-title"><strong>{project.name}</strong><span className={`status-pill ${projectStatusClass(projectDisplayStatus(project))}`}>{projectDisplayStatus(project)}</span></div><p>{project.objective || project.description || "No project objective recorded."}</p><div className="project-list-meta"><span>Priority: <b>{project.priority || "—"}</b></span><span>Tasks: <b>{project.completed_task_count || 0}/{project.task_count || 0}</b></span><span>Team: <b>{project.team_count || 0}</b></span><span>Chats: <b>{project.chat_count || 0}</b></span><span>Updated: <b>{project.updated_at ? new Date(project.updated_at).toLocaleDateString() : "—"}</b></span></div></div><span className="project-open-indicator">View details →</span></button>)}</div> : <div className="project-empty"><div className="project-empty-icon">▤</div><strong>{projects.length ? "No matching projects" : "No projects yet"}</strong><p>{projects.length ? "Try changing the search term or status filter." : "Approved projects created by Main Agent will appear here. Start in Chat & Inquiry to discuss a project proposal."}</p></div>}
     </section>
   </div>;
 }
 
 function WorkspacePage({ files, workspace, renderTree, onUpload, onCreateFolder }) {
-  return <div className="standard-page"><div className="page-heading"><div><div className="eyebrow">LOCAL FILES</div><h1>Workspace</h1><p>管理本地工作区文件和项目交付物。</p></div><div className="page-actions"><button className="secondary-action" onClick={onCreateFolder}>＋ New Folder</button><button className="primary-action" onClick={onUpload}>↑ Upload Files</button></div></div><section className="simple-panel workspace-page-panel"><div className="workspace-location">▰ {workspace}</div><div className="workspace-page-tree">{files.length ? renderTree(files) : <div className="workspace-empty">Workspace is empty</div>}</div><p className="prototype-note">文件操作仍使用现有 Workspace API。</p></section></div>;
+  return <div className="standard-page"><div className="page-heading"><div><div className="eyebrow">LOCAL FILES</div><h1>Workspace</h1><p>管理本地工作区文件和项目交付物。</p></div><div className="page-actions"><button className="secondary-action" onClick={onCreateFolder}>＋ New Folder</button><button className="primary-action" onClick={onUpload}>↑ Upload Files</button></div></div><section className="simple-panel workspace-page-panel"><div className="workspace-location">▰ {workspace}</div><div className="workspace-page-tree">{files.length ? renderTree(files) : <div className="workspace-empty">Workspace is empty</div>}</div></section></div>;
 }
 
 function CapabilitiesPage() {
@@ -1931,9 +2225,11 @@ function AgentManagementPage({ models, modelsLoading, modelsError, onRefreshMode
     } catch (err) { setError(err.message); }
   }
   async function deleteAgent(agent) {
-    if (!agent.is_custom) return;
-    if (!window.confirm(`Delete ${agent.display_name}? This cannot be undone.`)) return;
-    try { await request(`/agents/${agent.agent_id}`, { method: "DELETE" }); setNotice("Agent deleted."); await load(); }
+    const warning = agent.is_custom
+      ? `Delete custom Agent “${agent.display_name}”? Its custom configuration will be removed.`
+      : `Permanently delete predefined Agent “${agent.display_name}” and its Markdown role file? This cannot be undone.`;
+    if (!window.confirm(warning)) return;
+    try { await request(`/agents/${agent.agent_id}`, { method: "DELETE" }); setNotice("Agent permanently deleted."); await load(); }
     catch (err) { setError(err.message); }
   }
   const grouped = agents.reduce((acc, agent) => {
@@ -1961,44 +2257,47 @@ function AgentManagementPage({ models, modelsLoading, modelsError, onRefreshMode
           <span className={`status-pill ${agent.enabled ? "status-done" : "status-pending"}`}>{agent.enabled ? "Enabled" : "Disabled"}</span>
           <button className="secondary-action" onClick={() => startEdit(agent)}>Edit</button>
           <button className="secondary-action" onClick={() => toggleAgent(agent)}>{agent.enabled ? "Disable" : "Enable"}</button>
-          {agent.is_custom && <button className="secondary-action danger-action" onClick={() => deleteAgent(agent)}>Delete</button>}
+          <button className="secondary-action danger-action" onClick={() => deleteAgent(agent)}>Delete</button>
         </div>)}
       </div>) : <div className="settings-info">No Specialist Agents registered.</div>}
     </section>
 
-    {editing && <section className="settings-card agent-editor-card">
-      <div className="service-line"><div><h2 style={{ margin: 0 }}>{editing.mode === "create" ? "Add Specialist Agent" : `Edit ${draft.display_name}`}</h2><small>{editing.mode === "create" ? "The system will generate a unique Agent ID." : editing.isCustom ? "Custom Agent" : "Predefined Agent · Identity is protected"}</small></div><button className="secondary-action" onClick={closeEditor}>Close</button></div>
-      <form onSubmit={saveAgent} className="tool-editor-grid">
-        <label className="settings-field">Agent name *<input required maxLength={80} value={draft.display_name} onChange={e => setDraft({ ...draft, display_name: e.target.value })} placeholder="e.g. Document Analyst" /></label>
-        <label className="settings-field">Category<select value={draft.category} onChange={e => setDraft({ ...draft, category: e.target.value })}>{categories.map(category => <option key={category}>{category}</option>)}</select></label>
-        <label className="settings-field tool-field-wide">Description<textarea rows={2} maxLength={500} value={draft.description} onChange={e => setDraft({ ...draft, description: e.target.value })} placeholder="What responsibilities does this Agent handle?" /></label>
-        <label className="settings-field">Execution model *<select required value={draft.model} onChange={e => setDraft({ ...draft, model: e.target.value })}><option value="" disabled>Select installed model</option>{models.map(model => <option key={model} value={model}>{model}</option>)}</select></label>
-        <label className="settings-field">Status<select value={draft.enabled ? "enabled" : "disabled"} onChange={e => setDraft({ ...draft, enabled: e.target.value === "enabled" })}><option value="enabled">Enabled</option><option value="disabled">Disabled</option></select></label>
-        <div className="settings-field tool-field-wide"><strong>Assigned Capabilities</strong><small>选择 Agent 可以承担的业务工作。Capability 会自动继承下方列出的 Tools；未实现的能力不可分配。</small><AgentCapabilityAssignments catalog={capabilityCatalog} agent={draft} onChange={capabilities => setDraft({ ...draft, capabilities })} /></div>
-        <label className="settings-field tool-field-wide">Additional descriptive skills <small>仅用于 Main Agent 匹配任务，不授予工具权限。历史自由文本能力会保留在这里。</small><input value={(draft.capability_notes || []).join(", ")} onChange={e => setDraft({ ...draft, capability_notes: e.target.value.split(",").map(v => v.trim()).filter(Boolean) })} placeholder="OCR, document parsing, text extraction" /></label>
-        <label className="settings-field tool-field-wide">Supported task types <small>Task categories this Agent is intended to handle. Main Agent uses these as routing guidance.</small><input value={(draft.allowed_task_types || []).join(", ")} onChange={e => setDraft({ ...draft, allowed_task_types: e.target.value.split(",").map(v => v.trim()).filter(Boolean) })} placeholder="Data profiling, CSV export" /></label>
-        <div className="settings-field tool-field-wide"><strong>Direct Tool Assignment</strong><small>独立于 Capability 的额外工具授权。配置的 API Tools 只有启用后才可选择。</small><AgentToolPermissions tools={registeredTools} agent={draft} onChange={allowed_tools => setDraft({ ...draft, allowed_tools })} deniedTools={draft.denied_tools || []} onDeniedChange={denied_tools => setDraft({ ...draft, denied_tools })} /></div>
-        <div className="settings-info tool-field-wide"><strong>Permission Resolution</strong><br/>Inherited Tools: {inheritedToolNames.join(", ") || "None"}<br/>Direct Tools: {(draft.allowed_tools || []).join(", ") || "None"}<br/>Denied Tools: {(draft.denied_tools || []).join(", ") || "None"}<br/>Effective Additional Tools: {effectiveAdditionalTools.join(", ") || "None"}<br/>最终权限 = (Capability Tools ∪ Direct Tools) − Denied Tools。系统默认只读工具仍受平台 Workspace / Database 权限控制。</div>
-        <div className="settings-info tool-field-wide"><strong>Core System Access</strong><br/>Main Agent owns project management changes. Specialists receive platform-default read-only SQLite and authorised workspace access. Additional write access is granted through an assigned Capability or a Direct Tool; explicit Deny overrides both. Specialist internet access is not granted by default.</div>
-        <label className="settings-field tool-field-wide">Role Instructions (P2) *<textarea required rows={9} value={draft.role_prompt || ""} onChange={e => setDraft({ ...draft, role_prompt: e.target.value })} placeholder="Define the Agent's role, responsibilities, working principles and output requirements." /></label>
-        <div className="tool-field-wide page-actions"><button className="primary-action" disabled={saving || !models.length}>{saving ? "Saving…" : editing.mode === "create" ? "Create Agent" : "Save Changes"}</button><button type="button" className="secondary-action" onClick={closeEditor}>Cancel</button></div>
-      </form>
-    </section>}
+
+    {editing && <div className="runtime-modal-backdrop agent-modal-backdrop" role="presentation" onMouseDown={event => { if (event.target === event.currentTarget && !saving) closeEditor(); }}>
+      <section className="runtime-modal agent-editor-modal" role="dialog" aria-modal="true" aria-labelledby="agent-editor-title">
+        <div className="runtime-modal-header agent-editor-header"><div><div className="eyebrow">SPECIALIST CONFIGURATION</div><h2 id="agent-editor-title">{editing.mode === "create" ? "Add Specialist Agent" : `Edit ${draft.display_name}`}</h2><p>{editing.mode === "create" ? "Configure the Agent identity, runtime, capabilities and permissions." : editing.isCustom ? "Update this Specialist Agent's configuration." : "Predefined Agent · Identity is protected"}</p></div><button type="button" className="runtime-modal-close" onClick={closeEditor} disabled={saving} aria-label="Close">×</button></div>
+        <form onSubmit={saveAgent} className="tool-editor-grid agent-modal-form">
+          <label className="settings-field">Agent name *<input required maxLength={80} value={draft.display_name} onChange={e => setDraft({ ...draft, display_name: e.target.value })} placeholder="e.g. Document Analyst" /></label>
+          <label className="settings-field">Category<select value={draft.category} onChange={e => setDraft({ ...draft, category: e.target.value })}>{categories.map(category => <option key={category}>{category}</option>)}</select></label>
+          <label className="settings-field tool-field-wide">Description<textarea rows={2} maxLength={500} value={draft.description} onChange={e => setDraft({ ...draft, description: e.target.value })} placeholder="What responsibilities does this Agent handle?" /></label>
+          <label className="settings-field">Execution model *<select required value={draft.model} onChange={e => setDraft({ ...draft, model: e.target.value })}><option value="" disabled>Select installed model</option>{models.map(model => <option key={model} value={model}>{model}</option>)}</select></label>
+          <label className="settings-field">Status<select value={draft.enabled ? "enabled" : "disabled"} onChange={e => setDraft({ ...draft, enabled: e.target.value === "enabled" })}><option value="enabled">Enabled</option><option value="disabled">Disabled</option></select></label>
+          <section className="agent-form-section tool-field-wide"><div className="agent-section-heading"><div><h3>Assigned Capabilities</h3><p>选择 Agent 可以承担的业务工作。Capability 会自动继承对应 Tools；未实现的能力不可分配。</p></div><span className="agent-selection-count">{(draft.capabilities || []).length} selected</span></div><AgentCapabilityAssignments catalog={capabilityCatalog} agent={draft} onChange={capabilities => setDraft({ ...draft, capabilities })} /></section>
+          <label className="settings-field tool-field-wide">Additional descriptive skills <small>仅用于 Main Agent 匹配任务，不授予工具权限。</small><input value={(draft.capability_notes || []).join(", ")} onChange={e => setDraft({ ...draft, capability_notes: e.target.value.split(",").map(v => v.trim()).filter(Boolean) })} placeholder="OCR, document parsing, text extraction" /></label>
+          <label className="settings-field tool-field-wide">Supported task types <small>Main Agent uses these as routing guidance.</small><input value={(draft.allowed_task_types || []).join(", ")} onChange={e => setDraft({ ...draft, allowed_task_types: e.target.value.split(",").map(v => v.trim()).filter(Boolean) })} placeholder="Data profiling, CSV export" /></label>
+          <section className="agent-form-section tool-field-wide"><div className="agent-section-heading"><div><h3>Direct Tool Assignment</h3><p>独立于 Capability 的额外工具授权。Explicit Deny 优先于继承授权和直接授权。</p></div></div><AgentToolPermissions tools={registeredTools} agent={draft} onChange={allowed_tools => setDraft({ ...draft, allowed_tools })} deniedTools={draft.denied_tools || []} onDeniedChange={denied_tools => setDraft({ ...draft, denied_tools })} /></section>
+          <section className="agent-permission-summary tool-field-wide"><div className="agent-section-heading"><div><h3>Effective Permissions</h3><p>最终权限 = (Capability Tools ∪ Direct Tools) − Denied Tools</p></div></div><div className="agent-permission-summary-grid"><div><span>Inherited</span><strong>{inheritedToolNames.join(", ") || "None"}</strong></div><div><span>Direct grants</span><strong>{(draft.allowed_tools || []).join(", ") || "None"}</strong></div><div><span>Explicit deny</span><strong>{(draft.denied_tools || []).join(", ") || "None"}</strong></div><div><span>Effective tools</span><strong>{effectiveAdditionalTools.join(", ") || "None"}</strong></div></div></section>
+          <label className="settings-field tool-field-wide agent-prompt-field">Role Instructions (P2) *<textarea required rows={12} value={draft.role_prompt || ""} onChange={e => setDraft({ ...draft, role_prompt: e.target.value })} placeholder="Define the Agent's role, responsibilities, working principles and output requirements." /><small>这里编辑的内容会保存为该 Agent 实际使用的 Role Prompt。</small></label>
+          {error && <div className="error-banner tool-field-wide">{error}</div>}
+          <div className="agent-modal-footer tool-field-wide">{error && <div className="error-banner">{error}</div>}<div className="page-actions"><button type="button" className="secondary-action" onClick={closeEditor} disabled={saving}>Cancel</button><button className="primary-action" disabled={saving || !models.length}>{saving ? "Saving…" : editing.mode === "create" ? "Create Agent" : "Save Changes"}</button></div></div>
+        </form>
+      </section>
+    </div>}
     {error && <div className="error-banner">{error}</div>}{notice && <div className="settings-info">{notice}</div>}
     {!models.length && !modelsError && <div className="settings-info">{modelsLoading ? "Loading installed Ollama models…" : "No installed Ollama models detected."}</div>}
-    <p className="prototype-note">Main Agent is predefined and protected. Predefined Specialist Agents can be edited but not deleted. Custom Agents can be created, edited and deleted. Agent ID and timestamps are generated by the backend.</p>
   </div>;
 }
 
 function AgentCapabilityAssignments({ catalog, agent, onChange }) {
   const selected = agent.capabilities || [];
   const toggle = (id, checked) => onChange(checked ? [...new Set([...selected, id])] : selected.filter(value => value !== id));
-  return <div className="tool-permission-list">
-    {catalog.filter(item => item.assignable).map(item => <label className="settings-checkbox" key={item.capability_id}>
+  return <div className="agent-capability-grid">
+    {catalog.filter(item => item.assignable).map(item => <label className={`agent-permission-card ${selected.includes(item.capability_id) ? "selected" : ""}`} key={item.capability_id}>
       <input type="checkbox" checked={selected.includes(item.capability_id)} onChange={event => toggle(item.capability_id, event.target.checked)}/>
-      <span>{item.name} <small>{item.description} · Grants: {(item.grants_tools || []).join(", ") || "No additional tools"} · Risk: {item.risk_level}</small></span>
+      <span className="agent-permission-card-content"><span className="agent-permission-card-title">{item.name}<span className={`agent-risk risk-${String(item.risk_level || "low").toLowerCase()}`}>{item.risk_level || "Low"} risk</span></span><small>{item.description}</small><span className="agent-grants-line">Tools: {(item.grants_tools || []).join(", ") || "No additional tools"}</span></span>
     </label>)}
-    {catalog.some(item => !item.assignable) && <small>Planned capabilities are visible in the System Capabilities page but cannot be assigned until their runtime implementation is available.</small>}
+    {catalog.some(item => !item.assignable) && <div className="agent-planned-note">Planned capabilities are visible in System Capabilities but cannot be assigned until their runtime implementation is available.</div>}
+    {!catalog.some(item => item.assignable) && <div className="settings-info">No assignable capabilities are currently available.</div>}
   </div>;
 }
 
@@ -2012,13 +2311,18 @@ function AgentToolPermissions({ tools, agent, onChange, deniedTools, onDeniedCha
     { name: "workspace_modify", label: "Workspace Modify", description: "Create / write / copy / move / rename in authorised workspace", risk: "Medium" },
   ];
   const allToolNames = [...new Set(["sqlite_query", "workspace_list", "workspace_read", ...systemTools.map(item => item.name), ...tools.map(item => item.function_name)])];
-  return <div className="tool-permission-list">
-    <strong>Direct grants</strong>
-    {systemTools.map(item => <label className="settings-checkbox" key={item.name}><input type="checkbox" checked={selected.includes(item.name)} onChange={event => toggle(item.name, event.target.checked)}/><span>{item.label} <small>{item.description} · {item.risk} risk · Direct grant</small></span></label>)}
-    {tools.map(tool => <label className="settings-checkbox" key={tool.tool_id}><input type="checkbox" disabled={!tool.enabled} checked={selected.includes(tool.function_name)} onChange={event => toggle(tool.function_name, event.target.checked)}/><span>{tool.name} <small>{tool.enabled ? "Enabled · Direct grant" : "Disabled · Enable in Tool Management first"}</small></span></label>)}
-    <strong style={{ marginTop: 12 }}>Explicit Deny</strong>
-    <small>拒绝规则优先于 Capability 继承和 Direct Grant。</small>
-    {allToolNames.map(name => <label className="settings-checkbox" key={`deny-${name}`}><input type="checkbox" checked={denied.includes(name)} onChange={event => toggleDenied(name, event.target.checked)}/><span>{name} <small>Deny this tool for this Agent</small></span></label>)}
+  const ToolCard = ({ name, label, description, risk, checked, disabled, onToggle, mode }) => <label className={`agent-tool-card ${checked ? "selected" : ""} ${mode === "deny" ? "deny-card" : ""}`}>
+    <input type="checkbox" checked={checked} disabled={disabled} onChange={event => onToggle(name, event.target.checked)}/><span className="agent-tool-card-copy"><strong>{label || name}</strong><small>{description || (mode === "deny" ? "Deny this tool for this Agent" : "Enabled · Direct grant")}</small></span>{risk && <span className={`agent-risk risk-${risk.toLowerCase()}`}>{risk}</span>}
+  </label>;
+  return <div className="agent-tool-permission-groups">
+    <div className="agent-tool-group"><div className="agent-tool-group-heading"><strong>Direct grants</strong><span>{selected.length} selected</span></div><div className="agent-tool-card-grid">
+      {systemTools.map(item => <ToolCard key={item.name} {...item} checked={selected.includes(item.name)} onToggle={toggle} />)}
+      {tools.map(tool => <ToolCard key={tool.tool_id} name={tool.function_name} label={tool.name} description={tool.enabled ? "Enabled · Direct grant" : "Disabled · Enable in Tool Management first"} checked={selected.includes(tool.function_name)} disabled={!tool.enabled} onToggle={toggle} />)}
+      {!tools.length && <div className="agent-tool-empty">No custom tools registered.</div>}
+    </div></div>
+    <div className="agent-tool-group agent-deny-group"><div className="agent-tool-group-heading"><div><strong>Explicit Deny</strong><small>拒绝规则优先于 Capability 继承和 Direct Grant。</small></div><span>{denied.length} denied</span></div><div className="agent-tool-card-grid">
+      {allToolNames.map(name => <ToolCard key={`deny-${name}`} name={name} checked={denied.includes(name)} onToggle={toggleDenied} mode="deny" />)}
+    </div></div>
   </div>;
 }
 

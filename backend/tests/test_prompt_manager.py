@@ -49,3 +49,21 @@ class PromptManagerTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_main_agent_execution_instructions_automate_initial_task_plan_and_routine_setup():
+    from pathlib import Path
+    role = Path(__file__).resolve().parents[1] / "prompts" / "roles" / "main_agent.md"
+    content = role.read_text(encoding="utf-8")
+    assert "do not ask the product owner to approve routine planning" in content.lower()
+    assert "`not_assessed` is not a universal data blocker" in content
+    assert "Specialist result review is Main Agent quality control" in content
+
+
+def test_execution_start_tool_contract_no_longer_requests_routine_task_plan_approval():
+    from pathlib import Path
+    source = Path(__file__).resolve().parents[1] / "main.py"
+    content = source.read_text(encoding="utf-8")
+    assert "automatically derive and save the initial actionable Task Plan" in content
+    assert "do not ask the user to approve routine decomposition" in content
+    assert "The saved Task Plan remains pending Product Owner approval" not in content

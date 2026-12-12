@@ -11,6 +11,7 @@ from pydantic import BaseModel, Field, ValidationError
 
 from .database import connect, now_iso, new_id
 from .agents.agent_registry import AgentRegistry
+from .agent_config_paths import get_agent_state_dir, get_specialist_agents_path, get_main_agent_config_path, get_tool_registry_path
 from .project_prompts import get_project_prompt, PROMPT_ROOT
 from .capability_catalog import list_system_capabilities
 from .context.runtime_environment import build_runtime_environment, format_runtime_environment
@@ -18,13 +19,12 @@ from .tools.tool_registry import ToolRegistry
 from .core.ollama_native import ollama_native_chat
 
 router = APIRouter(prefix='/api/v1', tags=['Project Team Orchestration'])
-WORKSPACE = Path(os.getenv('AGENT_WORKSPACE', str(Path.home() / 'AgentWorkspace'))).expanduser()
-STATE = WORKSPACE / '.agent_state'
+STATE = get_agent_state_dir()
 PLANS = STATE / 'project_team_plans.json'
 GAPS = STATE / 'capability_gap_requests.json'
-AGENTS = STATE / 'specialist_agents.json'
-TOOLS = STATE / 'tools.json'
-MAIN_CONFIG = STATE / 'main_agent_config.json'
+AGENTS = get_specialist_agents_path()
+TOOLS = get_tool_registry_path()
+MAIN_CONFIG = get_main_agent_config_path()
 OLLAMA_BASE_URL = os.getenv('OLLAMA_BASE_URL', 'http://localhost:11434/v1').rstrip('/')
 OLLAMA_MODEL = os.getenv('OLLAMA_MODEL', 'qwen3:1.7b')
 
@@ -190,12 +190,9 @@ Use ONLY capability IDs, tool IDs/function names, and agent IDs present in the s
             },
             num_ctx=int(runtime_profile['num_ctx']),
         )
-    from .main import _ollama_runtime_status
-    live = await _ollama_runtime_status(model)
-    actual = live.get('actual_runtime_context')
+    from .main import _verify_post_inference_runtime_context
     expected = int(runtime_profile['num_ctx'])
-    if not live.get('loaded') or actual is None or int(actual) != expected:
-        raise RuntimeError(f'Team Planner Ollama context mismatch: expected {expected}, got {actual!r}.')
+    await _verify_post_inference_runtime_context(model, expected, 'team_planner_inference')
     content = body.get('choices', [{}])[0].get('message', {}).get('content')
     if not isinstance(content, str) or not content.strip():
         raise ValueError('Main Agent returned an empty planning response.')
@@ -395,8 +392,15 @@ async def analyze_team_plan(project_id: str):
     previous = all_plans.get(project_id, {})
     plan['version'] = int(previous.get('version', 0)) + 1
     with connect() as conn:
-        proposal_link = conn.execute('SELECT proposal_id FROM sys_project_lifecycle WHERE project_id=?', (project_id,)).fetchone()
+        proposal_link = conn.execute('SELECT proposal_id,lifecycle_status FROM sys_project_lifecycle WHERE project_id=?', (project_id,)).fetchone()
+        execution_authorized = bool(proposal_link and proposal_link['lifecycle_status'] in {'execution_authorized', 'in_progress'})
+        no_gaps = not gaps and all(item.get('status') == 'ready' for item in plan.get('proposed_team', []))
+        if execution_authorized and no_gaps:
+            plan['status'] = 'owner_approved'
+            plan['approved_at'] = now_iso()
         plan = _persist_team_plan(conn, plan, proposal_id=proposal_link['proposal_id'] if proposal_link else None, project_id=project_id)
+        if execution_authorized and no_gaps:
+            conn.execute("INSERT INTO sys_activity_logs(id,project_id,actor_type,action,details_json,created_at) VALUES(?,?, 'main_agent','team_plan.auto_approved',?,?)", (new_id(), project_id, json.dumps({'team_plan_id': plan.get('team_plan_id'), 'version': plan.get('version'), 'basis': 'previously_recorded_execution_authorization', 'gaps': 0}, ensure_ascii=False), now_iso()))
     all_plans[project_id] = plan
     _write(PLANS, all_plans)
     all_gaps = [g for g in _read(GAPS, []) if not (g.get('project_id') == project_id and g.get('status') in {'open', 'deferred'})]

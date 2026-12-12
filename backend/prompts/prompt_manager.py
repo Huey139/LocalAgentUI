@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+import re
 from pathlib import Path
 from typing import Any
 
 from ..project_prompts import load_project_prompt
 from ..context.runtime_environment import format_runtime_environment
+from .compact_profiles import compact_project_prompt
 
 PROMPT_ROOT = Path(__file__).resolve().parent
 
@@ -40,6 +42,7 @@ def assemble_runtime_prompt(
     project_catalog: list[dict[str, str]] | None = None,
     runtime_environment: dict[str, Any] | None = None,
     compact_task_planning: bool = False,
+    compact_specialist: bool = False,
 ) -> str:
     """Build the canonical P0-P6 prompt; task planning can use a bounded profile."""
     session_context = session_context or {}
@@ -64,17 +67,16 @@ def assemble_runtime_prompt(
 
     if compact_task_planning and agent_id == "main_agent":
         compact_role = (
-            "You are the Main Agent acting as Project Planner. For an existing bound Project, "
-            "read its current tasks, then decompose the approved objective and scope into a "
-            "complete, actionable task plan. Each task needs a unique task_key, concise name, "
-            "description, deliverables, completion criteria, priority and estimated effort. "
-            "Define dependencies only where required and avoid cycles. Do not create a Proposal, "
-            "placeholder task, Team, Assignment or start execution. When the user explicitly asks to write the decomposed tasks to the Task table, that request itself authorises the batch save; do not ask for redundant confirmation. Call create_project_task_plan once with the complete task list and dependencies. "
-            "The backend supplies the trusted Project ID from this Chat. Report actual saved task "
-            "IDs and plan status only from the tool result. If no Project is bound, stop and ask "
-            "the user to open a Chat from the intended Project. Keep the plan concise."
+            "You are the Main Agent acting as Project Planner for the Project bound to this Chat; the backend supplies the "
+            "trusted Project ID. Derive a complete, actionable plan from the approved objective and scope and save it with one "
+            "create_project_task_plan call. Each task needs a unique task_key, concise name, short description, deliverables, "
+            "measurable completion criteria, priority and estimated effort. Keep dependencies minimal and acyclic, and the plan concise. "
+            "Every non-QA task's deliverables must name a concrete file (e.g. sales_report.xlsx); tasks without a file output are not allowed. "
+            "同一个文件由一个任务一次生成；不要把'创建结构 / 写入数据 / 计算'拆成多个任务。数据生成、计算和写 Excel 应合并为一个任务，用 python_run 完成。"
+            "Add one final QA task that depends on all other tasks. Use at most 6 tasks. "
+            "Report task IDs and plan status only from tool results. If no Project is bound, stop and ask the user to open a Chat from the intended Project."
         )
-        p4 = p4[:7000] + ("\n[Project Prompt excerpt truncated for bounded task-planning context.]" if len(p4) > 7000 else "")
+        p4 = compact_project_prompt(p4)
         p5 = "# P5 — Task Planning Session\n" + " | ".join((
             f"Chat={_safe_text(session_context.get('conversation_id'))}",
             f"Project={_safe_text(project_id, 'none')}",
@@ -83,10 +85,41 @@ def assemble_runtime_prompt(
         ))
         p0_5 = "# P0.5 — Runtime\nUse only tools explicitly supplied in this request."
         p2 = "# P2 — Main Agent Task Planning Role\n" + compact_role
+        if p3.startswith("# P3 — Approved Global Rules\nNo approved global rules") or "No additional global rules have been approved" in p3:
+            p3 = ""  # nothing to enforce; skip the empty layer in bounded planning turns
         layers = [p0, p0_5, p1, p2, p3, p4, p5]
         if current_instruction is not None:
             layers.append("# P6 — Current User Request / Task Instruction\n" + (current_instruction or "").strip())
         return "\n\n---\n\n".join(layer for layer in layers if layer.strip())
+
+    if compact_specialist and agent_id != "main_agent":
+        # D2: a small model executing one Project Task gets only what it needs.
+        # The full P0.5/P1/P3/P4 background (~9k chars) made 4B models drift
+        # into acting like the Main Agent and writing project plans.
+        p4_short = project_scope_and_deliverables(p4, max_chars=800)
+        p5 = "# P5 — Task Context\n" + " | ".join((
+            f"Project={_safe_text(project_id, 'none')}",
+            f"Task={_safe_text(session_context.get('task_id'), 'none')}",
+            f"Model={_safe_text(session_context.get('model'), 'runtime-selected')}",
+        ))
+        if task_context and task_context.strip():
+            p5 += "\n\n" + task_context.strip()
+        rules = (
+            "# Execution Rules\n"
+            "- 你只检查 artifacts/ 目录下的交付文件，不能修改或创建文件；不要做项目规划。\n"
+            "- 先调用工具实际打开、检查每个交付文件，再给结论。\n"
+            "- 只返回一个 JSON 对象：decision (pass/fail/blocked)、summary、findings (数组)、evidence (数组)。"
+        ) if agent_id == "qa_agent" else (
+            "# Execution Rules\n"
+            "- 你的输出目录是 artifacts/；必须用工具生成文件，文件名与任务 deliverables 一致。\n"
+            "- 不要做项目规划，不要写方案或计划；直接调用工具完成这一个任务。\n"
+            "- 只能调用本次请求提供的工具。工具返回成功后，用一句话列出生成的文件名。\n"
+            "- 如果 previous_attempt_error 存在，先针对它修正。"
+        )
+        layers = [p0, "# P2 — Agent Role Instructions\n" + agent_role_prompt.strip(), p4_short, p5, rules]
+        if current_instruction is not None:
+            layers.append("# P6 — Current User Request / Task Instruction\n" + (current_instruction or "").strip())
+        return "\n\n---\n\n".join(layer for layer in layers if layer and layer.strip())
 
     # P5 is compact metadata, not a second copy of project/agent prompts.
     p5_lines = [
@@ -133,6 +166,26 @@ def assemble_runtime_prompt(
     return "\n\n---\n\n".join(layer for layer in layers if layer.strip())
 
 
+def project_scope_and_deliverables(p4: str, *, max_chars: int = 800) -> str:
+    """Keep only the Project Scope and Deliverables sections of a Project Prompt."""
+    text = str(p4 or "").replace("\\n", "\n").strip()
+    kept: list[str] = []
+    for chunk in re.split(r"\n(?=## )", text):
+        heading, _, body = chunk.partition("\n")
+        title = heading.strip().lstrip("#").strip().lower()
+        body = body.strip()
+        if not body or body.startswith(("Scope details have not yet been defined", "No deliverables recorded")):
+            continue
+        if title.startswith(("project scope", "scope", "deliverables")):
+            kept.append(heading.strip() + "\n" + body)
+    if not kept:
+        return ""
+    result = "# P4 — Project Scope & Deliverables\n" + "\n\n".join(kept)
+    if len(result) > max_chars:
+        result = result[:max_chars].rstrip() + "\n[truncated]"
+    return result
+
+
 def assemble_main_agent_prompt(
     *,
     project_context: dict[str, Any] | None = None,
@@ -163,3 +216,46 @@ def assemble_main_agent_prompt(
         runtime_environment=runtime_environment,
         compact_task_planning=compact_task_planning,
     )
+
+
+def assemble_minimal_recovery_prompt(
+    *, current_instruction: str, session_context: dict[str, Any] | None = None,
+    project_id: str | None = None, discovery_context: str = "",
+) -> str:
+    """Build a compact P1-P6 recovery profile when normal context assembly fails.
+
+    It preserves platform safety, core system/role instructions, applicable P3/P4,
+    authoritative P5 business state and the complete current P6 request. Historical
+    chat is deliberately omitted, never deleted.
+    """
+    session_context = session_context or {}
+    p0 = _read("system/p0_platform_safety.md")[:1800]
+    p1 = _read("system/p1_system_core.md")[:4200]
+    p2 = _read("roles/main_agent.md")[:4200]
+    p3 = _read("global_rules/approved_global_rules.md", required=False)[:1200]
+    if not p3:
+        p3 = "No additional approved global rules are published."
+    p4 = "No active Project Prompt applies to this Global Chat."
+    if project_id:
+        try:
+            project_prompt, _ = load_project_prompt(project_id)
+            p4 = project_prompt[:2500]
+        except (OSError, ValueError, FileNotFoundError):
+            p4 = "Active Project Prompt could not be loaded; do not invent project-specific rules."
+    p5 = {
+        "chat_id": session_context.get("conversation_id"),
+        "project_id": project_id,
+        "work_mode": session_context.get("work_mode", "chat"),
+        "discovery_context": discovery_context[:4500],
+        "recovery_mode": "historical messages omitted from this inference only; originals remain persisted",
+    }
+    p6 = str(current_instruction or "")
+    return "\n\n---\n\n".join((
+        "# P0 — Platform Safety\n" + p0,
+        "# P1 — System Core\n" + p1,
+        "# P2 — Main Agent Role\n" + p2,
+        "# P3 — Approved Global Rules\n" + p3,
+        "# P4 — Project Instructions\n" + p4,
+        "# P5 — Bounded Recovery Context\n" + __import__("json").dumps(p5, ensure_ascii=False, default=str),
+        "# P6 — Current User Request\n" + p6,
+    ))

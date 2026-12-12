@@ -41,6 +41,28 @@ class ProjectPromptActivationTests(unittest.TestCase):
         self.assertIn("Prompt version: 1", loaded)
         self.assertIn("Test Project", loaded)
 
+    def test_initial_p4_is_auto_activated_only_when_no_version_was_ever_active(self):
+        project_prompts.initialise_project_prompt(
+            "project-initial", {"name": "Initial Project", "objective": "Start work"}, {}
+        )
+        activated = project_prompts.activate_initial_project_prompt("project-initial")
+        self.assertEqual(activated["active_version"], 1)
+        self.assertEqual(activated["status"], "active")
+        repeated = project_prompts.activate_initial_project_prompt("project-initial")
+        self.assertEqual(repeated["active_version"], 1)
+
+    def test_initial_activation_does_not_auto_approve_a_later_candidate(self):
+        project_prompts.initialise_project_prompt(
+            "project-revision", {"name": "Revision Project", "objective": "Keep revisions governed"}, {}
+        )
+        project_prompts.activate_initial_project_prompt("project-revision")
+        project_prompts.update_project_prompt(
+            "project-revision", "# Candidate v2\nChanged scope", "Material update"
+        )
+        result = project_prompts.activate_initial_project_prompt("project-revision")
+        self.assertEqual(result["active_version"], 1)
+        self.assertEqual(result["status"], "pending_review")
+
     def test_activating_older_version_preserves_newer_pending_candidate(self):
         project_prompts.initialise_project_prompt(
             "project-2", {"name": "Test Project", "objective": "Test objective"}, {}
