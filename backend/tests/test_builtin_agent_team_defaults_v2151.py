@@ -14,7 +14,7 @@ def _registry(tmp_path):
 def test_builtin_team_has_complete_default_roles_and_capabilities(tmp_path):
     registry = _registry(tmp_path)
     expected = {
-        "data_analyst": {"data_analysis", "data_cleaning", "data_export"},
+        "data_analyst": {"data_analysis", "workspace_file_management"},
         "excel_specialist": {"excel_processing"},
         "qa_agent": {"quality_assurance"},
         "file_manager": {"workspace_file_management"},

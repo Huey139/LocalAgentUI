@@ -4,21 +4,26 @@ Follow these steps for every version published to GitHub.
 
 ## Version numbers
 
-The project uses four-part versions: `MAJOR.MINOR.PATCH.BUILD` (for example `2.16.0.0`).
+The project uses four-part versions `A.B.C.D` (for example `2.22.7.2`).
 
-- **MINOR**: a new user-visible feature set (for example, the project delivery loop in 2.16).
-- **PATCH / BUILD**: fixes and small adjustments within the same feature set.
+- **B**: a major change in how the system works (for example, Task contracts and the step planner in 2.22).
+- **C**: a new feature or requirement.
+- **D**: a bug fix on top of that feature.
 
 The version appears in three places, and they must match:
 
 1. `VERSION`. The backend reads it; it is shown in the sidebar and returned by `/api/status`.
 2. `frontend/package.json` and `frontend/package-lock.json`, in the `"version"` field.
-3. The documentation baseline line in `README.md` / `README_CN.md`.
+3. The status line near the top of `README.md` / `README_CN.md`.
 
 ## Steps
 
 1. **Update the version** in the three places above.
-2. **Write the changelog**: add `## V<version> — <title>` at the top of `CHANGELOG.md`, with `Added` / `Changed` / `Fixed` / `Validation` sections. Add a line to `docs/releases/README.md`.
+2. **Write the changelog** at the top of `CHANGELOG.md`, following the merged layout:
+   - a new feature (C changes) gets a `### 2.B.C — <title>` entry under its `## 2.B` section, with `Why` / `Added` / `Changed` / `Fixed` subsections (`####`);
+   - a bug fix (D changes) adds one line under `#### Follow-up patches` of its feature entry: `- **2.B.C.D** — <what was wrong>`;
+   - a major change (B changes) starts a new `## 2.B — <theme>` section.
+   Longer test notes and reasoning can go in `docs/releases/archive/` or the release description; keep the CHANGELOG readable.
 3. **Verify**:
    ```bash
    .venv/bin/python -m pytest -q backend/tests
@@ -32,8 +37,8 @@ The version appears in three places, and they must match:
 5. **Commit and tag**:
    ```bash
    git add -A
-   git commit -m "Release V2.16.0.0: <title>"
-   git tag -a v2.16.0.0 -m "V2.16.0.0 — <title>"
+   git commit -m "Release V2.22.7.2: <title>"
+   git tag -a v2.22.7.2 -m "V2.22.7.2 — <title>"
    git push origin main --tags
    ```
 6. **Publish a GitHub Release**: go to Releases → Draft a new release, choose the tag, use `V<version> — <title>` as the title, and paste the matching `CHANGELOG.md` entry as the description.

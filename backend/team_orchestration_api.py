@@ -17,6 +17,7 @@ from .capability_catalog import list_system_capabilities
 from .context.runtime_environment import build_runtime_environment, format_runtime_environment
 from .tools.tool_registry import ToolRegistry
 from .core.ollama_native import ollama_native_chat
+from .core.language import output_language_layer
 
 router = APIRouter(prefix='/api/v1', tags=['Project Team Orchestration'])
 STATE = get_agent_state_dir()
@@ -164,6 +165,7 @@ Return exactly one JSON object with keys: project_summary, workstreams, risks, a
 Each workstream must contain: name, objective, required_capabilities, required_tools, candidate_agent_ids, rationale, confidence.
 For software/application/platform/system projects, include a distinct QA/testing workstream unless testing is explicitly out of scope. QA is a first-class delivery responsibility, not an optional afterthought.
 Use ONLY capability IDs, tool IDs/function names, and agent IDs present in the supplied catalogs. Never invent an Agent, Tool, capability, model, permission, or availability claim. candidate_agent_ids may contain multiple ranked candidates. required_tools must be genuinely necessary for the workstream; do not request tools speculatively. If no registered Specialist can cover the work, leave candidate_agent_ids empty and explain the gap. Distinguish assumptions from confirmed project facts. Do not authorize execution or create tasks.'''
+    system += "\n\n" + output_language_layer()
     # Team planning is another Main Agent model entry point. It must not bypass
     # the selected model's persisted Runtime Profile.
     from .main import _ensure_ollama_model_runtime, _get_model_runtime_config

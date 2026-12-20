@@ -1,0 +1,77 @@
+{
+  "id": "web_search",
+  "order": 70,
+  "name": {
+    "zh": "网页搜索",
+    "en": "Web search"
+  },
+  "description": {
+    "zh": "通过配置的搜索服务搜索公开网页，用于实时信息：天气、新闻、汇率、价格、最新版本等。",
+    "en": "Search the public web through the configured search service, for current information: weather, news, exchange rates, prices, latest versions."
+  },
+  "functions": [
+    "web_search"
+  ],
+  "permissions": [
+    "web_search"
+  ],
+  "risk": "network_paid",
+  "providers": [
+    {
+      "id": "serpapi",
+      "name": {
+        "zh": "SerpApi（Google 结果）",
+        "en": "SerpApi (Google results)"
+      },
+      "credential": "serpapi",
+      "note": {
+        "zh": "免费账号每月 250 次。key 在 serpapi.com/manage-api-key。",
+        "en": "The free plan has 250 searches a month. Find the key at serpapi.com/manage-api-key."
+      }
+    }
+  ],
+  "settings": [
+    {
+      "key": "max_results",
+      "type": "integer",
+      "default": 5,
+      "min": 1,
+      "max": 10,
+      "label": {
+        "zh": "每次返回的结果数",
+        "en": "Results per search"
+      }
+    }
+  ],
+  "model_description": "Search the public web for current information (weather, news, exchange rates, prices, schedules, latest releases). Put the place, date or product in the query. Results are short snippets with links: answer from them, name the sources, and say when they do not answer the question.",
+  "scene_hints": [
+    "天气",
+    "气温",
+    "下雨",
+    "预报",
+    "新闻",
+    "汇率",
+    "股价",
+    "价格",
+    "多少钱",
+    "最新",
+    "今天",
+    "现在",
+    "实时",
+    "比分",
+    "航班",
+    "weather",
+    "forecast",
+    "temperature",
+    "news",
+    "exchange rate",
+    "stock price",
+    "price of",
+    "latest",
+    "today",
+    "right now",
+    "current",
+    "score",
+    "flight status"
+  ]
+}

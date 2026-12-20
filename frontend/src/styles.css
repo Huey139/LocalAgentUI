@@ -1372,6 +1372,11 @@ body { min-width: 360px; }
 .markdown-content pre { overflow-x: auto; padding: 10px 12px; border-radius: 8px; background: #f1f3f7; color: #344054; font-size: 12px; }
 .markdown-content code { padding: 1px 4px; border-radius: 4px; background: #f1f3f7; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: .92em; }
 .markdown-content pre code { padding: 0; background: transparent; }
+.markdown-content .md-math-block { margin: 8px 0 10px; overflow-x: auto; overflow-y: hidden; }
+.markdown-content .md-math-display { display: block; overflow-x: auto; overflow-y: hidden; }
+.markdown-content .md-math-nowrap { white-space: nowrap; }
+.markdown-content .katex { overflow-wrap: normal; font-size: 1.08em; }
+.markdown-content .katex-display { margin: 6px 0; }
 .markdown-content a { color: #496bd0; text-decoration: underline; }
 .message-bubble.assistant .markdown-content { white-space: normal; }
 .message-bubble.assistant .markdown-content p { white-space: pre-wrap; }
@@ -1622,3 +1627,153 @@ body { min-width: 360px; }
 .task-qa-summary{display:flex;align-items:center;gap:10px;flex-wrap:wrap;padding:12px;border:1px solid #e9edf3;border-radius:9px;margin-bottom:12px}.task-qa-summary p{flex-basis:100%;margin:0;color:#7c8798}.status-not_tested,.status-pending{background:#f1f3f6;color:#657286}.status-passed{background:#e5f6ed;color:#16804a}.status-failed{background:#fdeaea;color:#b42318}.status-in_progress{background:#fff4df;color:#a15c00}
 .task-status-stack{display:flex;flex-direction:column;align-items:flex-start;gap:4px}.qa-inline-status{font-size:10px;font-weight:600;text-transform:capitalize;color:#738096}.qa-passed{color:#16804a}.qa-failed{color:#b42318}.qa-pending,.qa-in_progress{color:#a15c00}
 .project-qa-panel{border:1px solid #e7ebf2;border-radius:12px;background:#fff;padding:16px;margin:14px 0}.project-qa-review-row{padding:9px 0;border-top:1px solid #edf0f4}.project-qa-review-row strong,.project-qa-review-row small{display:block}.project-qa-review-row small{color:#8993a2;margin-top:3px}.project-qa-review-row p{margin:5px 0 0;color:#647187;font-size:12px}
+
+/* Backend-initiated turns (e.g. execution recovery) shown as a neutral system note. */
+.message-row.system-event { justify-content: center; }
+.system-event-card { max-width: 760px; width: 100%; border: 1px dashed var(--line, #d0d5dd); border-radius: 10px; background: var(--surface-muted, #f8fafc); padding: 8px 12px; font-size: 13px; color: var(--muted, #475467); }
+.system-event-card summary { cursor: pointer; font-weight: 600; }
+.system-event-card .message-content { margin-top: 8px; white-space: normal; }
+
+.md-table-wrap { overflow-x: auto; margin: 8px 0; }
+.md-table { border-collapse: collapse; font-size: 13px; }
+.md-table th, .md-table td { border: 1px solid var(--line, #d0d5dd); padding: 4px 10px; text-align: left; }
+.md-table th { background: var(--surface-muted, #f8fafc); font-weight: 600; }
+
+/* Prompt Management (V2.16.0.3) */
+.prompts-page { max-width: 1120px; }
+.prompt-tabs { display: flex; gap: 6px; margin-bottom: 14px; border-bottom: 1px solid #e8ebf1; }
+.prompt-tab { background: none; border: 0; border-bottom: 2px solid transparent; padding: 8px 14px; font: 600 12px Manrope,sans-serif; color: #7b8595; cursor: pointer; }
+.prompt-tab.active { color: #24344f; border-bottom-color: #3f6fd8; }
+.prompt-toolbar { display: flex; gap: 8px; margin-bottom: 12px; flex-wrap: wrap; }
+.prompt-layout { display: grid; grid-template-columns: 240px 1fr; gap: 16px; align-items: start; }
+.prompt-nav { background: #fff; border: 1px solid #e8ebf1; border-radius: 12px; padding: 10px; position: sticky; top: 12px; max-height: calc(100vh - 140px); overflow: auto; }
+.prompt-nav-title { font: 700 10px Manrope,sans-serif; color: #929baa; text-transform: uppercase; letter-spacing: .06em; margin: 10px 6px 4px; }
+.prompt-nav-toggle { display: flex; justify-content: space-between; align-items: center; width: calc(100% - 12px); background: none; border: 0; padding: 4px 0; cursor: pointer; text-align: left; }
+.prompt-nav-toggle small { font-weight: 600; color: #b3bac6; margin-left: 4px; }
+.prompt-nav-item { display: flex; justify-content: space-between; align-items: center; width: 100%; text-align: left; background: none; border: 0; border-radius: 8px; padding: 6px 8px; font-size: 12px; color: #354052; cursor: pointer; }
+.prompt-nav-item:hover { background: #f4f6fa; }
+.prompt-nav-item.active { background: #eaf0fd; color: #24344f; font-weight: 600; }
+.prompt-dot { width: 7px; height: 7px; border-radius: 50%; background: #3f6fd8; flex: none; }
+.prompt-dot.warn { background: #e0a100; }
+.prompt-main { min-width: 0; }
+.prompt-textarea { width: 100%; box-sizing: border-box; font: 12px/1.55 ui-monospace,SFMono-Regular,Menlo,monospace; border: 1px solid #dde2ea; border-radius: 8px; padding: 10px; resize: vertical; margin: 8px 0; }
+.prompt-actions { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin: 6px 0; }
+.prompt-note { flex: 1; min-width: 160px; border: 1px solid #dde2ea; border-radius: 8px; padding: 6px 8px; font-size: 12px; }
+.prompt-protected { font-size: 11px; color: #7b8595; margin: 6px 0; }
+.prompt-protected code { background: #f4f6fa; border-radius: 4px; padding: 1px 5px; margin: 0 3px; }
+.prompt-warning { border-left: 3px solid #e0a100; }
+.prompt-subtitle { font: 700 12px Manrope,sans-serif; color: #354052; margin: 16px 0 6px; }
+.prompt-row-actions { display: flex; gap: 6px; flex: none; }
+.prompt-size { font-size: 11px; margin-top: 4px; opacity: .8; }
+.prompt-diff-box { margin: 10px 0; }
+.prompt-diff, .prompt-preview { font: 11px/1.5 ui-monospace,SFMono-Regular,Menlo,monospace; background: #f8f9fb; border: 1px solid #e8ebf1; border-radius: 8px; padding: 10px; white-space: pre-wrap; word-break: break-word; max-height: 460px; overflow: auto; margin: 6px 0; }
+.prompt-diff .diff-add { background: #e7f6ec; color: #1d6b34; }
+.prompt-diff .diff-del { background: #fdeaea; color: #9b2c2c; }
+.prompt-diff .diff-hunk { color: #6b7a99; }
+.playbook-task { border-top: 1px solid #f0f2f6; padding: 8px 0; }
+.playbook-task details { margin: 4px 0 0 12px; font-size: 12px; }
+.playbook-requirements { font-size: 12px; color: #354052; padding-left: 20px; }
+.playbook-empty { display: block; color: #a0a8b6; margin-left: 12px; }
+.requirement-editor { display: flex; flex-direction: column; gap: 6px; margin: 8px 0; }
+.requirement-editor-row { display: flex; gap: 6px; align-items: center; }
+.requirement-editor-row b { width: 28px; font-size: 12px; color: #6b7a99; }
+.requirement-editor-row input { flex: 1; border: 1px solid #dde2ea; border-radius: 6px; padding: 5px 8px; font-size: 12px; }
+.requirement-editor-title { font-size: 12px; color: #6b7a99; }
+@media (max-width: 900px) { .prompt-layout { grid-template-columns: 1fr; } .prompt-nav { position: static; max-height: none; } }
+
+/* Long objectives: a short summary in lists and a clamped block with a toggle on Overview. */
+.project-list-item p.project-list-objective { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+.project-objective.is-clamped { display: -webkit-box; -webkit-line-clamp: 4; -webkit-box-orient: vertical; overflow: hidden; white-space: normal; }
+.text-toggle { background: none; border: 0; padding: 0; margin: 0 0 6px; color: #4f6bd8; font-size: 11px; cursor: pointer; }
+.task-detail-modal .task-detail-description { white-space: pre-line; }
+
+/* V2.18 — Tool page: tabs, setup banner, modals */
+.status-warning { color: #a15c07; background: #fff4e0; }
+.tool-tabs { display: flex; flex-wrap: wrap; gap: 4px; margin: 4px 0 14px; border-bottom: 1px solid #e8ebf1; }
+.tool-tabs button { border: 0; border-bottom: 2px solid transparent; background: none; padding: 8px 12px; color: #7b8494; font-size: 11px; font-weight: 600; cursor: pointer; }
+.tool-tabs button.active { color: #3d60c7; border-bottom-color: #4568cf; }
+.tool-setup-banner { margin: 0 0 14px; padding: 12px 16px; border: 1px solid #f1d39a; border-radius: 10px; background: #fffaf0; color: #7a4f0c; font-size: 11px; }
+.tool-setup-banner ul { margin: 6px 0 0 18px; padding: 0; }
+.tool-setup-banner li { margin: 3px 0; }
+.link-button { border: 0; padding: 0; background: none; color: #3d60c7; font: inherit; font-weight: 600; cursor: pointer; text-decoration: underline; }
+.tool-list-clickable { cursor: pointer; border-radius: 8px; padding-left: 8px; padding-right: 8px; }
+.tool-list-clickable:hover { background: #f8faff; }
+.tool-modal-wide { width: min(900px, 100%); }
+.tool-modal-body { padding-top: 4px; }
+.tool-modal-body h3 { margin: 16px 0 8px; color: #344054; font-size: 12px; }
+.tool-facts { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; padding: 12px 14px; border-radius: 10px; background: #f7f8fb; }
+.tool-facts > div { display: flex; flex-direction: column; gap: 5px; min-width: 0; }
+.tool-facts span { color: #7b8494; font-size: 10px; }
+.tool-facts strong { color: #475467; font-size: 12px; overflow-wrap: anywhere; }
+.tool-facts .status-pill { align-self: flex-start; }
+.tool-chips { display: flex; flex-wrap: wrap; gap: 6px; }
+.tool-chips code, .tool-chips span { padding: 3px 8px; border-radius: 6px; background: #eef2fb; color: #3b4f7a; font-size: 10px; }
+.tool-problems { margin: 10px 0 0 18px; padding: 0; color: #a15c07; font-size: 11px; }
+.tool-problem-line { color: #a15c07 !important; }
+.tool-hint { color: #7b8494; font-size: 11px; line-height: 1.55; margin: 6px 0; }
+.tool-check { flex-direction: row !important; align-items: center; gap: 8px; }
+.tool-inline-actions { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-top: 6px; }
+.tool-test-output { max-height: 320px; overflow: auto; margin: 8px 0 0; padding: 10px; border-radius: 8px; background: #fff; color: #344054; font: 10px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace; white-space: pre-wrap; word-break: break-word; }
+.tool-modal .settings-field textarea { min-height: 70px; }
+.tool-modal .settings-field input, .tool-modal .settings-field select { width: 100%; box-sizing: border-box; }
+@media (max-width: 640px) { .tool-facts { grid-template-columns: 1fr; } }
+.tool-modal .settings-field { max-width: none; min-width: 0; margin: 0; gap: 7px; }
+.tool-modal .tool-editor-grid { gap: 14px; }
+.tool-modal .settings-field textarea { box-sizing: border-box; }
+.tool-modal .tool-check { display: flex; flex-direction: row; align-items: center; gap: 8px; color: #475467; font-size: 11px; }
+.tool-modal .tool-check input[type="checkbox"] { width: 15px; height: 15px; min-height: 0; margin: 0; padding: 0; flex: none; }
+.tool-modal .tool-test .settings-field { margin-bottom: 10px; }
+.tool-package-bundle { margin-top: 14px; padding-top: 6px; border-top: 1px solid #eef0f4; }
+.tool-package-bundle h3 { margin: 6px 0 2px; }
+.tool-package-row { display: flex; align-items: center; gap: 10px; padding: 8px 0; border-bottom: 1px solid #f2f4f7; }
+.tool-package-row > div { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 3px; }
+.tool-package-row strong { color: #344054; font-size: 12px; }
+.tool-package-row small { color: #8b94a2; font-size: 10px; }
+.tool-package-input { flex: 1; min-height: 35px; border: 1px solid #e1e6ee; border-radius: 7px; padding: 0 10px; font-size: 11px; }
+.execution-run-toggle { display: inline-flex; align-items: center; gap: 8px; }
+.secondary-action.danger-action { color: #a64d4d; border-color: #e8c4c4; }
+.chat-action-button.danger { color: #a64d4d; border-color: #e8c4c4; }
+
+/* V2.21.0.0 task specification view and editor */
+.task-detail-actions { display: flex; align-items: center; gap: 10px; margin-bottom: 10px; }
+.task-detail-actions small { color: var(--muted, #777); }
+.task-spec-view section { margin: 10px 0; }
+.task-spec-view h4 { margin: 0 0 4px; font-size: 12px; text-transform: uppercase; letter-spacing: .04em; color: var(--muted, #777); }
+.task-spec-view ul, .task-spec-view ol { margin: 0; padding-left: 20px; }
+.task-spec-view li { margin: 2px 0; }
+.task-spec-empty { color: var(--muted, #777); font-style: italic; }
+.task-edit-form { display: flex; flex-direction: column; gap: 10px; }
+.task-edit-field { display: flex; flex-direction: column; gap: 3px; }
+.task-edit-field > span { font-weight: 600; font-size: 13px; }
+.task-edit-field small { color: var(--muted, #777); font-size: 12px; }
+.task-edit-field textarea, .task-edit-field input { font: inherit; padding: 6px 8px; border: 1px solid var(--border, #ddd); border-radius: 6px; resize: vertical; }
+.task-edit-reset { display: flex; gap: 8px; align-items: flex-start; font-size: 13px; }
+.task-edit-form footer { display: flex; justify-content: flex-end; gap: 8px; }
+.planning-approach { margin: 0 0 12px; padding: 8px 12px; border: 1px solid var(--border, #ddd); border-radius: 8px; }
+.planning-approach summary { cursor: pointer; font-weight: 600; }
+.planning-approach p { white-space: pre-wrap; margin: 6px 0 0; }
+
+/* V2.22.0.0: contract check results and failure kinds */
+.task-check-results { margin: 10px 0 14px; }
+.task-check-summary { display: flex; gap: 10px; align-items: baseline; flex-wrap: wrap; margin-bottom: 6px; }
+.task-check-summary small { color: var(--muted, #777); }
+.task-check-results table { width: 100%; border-collapse: collapse; font-size: 12px; }
+.task-check-results th, .task-check-results td { text-align: left; padding: 4px 6px; border-bottom: 1px solid var(--border, #e5e5e5); vertical-align: top; }
+.task-check-results td small { display: block; color: var(--muted, #777); }
+.task-check-results td:first-child { width: 18px; font-weight: 700; }
+.task-check-results tr.check-pass td:first-child { color: #1a7f37; }
+.task-check-results tr.check-fail td:first-child { color: #cf222e; }
+.task-check-results tr.check-error td:first-child { color: #9a6700; }
+.failure-kind { margin-left: 8px; padding: 1px 6px; border-radius: 8px; font-size: 11px; font-weight: 500; background: #eee; }
+.failure-deliverable_defect { background: #ffebe9; color: #cf222e; }
+.failure-qa_incomplete { background: #fff8c5; color: #9a6700; }
+.failure-system_fault { background: #ddf4ff; color: #0969da; }
+.task-edit-field select { padding: 6px; }
+
+/* V2.22.1.0: progress checkpoints */
+.task-progress-note { margin: 8px 0 12px; padding: 8px 10px; border-radius: 6px; background: #f6f8fa; border-left: 3px solid #0969da; font-size: 12px; }
+.task-progress-note strong { display: block; }
+.task-progress-note small { color: var(--muted, #777); }
+.task-progress-note p, .task-progress-note ul { margin: 4px 0 0; }
+.task-progress-note.progress-stalled { border-left-color: #cf222e; background: #fff5f5; }
+.task-progress-note.progress-budget_exhausted { border-left-color: #9a6700; background: #fffbea; }

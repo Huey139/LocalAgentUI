@@ -27,9 +27,34 @@ def build_session_context(
         "task_id": task_id,
         "context_id": context_id,
         "execution_job_id": execution_job_id,
-        "current_datetime_local": datetime.now().astimezone().isoformat(timespec="seconds"),
-        "timezone_name": datetime.now().astimezone().tzname() or "local",
+        "current_datetime_local": _user_now().isoformat(timespec="seconds"),
+        "timezone_name": _user_zone_name(),
+        "location": _user_location(),
     }
+
+
+def _user_now() -> datetime:
+    try:
+        from ..core.language import local_now
+        return local_now()
+    except Exception:
+        return datetime.now().astimezone()
+
+
+def _user_zone_name() -> str:
+    try:
+        from ..core.language import effective_timezone
+        return effective_timezone() or datetime.now().astimezone().tzname() or "local"
+    except Exception:
+        return datetime.now().astimezone().tzname() or "local"
+
+
+def _user_location() -> str:
+    try:
+        from ..core.language import user_location
+        return user_location()
+    except Exception:
+        return ""
 
 
 def build_task_context(*, task_id: str | None = None, task_description: str = "", supplied_context: str = "") -> str:

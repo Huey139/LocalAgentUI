@@ -408,7 +408,7 @@ def test_independent_qa_agent_pass_persists_review_and_completes_task(tmp_path, 
         qa_db_id = conn.execute("SELECT id FROM sys_agents WHERE role='qa_agent' LIMIT 1").fetchone()[0]
         analyst_db_id = conn.execute("SELECT id FROM sys_agents WHERE role='data_analyst' LIMIT 1").fetchone()[0]
         conn.execute("UPDATE sys_agents SET status='available' WHERE id=?", (qa_db_id,))
-        conn.execute("INSERT INTO sys_tasks(id,project_id,name,status,completion_criteria,qa_required,qa_status,created_at,updated_at) VALUES('t','p','Build workbook','under_review','Workbook has valid sheets',1,'pending',?,?)", (stamp, stamp))
+        conn.execute("INSERT INTO sys_tasks(id,project_id,name,status,completion_criteria,qa_required,qa_status,deliverables_json,created_at,updated_at) VALUES('t','p','Build workbook','under_review','Workbook has valid sheets',1,'pending','[\"workbook.xlsx\"]',?,?)", (stamp, stamp))
         conn.execute("INSERT INTO sys_task_execution_contexts(id,project_id,task_id,context_version,context_payload_json,created_at,updated_at) VALUES('spec-ctx','p','t',1,'{}',?,?)", (stamp, stamp))
         conn.execute("INSERT INTO sys_task_execution_jobs(id,project_id,task_id,execution_id,context_id,assigned_agent_id,status,attempt_number,created_at,started_at,completed_at,output_artifacts_json) VALUES('spec-job','p','t','spec-exec','spec-ctx',?,'succeeded',1,?,?,?,'[]')", (analyst_db_id, stamp, stamp, stamp))
         conn.execute("INSERT INTO sys_task_executions(id,task_id,agent_id,attempt_number,execution_status,started_at,completed_at,execution_job_id,context_id) VALUES('spec-exec','t',?,1,'succeeded',?,?,'spec-job','spec-ctx')", (analyst_db_id, stamp, stamp))
@@ -422,6 +422,13 @@ def test_independent_qa_agent_pass_persists_review_and_completes_task(tmp_path, 
         async def dispatch(self, **_kwargs):
             return {"success": True, "content": json.dumps({"decision":"pass","summary":"Workbook verified","findings":[],"evidence":["Raw Data sheet present","Summary totals verified"]})}
 
+    # V2.21.1.0: QA needs a deliverable to check and a tool trace that opened it.
+    monkeypatch.setenv("AGENT_WORKSPACE", str(tmp_path / "ws"))
+    artifacts = orchestrator._project_artifact_dir("p")
+    artifacts.mkdir(parents=True)
+    (artifacts / "workbook.xlsx").write_bytes(b"not empty")
+    monkeypatch.setattr(orchestrator, "load_qa_trace", lambda _conn, _job: [
+        {"name": "excel_inspect_workbook", "arguments": '{"filename": "workbook.xlsx"}', "result": '{"success": true, "sheets": ["Raw Data", "Summary"]}', "success": True}])
     monkeypatch.setattr(orchestrator, "_agent_registry", lambda: RegistryStub())
     monkeypatch.setattr(orchestrator, "AgentDispatcher", DispatcherStub)
     result = asyncio.run(orchestrator._run_independent_task_qa("t", {"execution_id":"spec-exec","execution_job_id":"spec-job"}))

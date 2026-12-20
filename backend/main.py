@@ -13,6 +13,7 @@ import shutil
 import sqlite3
 import tempfile
 import uuid
+import time
 from dataclasses import replace
 from datetime import datetime, timezone
 from contextlib import asynccontextmanager
@@ -37,6 +38,9 @@ from backend.core.output_classification import (
 )
 
 
+import contextvars
+_TURN_ORIGIN: contextvars.ContextVar[str] = contextvars.ContextVar("turn_origin", default="system")
+
 logger = logging.getLogger("local_agent")
 runtime_logger = logging.getLogger("local_agent.runtime")
 
@@ -49,10 +53,16 @@ from .core.logging_config import log_payload
 from .core.request_middleware import RequestContextMiddleware
 from .database import initialize_database, connect
 from .services import quick_project
+from .services import task_spec
+from .prompts import prompt_store
+from .prompts.prompt_api import router as prompt_api_router
+from .core.generation_profiles import generation_options, step_thinking
+from .services import requirements as requirements_service
+from .services import playbooks as playbooks_service
 from .version import APP_VERSION
 from .team_orchestration_api import router as team_orchestration_router, analyze_proposal_team_plan, analyze_team_plan
 from .workspace_api import router as workspace_management_router, register_workspace_tools, register_business_context_tool
-from .orchestration.project_orchestrator import router as project_execution_router, recover_interrupted_executions, resume_active_project_executions, start_or_resume_project_workflow, get_project_orchestration_context, project_execution_state
+from .orchestration.project_orchestrator import router as project_execution_router, recover_interrupted_executions, resume_active_project_executions, start_or_resume_project_workflow, stop_project_execution, get_project_orchestration_context, project_execution_state, set_main_agent_recovery_handler, has_active_execution_workers, normalize_capabilities
 from .project_api import (
     router as project_management_router,
     TaskCreate, TaskUpdate, AssignmentCreate, DependencyCreate,
@@ -89,7 +99,12 @@ from .tools.chat_history_tools import register_chat_history_tools
 from .tools.file_management_tools import WorkspaceFileManager, register_file_tools
 from .capability_catalog import get_assignable_capability_ids, list_system_capabilities, resolve_agent_tool_permissions
 from .tools.tool_registry import ToolRegistry
+from .tools import catalog as tool_catalog
+from .tools import credentials as tool_credentials
+from .tools import web_search as web_search_tool
+from .tools import python_packages
 from .prompts.prompt_manager import assemble_main_agent_prompt, assemble_minimal_recovery_prompt
+from .core import language as language_settings
 from .context.context_manager import build_session_context, build_discovery_context
 from .context.conversation_manager import (
     estimate_messages_tokens, estimate_tokens, assemble_llm_messages,
@@ -124,7 +139,6 @@ STATE_DIR.mkdir(parents=True, exist_ok=True)
 
 OLLAMA_BASE_URL = os.getenv("OLLAMA_BASE_URL", "http://localhost:11434/v1").rstrip("/")
 OLLAMA_MODEL = os.getenv("OLLAMA_MODEL", "qwen3:1.7b")
-SERPAPI_API_KEY = os.getenv("SERPAPI_API_KEY", "")
 TEXT_EXTENSIONS = {".txt", ".md", ".py", ".json", ".csv", ".yaml", ".yml", ".toml"}
 MAX_CONTEXT_CHARS_PER_FILE = 12000
 CSV_CONTEXT_SAMPLE_ROWS = 8
@@ -147,6 +161,7 @@ async def lifespan(_: FastAPI):
         logger.info("Resumed %s persisted Project execution worker(s) after startup.", resumed_projects)
     _migrate_legacy_chats_file()
     _migrate_legacy_default_chat_category()
+    set_main_agent_recovery_handler(_main_agent_recovery_turn)
     yield
 
 
@@ -159,6 +174,8 @@ app.include_router(team_orchestration_router)
 app.include_router(proposal_management_router)
 app.include_router(workspace_management_router)
 app.include_router(project_execution_router)
+app.include_router(playbooks_service.router)
+app.include_router(prompt_api_router)
 
 app.add_middleware(
     CORSMiddleware,
@@ -196,6 +213,10 @@ class SendMessage(BaseModel):
     context_files: list[str] = []
     model: str | None = None
     request_id: str | None = None
+    # Set only by the backend for turns it starts itself (e.g. execution recovery).
+    # It marks the stored message so the UI can show it as a system message.
+    origin: str | None = None
+    recovery_key: str | None = None
 
 
 class ChatActionRequest(BaseModel):
@@ -819,6 +840,27 @@ def _workspace_path(relative_path: str) -> Path:
     return candidate
 
 
+def _same_upload(directory: Path, filename: str, uploaded: Path) -> Path | None:
+    """An already stored upload with the same name and the same content, if any."""
+    from .services.input_resolver import base_name
+    wanted = base_name(Path(filename).name)
+    try:
+        digest = hashlib.sha256(uploaded.read_bytes()).hexdigest()
+    except OSError:
+        return None
+    for existing in sorted(directory.iterdir()):
+        if existing == uploaded or not existing.is_file() or base_name(existing.name) != wanted:
+            continue
+        if existing.stat().st_size != uploaded.stat().st_size:
+            continue
+        try:
+            if hashlib.sha256(existing.read_bytes()).hexdigest() == digest:
+                return existing
+        except OSError:
+            continue
+    return None
+
+
 def _unique_path(directory: Path, filename: str) -> Path:
     desired = directory / Path(filename).name
     if not desired.exists():
@@ -857,26 +899,12 @@ def _tree(folder: Path) -> list[dict[str, Any]]:
 
 
 async def _search_web(query: str) -> str:
-    if not SERPAPI_API_KEY:
-        return "Web search is not configured because SERPAPI_API_KEY is missing. Add the key to the .env file in the project root and restart the app."
+    """The /search command: run web_search and list the results as text."""
     try:
-        async with httpx.AsyncClient(timeout=30) as client:
-            response = await client.get(
-                "https://serpapi.com/search.json",
-                params={"engine": "google", "q": query, "api_key": SERPAPI_API_KEY, "hl": "en", "gl": "nz"},
-            )
-            response.raise_for_status()
-            payload = response.json()
-        results = payload.get("organic_results", [])[:5]
-        if not results:
-            return "No relevant search results were found."
-        return "\n\n".join(
-            f"{index}. {item.get('title', 'Search result')}\n{item.get('snippet', '')}\n{item.get('link', '')}"
-            for index, item in enumerate(results, start=1)
-        )
-    except Exception as exc:
-        logger.exception("Web search failed. error_type=%s error=%s", type(exc).__name__, str(exc))
-        return f"Web search is temporarily unavailable: {exc}"
+        return web_search_tool.format_results(await web_search_tool.run_web_search(query))
+    except Exception as exc:  # noqa: BLE001 - shown to the user as the command's answer
+        logger.warning("Web search failed. error_type=%s error=%s", type(exc).__name__, tool_credentials.redact(exc))
+        return _t(f"网页搜索没有完成：{tool_credentials.redact(exc)}", f"Web search did not complete: {tool_credentials.redact(exc)}")
 
 
 @app.get("/api/capabilities")
@@ -890,7 +918,7 @@ async def status() -> dict[str, str]:
         "version": APP_VERSION,
         "model": OLLAMA_MODEL,
         "workspace": str(WORKSPACE),
-        "search_ready": str(bool(SERPAPI_API_KEY)).lower(),
+        "search_ready": str(tool_catalog.is_ready("web_search")).lower(),
         "team_formation_dispatch": "service_v1",
     }
 
@@ -1021,6 +1049,13 @@ class ToolDefinitionPayload(BaseModel):
     parameters: dict[str, Any] = {}
     required: list[str] = []
     credential_env: str = ""
+    credential_id: str = ""
+    auth_type: str | None = None
+    auth_name: str = ""
+    fixed_params: dict[str, Any] = {}
+    result_fields: list[str] = []
+    scene_hints: list[str] = []
+    local_service: bool = False
 
 
 @app.get("/api/tools")
@@ -1074,6 +1109,245 @@ async def delete_configured_tool(tool_id: str) -> dict[str, Any]:
         return {"success": True}
     except KeyError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+class ToolTestPayload(BaseModel):
+    arguments: dict[str, Any] = {}
+
+
+def _tool_test_result(started: float, *, ok: bool, result: Any = None, error: str = "") -> dict[str, Any]:
+    payload = {"success": ok, "duration_ms": int((time.monotonic() - started) * 1000)}
+    if ok:
+        text = json.dumps(result, ensure_ascii=False, default=str)
+        payload["result"] = result if len(text) <= 20000 else {"preview": text[:20000], "truncated": True}
+    else:
+        payload["error"] = tool_credentials.redact(error)
+    return payload
+
+
+@app.post("/api/tools/{tool_id}/test")
+async def test_configured_tool(tool_id: str, payload: ToolTestPayload) -> dict[str, Any]:
+    registry = ToolRegistry(TOOL_REGISTRY_FILE)
+    item = registry.get(tool_id)
+    if item is None:
+        raise HTTPException(status_code=404, detail="Tool not found.")
+    started = time.monotonic()
+    try:
+        return _tool_test_result(started, ok=True, result=await registry.execute(item, payload.arguments, test=True))
+    except Exception as exc:  # noqa: BLE001 - the test reports any failure to the owner
+        return _tool_test_result(started, ok=False, error=str(exc))
+
+
+def _agents_for_tools(agents: list[dict[str, Any]], names: set[str]) -> list[str]:
+    return [agent["display_name"] for agent in agents if set(agent.get("effective_tools") or []) & names
+            or set(agent.get("direct_tools") or []) & names]
+
+
+@app.get("/api/tool-catalog")
+async def get_tool_catalog() -> dict[str, Any]:
+    """Everything the Tool page shows: built-in groups, API tools, keys, Capabilities."""
+    agents = [agent for agent in AgentRegistry(config_path=SPECIALIST_AGENTS_FILE).list_agents() if agent.get("enabled")]
+    capabilities = list_system_capabilities()
+    groups = tool_catalog.list_groups()
+    for group in groups:
+        names = set(group["permissions"])
+        group["capabilities"] = [item["capability_id"] for item in capabilities if group["group_id"] in item.get("tool_groups", [])]
+        group["agents"] = ["Main Agent"] if group["group_id"] == "web_search" else []
+        if group["baseline"]:
+            group["agents"] = ["Main Agent"] + [agent["display_name"] for agent in agents]
+        else:
+            group["agents"] += [agent["display_name"] for agent in agents
+                                if (set(agent.get("inherited_tools") or []) | set(agent.get("direct_tools") or [])) & names]
+        if group["group_id"] == "python":
+            libraries = python_packages.overview()
+            group["libraries_missing"] = [package["name"] for bundle in libraries["bundles"] for package in bundle["packages"] if not package["installed"]]
+    api_tools = []
+    for item in ToolRegistry(TOOL_REGISTRY_FILE).list_tools():
+        status, problems = ToolRegistry.status(item)
+        names = {item.get("function_name"), item.get("tool_id")}
+        api_tools.append({**item, "status": status, "problems": problems,
+                          "agents": ["Main Agent"] + [agent["display_name"] for agent in agents if set(agent.get("direct_tools") or []) & names]})
+    keys = tool_credentials.list_credentials()
+    for key in keys:
+        used = []
+        for group in groups:
+            for provider in group["providers"]:
+                if provider.get("credential") == key["credential_id"]:
+                    used.append(group["name"])
+        used += [item["name"] for item in api_tools if item.get("credential_id") == key["credential_id"]]
+        key["used_by"] = used
+    for capability in capabilities:
+        capability["agents"] = [agent["display_name"] for agent in agents if capability["capability_id"] in (agent.get("capabilities") or [])]
+    setup_needed = [{"kind": "builtin", "id": group["group_id"], "name": group["name"], "problems": group["problems"]}
+                    for group in groups if group["status"] == "needs_setup"]
+    setup_needed += [{"kind": "api", "id": item["tool_id"], "name": item["name"], "problems": item["problems"]}
+                     for item in api_tools if item["status"] == "needs_setup"]
+    setup_needed += [{"kind": "packages", "id": item["request_id"], "name": _t("Python 库", "Python libraries"),
+                      "packages": item["packages"],
+                      "problems": [_t(f"{item['requested_by']} 请求安装 {'、'.join(item['packages'])}：{item['reason']}",
+                                      f"{item['requested_by']} asks to install {', '.join(item['packages'])}: {item['reason']}")]}
+                     for item in python_packages.pending_requests()]
+    return {
+        "builtin": groups, "api": api_tools, "credentials": keys, "capabilities": capabilities,
+        "system": [{"name": item["name"], "description": _t(item["description"].get("zh", ""), item["description"].get("en", ""))}
+                   for item in tool_catalog.system_tools()],
+        "setup_needed": setup_needed, "optional_tool_limit": tool_catalog.OPTIONAL_TOOL_LIMIT,
+    }
+
+
+class ToolGroupPayload(BaseModel):
+    enabled: bool | None = None
+    provider: str | None = None
+    settings: dict[str, Any] | None = None
+    model_description: str | None = None
+    scene_hints: list[str] | None = None
+    reset_scene_hints: bool = False
+
+
+@app.patch("/api/tool-groups/{group_id}")
+async def update_tool_group(group_id: str, payload: ToolGroupPayload) -> dict[str, Any]:
+    changes = {key: value for key, value in payload.model_dump().items() if value is not None and key != "reset_scene_hints"}
+    if payload.reset_scene_hints:
+        changes["scene_hints"] = None
+    try:
+        return {"success": True, "group": tool_catalog.update_group(group_id, changes)}
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail="Tool group not found.") from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/api/tool-groups/{group_id}/test")
+async def test_tool_group(group_id: str, payload: ToolTestPayload) -> dict[str, Any]:
+    if tool_catalog.manifest(group_id) is None:
+        raise HTTPException(status_code=404, detail="Tool group not found.")
+    started = time.monotonic()
+    if group_id != "web_search":
+        return _tool_test_result(started, ok=False, error=_t(
+            "这一组工具要在项目里由 Agent 调用，这里不能单独测试；它的状态检查已经在概览里。",
+            "This group runs inside a project, so it cannot be tested on its own here; its status check is shown in the overview."))
+    try:
+        query = str(payload.arguments.get("query") or "").strip() or "Auckland weather today"
+        return _tool_test_result(started, ok=True, result=await web_search_tool.run_web_search(query))
+    except Exception as exc:  # noqa: BLE001
+        return _tool_test_result(started, ok=False, error=str(exc))
+
+
+class CredentialPayload(BaseModel):
+    value: str | None = None
+    name: str | None = None
+    type: str | None = None
+    env: str | None = None
+
+
+@app.get("/api/credentials")
+async def get_credentials() -> dict[str, Any]:
+    return {"credentials": tool_credentials.list_credentials()}
+
+
+@app.put("/api/credentials/{credential_id}")
+async def save_credential(credential_id: str, payload: CredentialPayload) -> dict[str, Any]:
+    try:
+        item = tool_credentials.save(credential_id, value=payload.value, name=payload.name,
+                                     credential_type=payload.type, env=payload.env)
+        return {"success": True, "credential": item}
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.delete("/api/credentials/{credential_id}")
+async def delete_credential(credential_id: str) -> dict[str, Any]:
+    users = [item["name"] for item in ToolRegistry(TOOL_REGISTRY_FILE).list_tools() if item.get("credential_id") == credential_id]
+    if users and credential_id not in tool_credentials.builtin_credentials():
+        raise HTTPException(status_code=409, detail=_t(f"这些 API 工具还在用它：{'、'.join(users)}。先在工具里换掉。",
+                                                        f"These API tools still use it: {', '.join(users)}. Change them first."))
+    try:
+        tool_credentials.delete(credential_id)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    return {"success": True, "credential": tool_credentials.describe(credential_id)}
+
+
+@app.post("/api/credentials/{credential_id}/test")
+async def test_credential(credential_id: str) -> dict[str, Any]:
+    started = time.monotonic()
+    value, source = tool_credentials.resolve(credential_id)
+    if not value:
+        return _tool_test_result(started, ok=False, error=_t("还没有配置这个凭据。", "This credential is not set."))
+    if credential_id != "serpapi":
+        return _tool_test_result(started, ok=False, error=_t(
+            "这类凭据请在使用它的 API 工具的「测试」标签里测试。", "Test this credential from the Test tab of an API tool that uses it."))
+    try:
+        # The account endpoint does not use up a search.
+        async with httpx.AsyncClient(timeout=15) as client:
+            response = await client.get("https://serpapi.com/account.json", params={"api_key": value})
+        if response.status_code in (401, 403):
+            return _tool_test_result(started, ok=False, error=_t("SerpApi 拒绝了这个 key。", "SerpApi rejected this key."))
+        response.raise_for_status()
+        data = response.json()
+        return _tool_test_result(started, ok=True, result={
+            "source": source, "plan": data.get("plan_name"),
+            "searches_left": data.get("total_searches_left", data.get("plan_searches_left")),
+            "this_month_usage": data.get("this_month_usage"),
+        })
+    except Exception as exc:  # noqa: BLE001
+        return _tool_test_result(started, ok=False, error=tool_credentials.redact(str(exc), [value]))
+
+
+class PackageInstallPayload(BaseModel):
+    packages: list[str]
+
+
+class PackageSettingsPayload(BaseModel):
+    auto_install: bool
+
+
+class CustomPackagePayload(BaseModel):
+    spec: str
+
+
+@app.get("/api/python-packages")
+async def get_python_packages() -> dict[str, Any]:
+    return python_packages.overview()
+
+
+@app.post("/api/python-packages/install")
+async def install_python_packages(payload: PackageInstallPayload) -> dict[str, Any]:
+    try:
+        return {"success": True, "job": python_packages.start_install(payload.packages)}
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
+@app.get("/api/python-packages/jobs/{job_id}")
+async def get_python_package_job(job_id: str) -> dict[str, Any]:
+    job = python_packages.job_view(job_id)
+    if job is None:
+        raise HTTPException(status_code=404, detail="Install job not found (it is kept until the backend restarts).")
+    return {"job": job}
+
+
+@app.put("/api/python-packages/settings")
+async def update_python_package_settings(payload: PackageSettingsPayload) -> dict[str, Any]:
+    python_packages.set_auto_install(payload.auto_install)
+    return python_packages.overview()
+
+
+@app.post("/api/python-packages/custom")
+async def add_custom_python_package(payload: CustomPackagePayload) -> dict[str, Any]:
+    try:
+        python_packages.add_custom(payload.spec)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return python_packages.overview()
+
+
+@app.delete("/api/python-packages/custom/{name}")
+async def remove_custom_python_package(name: str) -> dict[str, Any]:
+    python_packages.remove_custom(name)
+    return python_packages.overview()
 
 
 @app.get("/api/models")
@@ -1441,6 +1715,22 @@ async def get_model_runtime_context(model_name: str) -> dict[str, Any]:
         return {"model": model_name, "runtime_context_window": None, "runtime_context_source": "unavailable", "detail": str(exc)}
 
 
+@app.get("/api/ui-settings")
+async def get_ui_settings() -> dict[str, Any]:
+    """Display language (Settings → Language) and the language the browser reported."""
+    return language_settings.get_settings()
+
+
+@app.patch("/api/ui-settings")
+async def update_ui_settings(payload: dict[str, Any]) -> dict[str, Any]:
+    try:
+        return language_settings.update_settings(language=payload.get("language"), system_language=payload.get("system_language"),
+                                                 qa_dispute_mode=payload.get("qa_dispute_mode"), timezone=payload.get("timezone"),
+                                                 system_timezone=payload.get("system_timezone"), location=payload.get("location"))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
 @app.get("/api/project")
 async def get_project_settings() -> dict[str, Any]:
     return _project_settings()
@@ -1608,6 +1898,394 @@ def _needs_management_tools(user_text: str) -> bool:
     return bool(re.search(english, text, re.IGNORECASE) or re.search(chinese, text, re.IGNORECASE))
 
 
+def _recovery_instruction(project_id: str, kind: str, reason: str, details: dict[str, Any], attempt: int) -> str:
+    """The system turn handed to the Main Agent when background execution stops on a problem."""
+    with connect() as conn:
+        tasks = conn.execute(
+            "SELECT id,name,status,required_capabilities_json,deliverables_json,output_summary FROM sys_tasks "
+            "WHERE project_id=? AND status NOT IN ('completed','cancelled') ORDER BY created_at",
+            (project_id,),
+        ).fetchall()
+        errors = {
+            row["task_id"]: str(row["error_message"])[:200]
+            for row in conn.execute(
+                "SELECT e.task_id,e.error_message FROM sys_task_executions e JOIN sys_tasks t ON t.id=e.task_id "
+                "WHERE t.project_id=? AND e.execution_status='failed' AND COALESCE(e.error_message,'')!='' ORDER BY e.started_at",
+                (project_id,),
+            )
+        }
+    unresolved_ids = {str(item.get("task_id")) for item in (details.get("assignment") or {}).get("unresolved", [])}
+    task_lines = []
+    for task in tasks:
+        flag = " ← 无法分配" if task["id"] in unresolved_ids else (" ← 已阻塞" if task["status"] == "blocked" else "")
+        summary = str(task["output_summary"] or "").strip().replace("\n", " ")[:200]
+        task_lines.append(
+            f"- task_id={task['id']} | {task['name']} | status={task['status']} | "
+            f"required_capabilities={task['required_capabilities_json'] or '[]'} | deliverables={task['deliverables_json'] or '[]'}"
+            + (f" | last_result={summary}" if summary else "")
+            + (f" | last_error={errors[task['id']]}" if errors.get(task["id"]) else "") + flag
+        )
+    qa_section = ""
+    qa_result = details.get("qa_result") if isinstance(details.get("qa_result"), dict) else None
+    if kind == "qa_failed" and qa_result:
+        findings = [str(item)[:200] for item in (qa_result.get("findings") or [])][:6]
+        with connect() as conn:
+            report_row = conn.execute(
+                "SELECT result_summary FROM sys_task_executions WHERE task_id=? AND execution_status='succeeded' "
+                "ORDER BY started_at DESC LIMIT 1",
+                (str(details.get("task_id") or ""),),
+            ).fetchone()
+        report = str(report_row["result_summary"] if report_row else "").strip().replace("\n", " ")[:400]
+        qa_section = (
+            "QA 多次不通过（task_id=" + str(details.get("task_id") or "") + "）。\n"
+            "QA 发现：\n" + ("\n".join(f"- {item}" for item in findings) or "- " + str(qa_result.get("summary") or "")) + "\n"
+            + (f"Specialist 的汇报：{report}\n" if report else "")
+            + "反复不通过通常说明任务描述或验收标准有歧义、数字算不拢，或要求写在了不同地方互相矛盾。"
+            "请先判断这一点：如果是，用 update_project_task 把 description 和 completion_criteria 改成没有歧义的版本"
+            "（逐步写清楚每一步的数量，例如“先生成 190 条不重复记录，再加入 5 条重复和 5 条空金额，原始共 200 行，清洗后 190 行”），"
+            "status 设为 not_started，再调用 start_or_resume_project_execution。如果描述本身没问题，就在描述里写明针对 QA 发现的具体改法（例如用哪个工具），或换 Specialist。\n\n"
+        )
+    stuck_section = ""
+    from .orchestration.project_orchestrator import latest_failure_evidence, task_stuck_reason
+    with connect() as conn:
+        stuck_lines = []
+        for task in tasks:
+            stuck = task_stuck_reason(conn, task["id"])
+            if not stuck:
+                continue
+            evidence = latest_failure_evidence(conn, task["id"])
+            stuck_lines.append(
+                f"- {task['name']}（task_id={task['id']}）：{stuck}"
+                + ("\n  Specialist 最后几次工具报错：\n" + "\n".join(f"  · {item}" for item in evidence) if evidence else "")
+            )
+    if stuck_lines:
+        stuck_section = (
+            "这些任务不是临时故障：Specialist 按现在的写法做不出来（用完了轮数/时间，或交付物不合格）：\n"
+            + "\n".join(stuck_lines) + "\n"
+            "只把 status 改回 not_started 会被系统拒绝，因为原样重试会原样失败。必须至少做一项：\n"
+            "a) 改 description/completion_criteria，写清具体做法（例如“用 excel_report_from_csv 工具从 sales_clean.csv 生成，不要写 Python”），针对上面的报错；\n"
+            "b) 用 assign_task_agent 换一个更合适的 Specialist；\n"
+            "c) 把任务拆成更小的任务；\n"
+            "d) 做不到就不要调用工具，直接告诉用户卡在哪里、需要什么。\n\n"
+        )
+    requirement_section = ""
+    coverage = requirements_service.coverage_summary(project_id)
+    if coverage:
+        requirement_section = (
+            "用户确认的需求清单（任务描述末尾的需求原文由系统维护，改描述时不用重复它，也删不掉它）：\n"
+            + "\n".join(f"- {item['code']}. {item['text']} → {item['tasks'] or '（无任务负责）'}" for item in coverage) + "\n\n"
+        )
+    specialists = _specialists_for_planning()["items"]
+    specialist_lines = [
+        f"- {item['name']} (agent_id={item['agent_id']}, enabled={item['enabled']}): {', '.join(item['capabilities']) or '-'}"
+        for item in specialists
+    ]
+    return (
+        f"[系统] 检查当前项目执行问题，修正任务后继续执行本项目（自动处理第 {attempt} 次，最多 2 次）。\n\n"
+        f"问题类型：{kind}\n失败类型：{_failure_kind_of(kind, details, str(reason))}\n错误信息：{reason}\n\n"
+        + qa_section + stuck_section + requirement_section +
+        "未完成的任务：\n" + ("\n".join(task_lines) or "- （无）") + "\n\n"
+        "可用的 Specialist 及能力 ID：\n" + "\n".join(specialist_lines) + "\n\n"
+        + prompt_store.get("process.recovery_guide")
+    )
+
+
+def _failure_kind_of(kind: str, details: dict[str, Any] | None, reason_text: str = "") -> str:
+    """V2.22.0.0: which row of the recovery table applies."""
+    details = details or {}
+    explicit = str(details.get("failure_kind") or (details.get("qa_result") or {}).get("failure_kind") or "")
+    if explicit:
+        return explicit
+    if kind == "qa_failed":
+        return "deliverable_defect"
+    reason = " ".join([reason_text, str(details.get("error") or details.get("reason") or details.get("latest_error") or "")])
+    if "Specialist is stuck" in reason:
+        return "stalled"
+    if "time budget" in reason or "tool-call limit" in reason:
+        return "budget_exhausted"
+    if kind == "unassigned":
+        return "无法分配"
+    return "按错误信息判断（临时网络/超时问题是 system_fault，检查引用不存在的列或文件是 spec_problem）"
+
+
+async def _main_agent_recovery_turn(*, project_id: str, chat_id: str, kind: str, reason: str,
+                                    details: dict[str, Any], recovery_key: str, attempt: int) -> None:
+    """Run one backend-initiated Main Agent turn so it can repair a stopped execution."""
+    try:
+        text = _recovery_instruction(project_id, kind, reason, details, attempt)
+        payload = SendMessage(content=text, request_id=f"recovery-{uuid.uuid4().hex}",
+                              origin="system", recovery_key=recovery_key)
+        await send_message(chat_id, payload)
+    except Exception:
+        logger.exception("Main Agent recovery turn failed: project=%s kind=%s", project_id, kind)
+
+
+def _earlier_user_requirements(history: list[dict[str, Any]], limit: int = 12, max_chars: int = 300) -> str:
+    """Short user messages omitted from a degraded model call, kept verbatim.
+
+    User messages carry the requirements ("only the data, not the schema"); dropping
+    them with the rest of the old history made the Main Agent work from a stale goal.
+    """
+    items = []
+    for message in history:
+        if message.get("role") != "user" or message.get("origin") == "system":
+            continue
+        content = " ".join(str(message.get("content") or "").split())
+        if content:
+            items.append(content[:max_chars] + ("…" if len(content) > max_chars else ""))
+    if not items:
+        return ""
+    return "\nEARLIER USER MESSAGES (verbatim, oldest first; later ones override earlier ones):\n" + "\n".join(
+        f"- {item}" for item in items[-limit:]
+    )
+
+
+_DATABASE_HINT = re.compile(r"sqlite|database|数据库|数据表|表名|\btables?\b", re.IGNORECASE)
+
+
+def _default_task_from_draft(draft: dict[str, Any]) -> dict[str, Any]:
+    """One Task that delivers what the user confirmed on the card."""
+    objective = str(draft.get("objective") or draft.get("name") or "").strip()
+    deliverables = [str(item) for item in (draft.get("deliverables") or []) if str(item).strip()]
+    capabilities = ["database_query"] if _DATABASE_HINT.search(objective) else []
+    return {
+        "task_key": "deliver",
+        "name": str(draft.get("name") or "Deliver project output")[:120],
+        "description": objective,
+        "deliverables": deliverables,
+        "completion_criteria": ("Deliverables exist and satisfy: " + objective)[:1000],
+        "required_capabilities": capabilities,
+        "priority": "high",
+        "requirements": [f"R{index}" for index, _ in enumerate(draft.get("requirements") or [], 1)],
+    }
+
+
+def _check_plan_capabilities(tasks: list[Any]) -> dict[str, Any] | None:
+    """Correct known capability synonyms in place; drop and report unknown names."""
+    corrected: dict[str, str] = {}
+    unknown: dict[str, list[str]] = {}
+    for task in tasks:
+        if not isinstance(task, dict) or "required_capabilities" not in task:
+            continue
+        kept, fixed, bad = normalize_capabilities(task.get("required_capabilities"))
+        task["required_capabilities"] = kept
+        corrected.update(fixed)
+        if bad:
+            unknown[str(task.get("name") or task.get("task_key") or "?")] = bad
+    if not corrected and not unknown:
+        return None
+    report: dict[str, Any] = {}
+    if corrected:
+        report["corrected"] = corrected
+        report["corrected_note"] = "Capability names were mapped to real capability IDs (shown above); nothing to fix."
+    if unknown:
+        report["removed_unknown"] = unknown
+        report["available_capabilities"] = sorted(item["capability_id"] for item in list_system_capabilities() if item["assignable"])
+        report["note"] = ("These capability names do not exist and were removed; the tasks were still created and are assigned "
+                          "by their Specialist and deliverables. Only if a task now lacks the right Specialist, fix it with "
+                          "update_project_task using the available capability IDs. Do not re-create the plan.")
+    return report
+
+
+async def _start_project_from_playbook(project_id: str, playbook_id: str, requirement_rows: list[dict[str, Any]],
+                                      chat_id: str, request_text: str, *, zh: bool) -> str | None:
+    """Plan and start a confirmed project from a Playbook, without a planning model call.
+
+    Returns the chat reply, or None so the caller falls back to normal planning.
+    """
+    try:
+        tasks, dependencies, info = playbooks_service.plan_payload(playbook_id, requirement_rows)
+        plan = create_project_task_plan(project_id, tasks, dependencies, f"Task Plan from Playbook {info['name']}", False)
+        if not (isinstance(plan, dict) and plan.get("success")):
+            return None
+        requirements_service.apply_plan_requirements(project_id, tasks, plan)
+        _apply_planned_assignments(tasks, plan)
+        playbooks_service.link_project(project_id, playbook_id, plan)
+        started = await start_or_resume_project_workflow(project_id, {
+            "conversation_id": chat_id, "request_summary": request_text[:2000], "reassign_all": False,
+        })
+        if not (isinstance(started, dict) and started.get("success")):
+            return None
+    except Exception:
+        logger.exception("Playbook start failed project=%s playbook=%s; falling back to planning", project_id, playbook_id)
+        return None
+    logger.info("[PLAYBOOK] applied playbook=%s project=%s tasks=%s", playbook_id, project_id, len(tasks))
+    note = (f"已按 Playbook「{info['name']}」建立任务（不再重新规划），每个任务会参考上次成功的做法。\n\n" if zh
+            else f"Tasks were created from Playbook \"{info['name']}\" (no re-planning); each task starts from the method that worked last time.\n\n")
+    return note + _execution_started_reply(project_id, "继续" if zh else "start")
+
+
+_SAVE_PLAYBOOK_RE = re.compile(r"^\s*(?:保存|存为|保存为|存成)\s*(?:成|为)?\s*playbook[。.!！\s]*$|^\s*save\s+(?:this\s+|it\s+)?(?:as\s+(?:a\s+)?)?playbook[.!\s]*$", re.IGNORECASE)
+
+
+def _save_playbook_reply(project_id: str, zh: bool) -> str:
+    try:
+        saved = playbooks_service.save_from_project(project_id)
+    except HTTPException as exc:
+        return (f"没能保存 Playbook：{exc.detail}" if zh else f"Could not save the Playbook: {exc.detail}")
+    with connect() as conn:
+        playbooks_service.retire_save_buttons(conn, project_id)
+    return playbooks_service.saved_message(saved, zh)
+
+
+async def _ensure_quick_project_started(project: dict[str, Any], chat_id: str, request_text: str) -> str | None:
+    """Guarantee the confirmed project actually has Tasks and is executing.
+
+    A small model may describe a plan and "start" in prose without calling the
+    tools. The user confirmed the card, so the backend completes the two steps
+    from the confirmed draft and says so, instead of leaving a false claim.
+    """
+    project_id = project["id"]
+    try:
+        if project_execution_state(project_id).get("state") != "not_started":
+            return None  # the Main Agent really started it (or it is running/paused)
+        with connect() as conn:
+            task_count = int(conn.execute("SELECT COUNT(*) FROM sys_tasks WHERE project_id=?", (project_id,)).fetchone()[0])
+        created_plan = False
+        if task_count == 0:
+            fallback_tasks = [_default_task_from_draft(project.get("draft") or {})]
+            plan = create_project_task_plan(project_id, fallback_tasks, [],
+                                            "Backend fallback: plan from the confirmed project card", False)
+            if not (isinstance(plan, dict) and plan.get("success")):
+                return None
+            requirements_service.apply_plan_requirements(project_id, fallback_tasks, plan)
+            created_plan = True
+        started = await start_or_resume_project_workflow(project_id, {
+            "conversation_id": chat_id, "request_summary": request_text[:2000], "reassign_all": False,
+        })
+        if not (isinstance(started, dict) and started.get("success")):
+            return None
+    except Exception:
+        logger.exception("Quick project fallback start failed: project=%s", project_id)
+        return None
+    logger.warning("[QUICK_PROJECT] fallback_started project_id=%s created_plan=%s", project_id, created_plan)
+    zh = project.get("lang") != "en"
+    note = (
+        ("（Main Agent 没有真正调用建任务/启动工具，系统已按你确认的需求自动建立任务并开始执行。）\n\n" if created_plan
+         else "（Main Agent 没有真正调用启动工具，系统已自动开始执行。）\n\n") if zh else
+        ("(The Main Agent did not actually call the planning/start tools, so the backend created the Task from the "
+         "confirmed card and started execution.)\n\n" if created_plan
+         else "(The Main Agent did not actually call the start tool, so the backend started execution.)\n\n")
+    )
+    return note + _execution_started_reply(project_id, "继续" if zh else "start")
+
+
+def _t(zh: str, en: str, hint: str | None = None) -> str:
+    """Pick the Chinese or English version of a system message (Settings → Language)."""
+    return language_settings.pick(zh, en, hint)
+
+
+_EXECUTION_CLAIM_RE = re.compile(
+    r"(重试|重新执行|再执行|重新运行|重跑|开始执行|继续执行|恢复执行|立即(?:执行|重试|开始|启动)|已(?:经)?(?:重新)?(?:启动|开始)"
+    r"|\b(?:retry|retrying|re-?run(?:ning)?|restart(?:ing)?|resum(?:e|ing)|start(?:ing)? (?:the )?(?:task|execution)))",
+    re.IGNORECASE,
+)
+
+
+def _unbacked_execution_claim(chat: dict[str, Any], payload: Any, answer: str | None, tool_activity: list[str], user_text: str) -> str:
+    """A note for a Project Chat reply that promises to run work but called no tool.
+
+    A 4B Main Agent answered "我现在将立即重试该任务" without calling any tool, so
+    nothing ran and the user waited. The reply is kept; the note says nothing was
+    started and the caller adds a "Continue execution" button. Only for a user's
+    own turn in a bound Project Chat when no worker is running.
+    """
+    project_id = chat.get("project_id")
+    if not project_id or tool_activity or getattr(payload, "origin", None) == "system":
+        return ""
+    if not _EXECUTION_CLAIM_RE.search(answer or ""):
+        return ""
+    try:
+        state = project_execution_state(str(project_id))
+    except Exception:
+        return ""
+    if state.get("worker_running") or state.get("state") == "completed":
+        return ""
+    logger.warning("[EXECUTION_CLAIM] project=%s reply promised execution without a tool call", project_id)
+    return _t(
+        "（系统提示：这一轮没有实际调用任何工具，任务并没有重新开始。点下方「继续执行」会重新执行被阻塞的任务。）",
+        "(System note: no tool was called this turn, so nothing was started. \"Continue execution\" below retries the blocked tasks.)",
+        user_text,
+    )
+
+
+def _execution_started_reply(project_id: str | None, user_text: str) -> str:
+    """Factual reply once execution is queued: the tasks, who runs them, and where results will appear."""
+    zh = language_settings.is_zh(user_text or "")
+    rows = []
+    if project_id:
+        with connect() as conn:
+            rows = conn.execute(
+                """SELECT t.name,t.status,
+                          (SELECT group_concat(dep.name, '、') FROM sys_task_dependencies d JOIN sys_tasks dep ON dep.id=d.depends_on_task_id
+                            WHERE d.task_id=t.id) AS depends_on,
+                          (SELECT ag.name FROM sys_task_assignments a JOIN sys_agents ag ON ag.id=a.agent_id
+                            WHERE a.task_id=t.id AND a.assignment_type='primary' AND a.unassigned_at IS NULL
+                            ORDER BY a.assigned_at DESC LIMIT 1) AS agent_name
+                   FROM sys_tasks t WHERE t.project_id=? AND t.status NOT IN ('cancelled') ORDER BY t.created_at,t.rowid""",
+                (project_id,),
+            ).fetchall()
+    status_zh = {"not_started": "待开始", "in_progress": "进行中", "under_review": "检查中", "rework_required": "待返工",
+                 "blocked": "已阻塞", "completed": "已完成"}
+    lines = []
+    for index, row in enumerate(rows, 1):
+        agent = row["agent_name"] or ("待分配" if zh else "to be assigned")
+        status = status_zh.get(row["status"], row["status"]) if zh else row["status"]
+        waits = ""
+        if row["depends_on"]:
+            waits = f"，等待：{row['depends_on']}" if zh else f", after: {row['depends_on']}"
+        lines.append(f"{index}. {row['name']} — {agent}（{status}{waits}）" if zh else f"{index}. {row['name']} — {agent} ({status}{waits})")
+    if zh:
+        return ("已开始在后台执行本项目，任务会按依赖顺序逐个处理：\n\n" + "\n".join(lines)
+                + "\n\n完成、暂停或出错时，我会在这里通知你。")
+    return ("Project execution has started in the background. Tasks run one at a time in dependency order:\n\n"
+            + "\n".join(lines) + "\n\nI will post here when it finishes, pauses or fails.")
+
+
+def _specialists_for_planning() -> dict[str, Any]:
+    """Specialists as the Task assigner sees them: registry capability IDs, not legacy permissions."""
+    registry = AgentRegistry(config_path=SPECIALIST_AGENTS_FILE)
+    items = []
+    for agent in registry.list_agents():
+        items.append({
+            "agent_id": agent.get("agent_id"),
+            "name": agent.get("display_name") or agent.get("agent_id"),
+            "enabled": bool(agent.get("enabled")) and bool(agent.get("model")),
+            "capabilities": list(agent.get("capabilities") or []),
+            "task_types": list(agent.get("allowed_task_types") or []),
+        })
+    return {
+        "items": items,
+        "note": "required_capabilities must use these capability IDs (e.g. excel_processing for .xlsx files). "
+                "A Task that must read this application's SQLite database declares database_query; it is then "
+                "given read-only SQL access and export_tables_to_excel (whole tables to one .xlsx in one call), so "
+                "'export tables to Excel' is ONE task, not separate inspect/export tasks. Leave required_capabilities "
+                "empty when unsure; the backend assigns by deliverable type. When the user named the Specialist for a task, "
+                "set that task's assigned_agent to its agent_id in create_project_task_plan. A task that waits for "
+                "several tasks gets one dependency entry per prerequisite.",
+    }
+
+
+def _apply_planned_assignments(tasks_payload: list[dict[str, Any]], plan_result: dict[str, Any]) -> list[dict[str, Any]]:
+    """Assign the Specialist named per task in create_project_task_plan (assigned_agent)."""
+    task_ids = {str(item.get("task_key")): str(item.get("task_id")) for item in plan_result.get("tasks") or [] if item.get("task_id")}
+    outcomes: list[dict[str, Any]] = []
+    for item in tasks_payload:
+        if not isinstance(item, dict):
+            continue
+        requested = str(item.get("assigned_agent") or item.get("agent_id") or item.get("agent") or "").strip()
+        task_id = task_ids.get(str(item.get("task_key") or "").strip())
+        if not requested or not task_id:
+            continue
+        try:
+            _execute_management_tool("assign_task_agent", {"task_id": task_id, "agent_name": requested})
+            outcomes.append({"task_key": item.get("task_key"), "agent": requested, "assigned": True})
+        except Exception as exc:
+            outcomes.append({"task_key": item.get("task_key"), "agent": requested, "assigned": False,
+                             "error": f"{exc}. The backend will assign this task by capability instead."})
+    return outcomes
+
+
 def _management_tool_schemas(*, include_mutations: bool = True) -> list[dict[str, Any]]:
     def fn(name: str, description: str, properties: dict[str, Any], required: list[str] | None = None) -> dict[str, Any]:
         return {"type": "function", "function": {"name": name, "description": description, "parameters": {"type": "object", "properties": properties, "required": required or []}}}
@@ -1617,8 +2295,14 @@ def _management_tool_schemas(*, include_mutations: bool = True) -> list[dict[str
             "status": {"type": "string", "enum": ["discussion", "proposal_draft", "pending_approval", "changes_requested", "approved", "rejected"]},
             "limit": {"type": "integer", "minimum": 1, "maximum": 500}
         }),
-        fn("list_available_agents", "Read-only: list registered Agents and their roles and availability.", {}),
+        fn("list_available_agents", "Read-only: list the Specialist Agents that can take Project Tasks, with their capability IDs. Use only these capability IDs in a Task's required_capabilities.", {}),
         fn("list_project_tasks", "Read-only: list tasks for the Project bound to the current Chat. The backend uses the trusted Project ID; do not invent a project_id or use placeholders such as P4.", {}),
+        fn("find_project_results", "Read-only: search this Project's result files (CSV, JSON, Markdown, text, HTML, scripts) for terms, case-insensitive. "
+           "Use it first for any question about the Project's numbers, metrics or conclusions, e.g. terms [\"r2\", \"mse\", \"rmse\"]. "
+           "Returns matching lines and tables with the file names; no match means the value was not computed.", {
+            "terms": {"type": "array", "items": {"type": "string"}, "description": "Words to look for, e.g. [\"r2\", \"mse\"]."}}, ["terms"]),
+        fn("read_project_deliverable", "Read-only: read one file of this Project's results (a CSV/XLSX as columns and first rows, text in full up to 8000 characters).", {
+            "file": {"type": "string", "description": "File name as listed under PROJECT RESULT FILES, e.g. predictions_data.csv."}}, ["file"]),
         fn("get_project_orchestration_context", "Read-only: retrieve the bounded persisted Project Orchestration Context for the Project bound to this Chat. It includes current plan/task/dependency/assignment state but deliberately excludes all Chat history and Specialist Task transcripts. Use this as the authoritative state snapshot before replanning or coordinating an existing Project. Its execution_state says whether anything is really running; follow its next_step_for_main_agent (e.g. call start_or_resume_project_execution when execution is paused and the user wants to continue).", {}),
     ]
     if not include_mutations:
@@ -1627,6 +2311,10 @@ def _management_tool_schemas(*, include_mutations: bool = True) -> list[dict[str
         fn("start_or_resume_project_execution", "Start or resume the persistent execution workflow for the formal Project bound to the current Chat. The user's explicit start/continue command is the Product Owner execution authorization. On first start, the backend activates the initial P4 candidate if no P4 version has ever been active, records authorization, persists a Workflow Run, reuses an existing active run, assigns Specialists, and queues serial Specialist dispatch in a background worker. Set reassign_all=true only when the user explicitly asks to reassign/reallocate all task Agents; this replaces active primary assignments for all eligible not_started/rework_required tasks after capability/tool validation. This does not rewrite the Task Plan. This tool returns promptly with queued/running state; it does not wait for Specialist model inference. Do not repeat the start call to wait for a result and do not ask for another confirmation. Report queued status accurately; execution results appear in the Project Execution page.", {
             "reassign_all": {"type": "boolean", "description": "Set true when the user explicitly asks to reassign all eligible Task Agents."}
         }),
+        fn("stop_project_execution", "Stop the execution of the formal Project bound to this Chat when the user asks to stop or pause it. "
+           "Interrupts the task that is running (it goes back to not started, without counting as a failure) and keeps all finished work. "
+           "Execution stays stopped, also across a backend restart, until the user clicks \"Continue execution\" or asks you to continue "
+           "(then call start_or_resume_project_execution).", {}),
         fn("create_project", "Main Agent only: directly create a formal Project record in sys_projects when the Product Owner explicitly asks to create/write a Project directly (for example, a test project). This does not create a Proposal or Workspace, create tasks, or authorise execution. Use the Proposal workflow only when the user asks for a Proposal or proposal planning.", {
             "name": {"type": "string"},
             "description": {"type": "string"},
@@ -1635,8 +2323,9 @@ def _management_tool_schemas(*, include_mutations: bool = True) -> list[dict[str
             "baseline_due_date": {"type": "string"},
             "current_due_date": {"type": "string"}
         }, ["name"]),
-        fn("create_project_task_plan", "Main Agent only. Persist a complete task breakdown (tasks and dependencies) in one transaction; dependencies are saved here, so do not add them separately. Per task: unique task_key, name, description, deliverables, completion criteria, priority, effort. Use only capabilities that registered Specialists really have. The Project ID comes from the Chat binding (any supplied project_id is ignored). Same-name tasks are reused; set replace_existing=true only for a user-requested full replan (old tasks are retired, history kept, new tasks get new IDs). If the user explicitly asked to start/continue execution and no Tasks exist, automatically derive and save the initial actionable Task Plan; do not ask the user to approve routine decomposition", {
+        fn("create_project_task_plan", "Main Agent only. Persist a complete task breakdown (tasks and dependencies) in one transaction; dependencies are saved here, so do not add them separately. First write the overall approach; then per task: unique task_key, name, a one-paragraph description and a full specification (goal, inputs with their source, 2-8 method steps, outputs with what each must contain, out_of_scope, checks). A Specialist reads only its own Task, so the specification must be complete on its own. Dependencies on the Task that produces an input are added automatically. Use only capabilities that registered Specialists really have. The Project ID comes from the Chat binding (any supplied project_id is ignored). Same-name tasks are reused; set replace_existing=true only for a user-requested full replan (old tasks are retired, history kept, new tasks get new IDs). If the user explicitly asked to start/continue execution and no Tasks exist, automatically derive and save the initial actionable Task Plan; do not ask the user to approve routine decomposition", {
             "change_summary": {"type": "string"},
+            "approach": {"type": "string", "description": "The overall approach every Task follows: unit of analysis, target, method, key assumptions, how the Tasks fit together, and any open question for the user."},
             "replace_existing": {"type": "boolean", "description": "Set true only for an explicit full replan. Retires prior Tasks without deleting execution/QA history and creates fresh Task IDs."},
             "tasks": {"type": "array", "minItems": 1, "maxItems": 100, "items": {"type": "object", "properties": {
                 "task_key": {"type": "string"}, "name": {"type": "string", "description": "Human-readable task name; if omitted, backend uses task_key."}, "description": {"type": "string"},
@@ -1645,9 +2334,12 @@ def _management_tool_schemas(*, include_mutations: bool = True) -> list[dict[str
                 "estimated_duration_minutes": {"type": "integer"}, "completion_criteria": {"type": "string"},
                 "deliverables": {"type": "array", "items": {"type": "string"}},
                 "required_capabilities": {"type": "array", "items": {"type": "string"}},
-                "required_tools": {"type": "array", "items": {"type": "string"}}, "parent_task_key": {"type": "string"}
-            }, "required": ["task_key"]}},
-            "dependencies": {"type": "array", "items": {"type": "object", "properties": {"task_key": {"type": "string"}, "depends_on": {"type": "string"}}, "required": ["task_key", "depends_on"]}}
+                "required_tools": {"type": "array", "items": {"type": "string"}}, "parent_task_key": {"type": "string"},
+                "assigned_agent": {"type": "string", "description": "agent_id from list_available_agents. Set it whenever the user named the Specialist for this task; otherwise omit it and the backend assigns by capability."},
+                "requirements": {"type": "array", "items": {"type": "string"}, "description": "Codes of the confirmed requirements this task delivers, e.g. [\"R1\",\"R3\"]. Every requirement needs at least one task; the backend appends their verbatim text to the description."},
+                **task_spec.schema_properties(),
+            }, "required": ["task_key", "name", "goal", "method"]}},
+            "dependencies": {"type": "array", "items": {"type": "object", "properties": {"task_key": {"type": "string"}, "depends_on": {"type": "string", "description": "task_key of ONE prerequisite. A task that waits for two tasks gets two entries."}}, "required": ["task_key", "depends_on"]}}
         }, ["tasks"]),
         fn("create_project_task", "Main Agent only: add one new task to the formal Project bound to the current Chat. The backend supplies the trusted project_id; never pass a project_id. Use this for incremental additions to an existing plan (for example, add a Testing Phase) rather than recreating the entire plan. Write task fields in the same language as the user's request. Do not assign an Agent or start execution.", {
             "name": {"type": "string"}, "description": {"type": "string"},
@@ -1657,9 +2349,15 @@ def _management_tool_schemas(*, include_mutations: bool = True) -> list[dict[str
         fn("assign_task_agent", "Main Agent only: assign an existing task to an enabled Agent.", {
             "task_id": {"type": "string"}, "agent_name": {"type": "string"}
         }, ["task_id", "agent_name"]),
-        fn("update_project_task", "Main Agent only: update an existing task status, priority, or output summary.", {
+        fn("update_project_task", "Main Agent only: update an existing task (description, specification, completion criteria, deliverables, required capabilities, status). Use it when the user asks to change a Task, or to repair a task that cannot be assigned or keeps failing; set reset_for_rerun=true to run it again with the change.", {
             "task_id": {"type": "string"}, "status": {"type": "string", "enum": ["not_started", "in_progress", "blocked", "under_review", "rework_required", "completed", "cancelled"]},
-            "priority": {"type": "string", "enum": ["low", "medium", "high", "critical"]}, "output_summary": {"type": "string"}
+            "priority": {"type": "string", "enum": ["low", "medium", "high", "critical"]}, "output_summary": {"type": "string"},
+            "description": {"type": "string"}, "completion_criteria": {"type": "string"},
+            "deliverables": {"type": "array", "items": {"type": "string"}},
+            "required_capabilities": {"type": "array", "items": {"type": "string"}, "description": "Capability IDs from list_available_agents (database_query for tasks that read this system's database)."},
+            "spec": {"type": "object", "description": "The Task's full specification; send all of it when changing any part.", "properties": task_spec.schema_properties()},
+            "reset_for_rerun": {"type": "boolean", "description": "true = put the Task back to not started (retries and QA reset) so it runs again with the new description/specification."},
+            "change_reason": {"type": "string"},
         }, ["task_id"]),
         fn("add_task_dependency", "Main Agent only: add a finish-to-start dependency between tasks in the same project.", {
             "task_id": {"type": "string"}, "depends_on_task_id": {"type": "string"}
@@ -1682,6 +2380,21 @@ def _as_plain_data(value: Any) -> Any:
     return value
 
 
+def _task_after_action(task_id: str) -> dict[str, Any]:
+    """V2.22.0.0: the Task as it now stands, read back from the database, so the Main Agent
+    can see whether its action changed the Task it meant to change."""
+    with connect() as conn:
+        row = conn.execute(
+            "SELECT t.id,t.name,t.status,t.qa_status,t.retry_count,a.name AS assignee FROM sys_tasks t "
+            "LEFT JOIN sys_task_assignments ta ON ta.task_id=t.id AND ta.unassigned_at IS NULL AND ta.assignment_type='primary' "
+            "LEFT JOIN sys_agents a ON a.id=ta.agent_id WHERE t.id=? ORDER BY ta.assigned_at DESC LIMIT 1", (task_id,)).fetchone()
+    if not row:
+        return {"task_id": task_id, "found": False}
+    return {"task_id": row["id"], "name": row["name"], "status": row["status"], "qa_status": row["qa_status"],
+            "retry_count": row["retry_count"], "assignee": row["assignee"],
+            "check": "Confirm this is the Task you meant to change and the status/assignee is what you intended."}
+
+
 def _execute_management_tool(name: str, arguments: dict[str, Any]) -> dict[str, Any]:
     if name == "list_projects":
         result = list_projects()
@@ -1693,15 +2406,78 @@ def _execute_management_tool(name: str, arguments: dict[str, Any]) -> dict[str, 
     elif name == "create_project":
         result = create_project(ProjectCreate.model_validate(arguments))
     elif name == "list_available_agents":
-        result = list_agents()
+        result = _specialists_for_planning()
     elif name == "list_project_tasks":
         result = list_project_tasks(str(arguments.get("project_id", "")))
+    elif name == "find_project_results":
+        from .services import project_results
+        terms = arguments.get("terms") or []
+        result = project_results.find(str(arguments.get("project_id", "")), [terms] if isinstance(terms, str) else list(terms))
+    elif name == "read_project_deliverable":
+        from .services import project_results
+        result = project_results.read(str(arguments.get("project_id", "")), str(arguments.get("file") or ""))
     elif name == "create_project_task":
         result = create_task(TaskCreate.model_validate(arguments))
     elif name == "update_project_task":
         values = dict(arguments)
+        rerun_note = ""
         task_id = str(values.pop("task_id", ""))
+        capability_report = None
+        if "required_capabilities" in values:
+            kept, fixed, bad = normalize_capabilities(values.get("required_capabilities"))
+            if bad and not kept:
+                raise ValueError(f"Unknown capability IDs {bad}. Use only: {', '.join(sorted(get_assignable_capability_ids()))}.")
+            values["required_capabilities"] = kept
+            capability_report = {"corrected": fixed, "removed_unknown": bad} if (fixed or bad) else None
+        if values.get("status") == "not_started":
+            from .orchestration.project_orchestrator import task_stuck_reason
+            with connect() as conn:
+                stuck = task_stuck_reason(conn, task_id)
+                current = conn.execute(
+                    "SELECT description,completion_criteria,deliverables_json,required_capabilities_json FROM sys_tasks WHERE id=?",
+                    (task_id,),
+                ).fetchone()
+            changed = False
+            if current:
+                for key, column in (("description", "description"), ("completion_criteria", "completion_criteria")):
+                    before = str(current[column] or "")
+                    after = str(values.get(key) or "")
+                    if key == "description":
+                        before, after = requirements_service.strip_requirement_block(before), requirements_service.strip_requirement_block(after)
+                    if key in values and after.strip() != before.strip():
+                        changed = True
+                for key, column in (("deliverables", "deliverables_json"), ("required_capabilities", "required_capabilities_json")):
+                    if key in values and sorted(values.get(key) or []) != sorted(json.loads(current[column] or "[]")):
+                        changed = True
+            if stuck and not changed and _TURN_ORIGIN.get() == "user":
+                # V2.22.5.2: the guard below stops the Main Agent's own recovery loop from re-queuing an
+                # unchanged Task again and again. When the user asks for the re-run, it is their call (the
+                # cause may have been fixed outside the Task, e.g. by an update); say what may happen.
+                rerun_note = (f"Re-run at the user's request without changing the Task. It last failed because '{stuck}'; "
+                              "if nothing outside the Task changed, it may fail the same way.")
+                stuck = ""
+            if stuck and not changed:
+                # Re-queuing a stuck Task unchanged reproduces the failure (6 times
+                # in a row in one test run). Refuse and say what is needed instead.
+                raise ValueError(
+                    f"Task {task_id} failed because '{stuck}'. Setting status=not_started without changing it "
+                    "would fail the same way. Change something first: rewrite description/completion_criteria "
+                    "with the concrete method (for an Excel report from a CSV: 'use the excel_report_from_csv tool'), "
+                    "assign another Specialist with assign_task_agent, or split the Task. If you cannot, tell the user "
+                    "what is needed instead of calling tools."
+                )
         result = update_task(task_id, TaskUpdate.model_validate(values))
+        if rerun_note:
+            result = {**dict(result), "note": rerun_note}
+        if "description" in values:
+            # The confirmed requirement text stays attached whatever the rewrite says.
+            requirements_service.refresh_task_block(task_id)
+        if values.get("status") == "not_started":
+            # The Main Agent repaired and re-queued the Task: give it fresh attempts.
+            with connect() as conn:
+                conn.execute("UPDATE sys_tasks SET retry_count=0 WHERE id=?", (task_id,))
+        if capability_report and isinstance(result, dict):
+            result["capability_check"] = capability_report
     elif name == "add_task_dependency":
         task_id = str(arguments.get("task_id", ""))
         try:
@@ -1718,9 +2494,12 @@ def _execute_management_tool(name: str, arguments: dict[str, Any]) -> dict[str, 
                       "note": "Dependency already present; nothing to do. Do not retry."}
     elif name == "assign_task_agent":
         candidates = list_agents()
-        requested = str(arguments.get("agent_name", "")).casefold()
+        requested = str(arguments.get("agent_name", "")).casefold().strip()
+        normalized_request = requested.replace("_", " ")
         agent = next((a for a in candidates
-                      if a["name"].casefold() == requested or a["role"].casefold() == requested), None)
+                      if a["name"].casefold() == requested or a["role"].casefold() == requested
+                      or a["name"].casefold().replace("_", " ") == normalized_request
+                      or a["role"].casefold().replace("_", " ") == normalized_request), None)
         if not agent:
             raise ValueError("Agent not found. Use list_available_agents first.")
         result = assign_task(str(arguments.get("task_id", "")), AssignmentCreate(agent_id=agent["id"]))
@@ -1728,11 +2507,25 @@ def _execute_management_tool(name: str, arguments: dict[str, Any]) -> dict[str, 
         raise ValueError(f"Unknown management tool: {name}")
     plain_result = _as_plain_data(result)
     if isinstance(plain_result, dict):
+        if name in {"update_project_task", "assign_task_agent"}:
+            plain_result["after_action"] = _task_after_action(str(arguments.get("task_id", "")))
         return plain_result
     if isinstance(plain_result, list):
         return {"items": plain_result}
     return {"value": plain_result}
 
+
+
+_STOP_REQUEST_RE = re.compile(
+    r"^\s*(请|麻烦)?\s*(先)?\s*(停止|暂停|停下|停掉|中止|终止)\s*(执行|运行|一下)?\s*(这个|当前|本)?\s*(项目|任务)?\s*(吧|一下)?\s*[。.!！]?\s*$"
+    r"|^\s*(please\s+)?(stop|pause|halt)(\s+(the\s+|this\s+)?(project|execution|run|tasks?))?\s*[.!]?\s*$",
+    re.IGNORECASE,
+)
+
+
+def _is_stop_request(text: str) -> bool:
+    """A short message that only asks to stop the bound project's execution."""
+    return bool(_STOP_REQUEST_RE.match(text or ""))
 
 
 def _needs_search_tools(user_text: str) -> bool:
@@ -1826,12 +2619,27 @@ def _extract_explicit_readonly_sql(user_text: str) -> str | None:
         r"(?:execute|run)\s+(?:the\s+)?(?:following\s+)?SQL\s*[:：]?|执行以下\s*SQL\s*[:：]?|运行以下\s*SQL\s*[:：]?",
         text, flags=re.IGNORECASE,
     )
-    candidate = text[marker.end():] if marker else text
+    fenced = re.search(r"```(?:sql)?\s*\n?(.*?)```", text, flags=re.IGNORECASE | re.DOTALL)
+    if marker:
+        candidate = text[marker.end():]
+    elif fenced:
+        candidate = fenced.group(1)
+    else:
+        # Without an explicit marker or code block, only a message that itself
+        # starts with SQL counts. Ordinary prose such as "export the tables with
+        # full structure" must never be executed as a query.
+        candidate = text
+        if not re.match(r"\s*(SELECT|WITH|PRAGMA|EXPLAIN)\b", candidate, flags=re.IGNORECASE):
+            return None
     candidate = candidate.replace("```sql", "").replace("```SQL", "").replace("```", "").strip()
     start = re.search(r"\b(SELECT|WITH|PRAGMA|EXPLAIN)\b", candidate, flags=re.IGNORECASE)
     if not start:
         return None
     candidate = candidate[start.start():].strip()
+    if re.match(r"WITH\b", candidate, flags=re.IGNORECASE) and not re.match(
+        r"WITH\s+(?:RECURSIVE\s+)?[\w\"`\[\]]+\s*(?:\([^)]*\)\s*)?AS\s*\(", candidate, flags=re.IGNORECASE
+    ):
+        return None
 
     # Return the first complete statement only. sqlite_query's authorizer remains
     # the security boundary and rejects any non-read operation (including a CTE
@@ -2530,7 +3338,29 @@ def _serialize_tool_calls_for_openai(messages: list[dict[str, Any]]) -> list[dic
                 )
     return serialized
 
-def _parse_text_tool_call(content: str, allowed_tools: set[str]) -> tuple[str, dict[str, Any]] | None:
+def _match_tool_by_arguments(payload: dict[str, Any], tool_schemas: list[dict[str, Any]] | None) -> str | None:
+    """Name the one tool whose parameters a bare JSON argument object fits.
+
+    Small models sometimes print the arguments of a tool ({"tasks": [...]}) as text
+    instead of calling it. Treat that as the call only when exactly one supplied
+    tool has every required key present and every key known.
+    """
+    if not tool_schemas or not payload:
+        return None
+    keys = set(payload)
+    matches = []
+    for schema in tool_schemas:
+        function = schema.get("function") or {}
+        parameters = function.get("parameters") or {}
+        properties = set((parameters.get("properties") or {}).keys())
+        required = set(parameters.get("required") or [])
+        if required and required <= keys and keys <= properties:
+            matches.append(str(function.get("name")))
+    return matches[0] if len(matches) == 1 else None
+
+
+def _parse_text_tool_call(content: str, allowed_tools: set[str],
+                          tool_schemas: list[dict[str, Any]] | None = None) -> tuple[str, dict[str, Any]] | None:
     """Accept a small JSON tool-call fallback for models that don't emit tool_calls."""
     decoder = json.JSONDecoder()
     for index, character in enumerate(content):
@@ -2546,6 +3376,10 @@ def _parse_text_tool_call(content: str, allowed_tools: set[str]) -> tuple[str, d
         name = (payload.get("name") or payload.get("tool") or payload.get("tool_name")
                 or payload.get("action") or function.get("name"))
         if name not in allowed_tools:
+            matched = _match_tool_by_arguments(payload, tool_schemas)
+            if matched and matched in allowed_tools:
+                logger.warning("[MAIN_AGENT_OUTPUT] tool arguments printed as text; executing as %s", matched)
+                return matched, payload
             continue
         arguments = payload.get("arguments", payload.get("parameters",
                     payload.get("action_input", function.get("arguments", {}))))
@@ -3126,6 +3960,76 @@ async def _verify_post_inference_runtime_context(model_name: str, expected_num_c
     return {"status": "verified", **live, "target_runtime_context": expected_num_ctx}
 
 
+FINAL_ANSWER_NOTE = (
+    "You have used all tool calls for this turn. Do not call tools. Answer the user's last message now, in their language, "
+    "from what the tool results above show. Name the files or records the answer comes from. If they did not contain the "
+    "answer, say plainly that it was not found (for a Project result: not computed) and ask whether to compute or look it up."
+)
+
+
+RESULT_TOOLS = {"find_project_results", "read_project_deliverable"}
+
+
+async def _ground_project_answer(last_request: dict[str, Any] | None,
+                                 model_messages: list[dict[str, Any]], answer: str, user_text: str,
+                                 full_tool_results: list[str] | None = None) -> str:
+    """V2.22.7.0: in a turn that answered from the Project's files, every number in the answer must
+    appear in the tool results or the user's message. Otherwise one rewrite without tools; numbers
+    still unsupported are flagged to the user (in the configured language)."""
+    from .services import answer_grounding
+    tool_texts = [str(message.get("content") or "") for message in model_messages if message.get("role") == "tool"]
+    used_results = any(message.get("role") == "tool" and message.get("name") in RESULT_TOOLS for message in model_messages)
+    if not used_results:
+        return answer
+    # The model saw compacted tool results; the stored ones are complete.
+    evidence = [*tool_texts, *(full_tool_results or []), user_text]
+    missing = answer_grounding.unsupported_numbers(answer, evidence)
+    if not missing:
+        return answer
+    logger.info("[ANSWER_GROUNDING] unsupported numbers %s; asking for one rewrite", missing[:20])
+    rewritten = ""
+    if last_request:
+        body = {key: value for key, value in last_request.items() if key != "tools"}
+        body["messages"] = (_serialize_tool_calls_for_openai(model_messages)
+                            + [{"role": "assistant", "content": answer},
+                               {"role": "system", "content": answer_grounding.rewrite_note(missing)}])
+        body["think"] = False
+        body["options"] = {**dict(body.get("options") or {}), "num_predict": 2048}
+        body["num_predict"] = 2048
+        try:
+            async with httpx.AsyncClient(timeout=httpx.Timeout(600.0, connect=10.0)) as client:
+                response = await _stream_ollama_chat_completion(client, body, on_delta=None)
+            rewritten = str((((response.get("choices") or [{}])[0] or {}).get("message") or {}).get("content") or "").strip()
+        except Exception:
+            logger.warning("Answer rewrite failed", exc_info=True)
+    final = rewritten or answer
+    still = answer_grounding.unsupported_numbers(final, evidence)
+    if still:
+        logger.info("[ANSWER_GROUNDING] still unsupported after rewrite %s; flagged", still[:20])
+        final = final.rstrip() + answer_grounding.flag_note(still, zh=language_settings.is_zh())
+    return final
+
+
+async def _final_answer_without_tools(client: httpx.AsyncClient, last_request: dict[str, Any] | None,
+                                      model_messages: list[dict[str, Any]], user_text: str) -> str:
+    """One closing inference with no tools, from the evidence gathered this turn (V2.22.6.0)."""
+    if not last_request:
+        return ""
+    body = {key: value for key, value in last_request.items() if key != "tools"}
+    body["messages"] = _serialize_tool_calls_for_openai(model_messages) + [{"role": "system", "content": FINAL_ANSWER_NOTE}]
+    body["think"] = False
+    body["options"] = {**dict(body.get("options") or {}), "num_predict": 1500}
+    body["num_predict"] = 1500
+    try:
+        response = await _stream_ollama_chat_completion(client, body, on_delta=None)
+        message = ((response.get("choices") or [{}])[0] or {}).get("message") or {}
+        content = str(message.get("content") or "").strip()
+        return "" if message.get("tool_calls") and not content else content
+    except Exception:
+        logger.warning("Final answer without tools failed", exc_info=True)
+        return ""
+
+
 async def _stream_ollama_chat_completion(client: httpx.AsyncClient, request_body: dict[str, Any], on_delta=None) -> dict[str, Any]:
     """Call Ollama's native /api/chat endpoint with the persisted context profile.
 
@@ -3329,7 +4233,8 @@ async def stream_chat_message(chat_id: str, payload: SendMessage):
             raise
         except Exception as exc:
             persist_partial()
-            await queue.put({"type": "error", "message": str(exc)})
+            from .core.ollama_native import friendly_model_error
+            await queue.put({"type": "error", "message": friendly_model_error(exc, zh=language_settings.is_zh(payload.content))})
 
     async def event_stream():
         task = asyncio.create_task(run_turn())
@@ -3374,6 +4279,230 @@ async def stream_chat_message(chat_id: str, payload: SendMessage):
         "X-Accel-Buffering": "no",
         "Connection": "keep-alive",
     })
+
+
+async def _quick_project_draft_with_model(chat: dict[str, Any], text: str) -> dict[str, Any] | None:
+    """V2.22.2.1: draft or revise the project card with one focused, schema-constrained model
+    call. Returns {"action": "propose", "draft"} or {"action": "reply", "reply"}, or None when
+    the model is unavailable or its answer is unusable (the general turn and fallbacks follow)."""
+    previous = chat.get(quick_project.DRAFT_KEY) if isinstance(chat.get(quick_project.DRAFT_KEY), dict) else None
+    history = []
+    for message in (chat.get("messages") or [])[-8:]:
+        if message.get("role") in {"user", "assistant"} and str(message.get("content") or "").strip():
+            history.append(f"{message['role']}: {str(message['content'])[:600]}")
+    model = _main_agent_config()["model"]
+    # V2.22.2.3: the code decides whether a reply is allowed: only for a question. A change
+    # request must come back as a draft (the schema leaves the model no other choice).
+    allow_reply = quick_project.is_question(text)
+    try:
+        await _ensure_ollama_model_runtime(model)
+        runtime_profile = _get_model_runtime_config(model)
+        timeout = float(os.getenv("LOCAL_AGENT_QUICK_DRAFT_TIMEOUT_SECONDS", "300"))
+        async with httpx.AsyncClient(timeout=httpx.Timeout(timeout, connect=10.0)) as client:
+            payload = await ollama_native_chat(
+                client, OLLAMA_BASE_URL,
+                {"model": model,
+                 "messages": quick_project.drafter_messages(text, previous, history if not previous else history[-2:], allow_reply=allow_reply),
+                 "stream": False, "think": False, "temperature": 0.2, "num_predict": 3072,
+                 "response_format": {"type": "json_schema", "json_schema": {"name": "project_draft",
+                                                                            "schema": quick_project.drafter_schema(allow_reply)}}},
+                num_ctx=int(runtime_profile["num_ctx"]),
+            )
+        content = payload["choices"][0]["message"].get("content", "") if payload else ""
+    except Exception as exc:
+        logger.warning("[QUICK_PROJECT] drafting call failed (%s: %s); using the general turn", type(exc).__name__, exc)
+        return None
+    parsed = quick_project.parse_drafter_reply(content, allow_reply=allow_reply)
+    if parsed is None:
+        logger.warning("[QUICK_PROJECT] drafting call gave no usable draft: %s", str(content)[:300])
+        return None
+    if parsed["action"] == "reply":
+        logger.info("[QUICK_PROJECT] drafting call answered without changing the draft chat_id=%s", chat.get("id"))
+        return parsed
+    draft = quick_project.draft_from_tool_args(parsed, text, previous=previous, attachments=_chat_attachment_names(chat))
+    draft["source"] = "drafter"
+    if previous and previous.get("input_choices"):
+        draft["input_choices"] = previous["input_choices"]
+    draft = quick_project.attach_inputs(draft, chat)
+    prefix = ""
+    if previous and quick_project.same_draft(previous, draft):
+        prefix = quick_project._TEXT[draft.get("lang") or "zh"]["unchanged"] + "\n\n"
+    chat[quick_project.DRAFT_KEY] = draft
+    logger.info("[QUICK_PROJECT] drafting call %s the draft chat_id=%s requirements=%s",
+                "revised" if previous else "created", chat.get("id"), len(draft.get("requirements") or []))
+    return {"action": "propose", "draft": draft, "prefix": prefix}
+
+
+async def _planner_call_model(messages: list[dict[str, str]], *, schema: dict[str, Any] | None = None, think: bool = False,
+                              num_predict: int = 4096) -> str:
+    """One planner step: Thinking for the prose plan, a JSON schema for the structured steps."""
+    model = _main_agent_config()["model"]
+    await _ensure_ollama_model_runtime(model)
+    runtime_profile = _get_model_runtime_config(model)
+    body: dict[str, Any] = {"model": model, "messages": messages, "stream": False, "think": bool(think),
+                            "temperature": 0.6 if think else 0.2, "num_predict": int(num_predict)}
+    if schema:
+        body["response_format"] = {"type": "json_schema", "json_schema": {"name": "planner_step", "schema": schema}}
+    timeout = float(os.getenv("LOCAL_AGENT_PLANNER_STEP_TIMEOUT_SECONDS", "1200"))
+    async with httpx.AsyncClient(timeout=httpx.Timeout(timeout, connect=10.0)) as client:
+        payload = await ollama_native_chat(client, OLLAMA_BASE_URL, body, num_ctx=int(runtime_profile["num_ctx"]))
+    return str(payload["choices"][0]["message"].get("content") or "") if payload else ""
+
+
+_REPLAN_RE = re.compile(r"(重新规划|重新拆分|重新制定.{0,6}(计划|任务)|再规划|重做计划|规划任务|制定任务计划|生成任务计划|拆分任务|"
+                        r"\breplan\b|\bre-plan\b|plan (?:the )?tasks|make (?:the |a )?(?:task )?plan|create (?:the |a )?task plan)", re.IGNORECASE)
+
+
+async def _plan_project_in_steps(project_id: str, chat_id: str, request_text: str, *, replace_existing: bool = False,
+                                 zh: bool = True) -> str | None:
+    """V2.22.4.0: plan the project with the step planner (think → interface → one contract per Task →
+    system check, rewriting only Tasks with problems), save it and start execution.
+    Returns the reply, or None when the planner could not produce a valid plan (the caller decides)."""
+    from .services import planner
+    from .orchestration import project_orchestrator as orchestrator
+    from .project_api import _plan_context_files
+    started_at = time.monotonic()
+    try:
+        orchestrator._sync_project_input_files(project_id)
+        with connect() as conn:
+            row = conn.execute("SELECT objective,description FROM sys_projects WHERE id=?", (project_id,)).fetchone()
+        objective = str((row["objective"] or row["description"] or "") if row else "")
+        requirements = requirements_service.project_requirements(project_id)
+        available, facts = _plan_context_files(project_id)
+        folder = orchestrator._project_artifact_dir(project_id)
+        column_types = {name: orchestrator._csv_column_types(folder / name) for name in facts if (folder / name).is_file()}
+        registry = AgentRegistry(config_path=SPECIALIST_AGENTS_FILE)
+        capabilities = sorted({cap for agent in registry.list_agents() if agent.get("enabled") and agent.get("model")
+                               for cap in agent.get("capabilities") or []})
+        result = await planner.plan_project(
+            _planner_call_model, project_id=project_id, objective=objective, requirements=requirements, facts=facts,
+            available_files=available, capabilities=capabilities, column_types=column_types,
+            log=lambda message: logger.info("[PLANNER] project_id=%s %s", project_id, message))
+    except Exception:
+        logger.exception("[PLANNER] step planner failed project_id=%s", project_id)
+        return None
+    if result.get("error") or not result.get("tasks"):
+        logger.warning("[PLANNER] project_id=%s no valid plan: %s %s", project_id, result.get("error"), str(result.get("problems"))[:600])
+        problems = [f"{key}: {item}" for key, items in (result.get("problems") or {}).items() for item in items][:6]
+        detail = ("\n- " + "\n- ".join(problems)) if problems else ""
+        return (f"任务计划没有生成成功：{result.get('error')}。{detail}\n\n项目和需求清单都保留着，回复“重新规划”可以再试一次；"
+                "也可以告诉我要怎么调整需求。" if zh else
+                f"The task plan could not be created: {result.get('error')}.{detail}\n\nThe project and its checklist are kept; "
+                "reply \"replan\" to try again, or tell me how to change the requirements.")
+    try:
+        notes = folder / ".planning"
+        notes.mkdir(parents=True, exist_ok=True)
+        (notes / "plan.md").write_text(result.get("plan_text") or "", encoding="utf-8")
+        plan = _persist_task_plan(project_id, {
+            "tasks": result["tasks"], "dependencies": result["dependencies"], "approach": result.get("approach") or "",
+            "change_summary": "Planned in steps: think → interface → task briefs → structure check", "replace_existing": replace_existing,
+        }, [])
+    except HTTPException as exc:
+        logger.warning("[PLANNER] project_id=%s plan refused on save: %s", project_id, str(exc.detail)[:600])
+        return (f"任务计划保存时被拒绝：{str(exc.detail)[:400]}\n\n回复“重新规划”可以再试一次。" if zh else
+                f"The task plan was refused when saving: {str(exc.detail)[:400]}\n\nReply \"replan\" to try again.")
+    except Exception:
+        logger.exception("[PLANNER] saving the plan failed project_id=%s", project_id)
+        return None
+    if not (isinstance(plan, dict) and plan.get("success")):
+        return None
+    minutes = (time.monotonic() - started_at) / 60
+    logger.info("[PLANNER] project_id=%s saved %s tasks in %.1f min", project_id, len(result["tasks"]), minutes)
+    try:
+        started = await start_or_resume_project_workflow(project_id, {
+            "conversation_id": chat_id, "request_summary": request_text[:2000], "reassign_all": False})
+    except Exception:
+        logger.exception("[PLANNER] start failed project_id=%s", project_id)
+        started = None
+    names = "、".join(f"{task['task_key']} {task['name']}" for task in result["tasks"]) if zh else \
+        ", ".join(f"{task['task_key']} {task['name']}" for task in result["tasks"])
+    head = (f"已生成任务计划（{len(result['tasks'])} 个任务，用时 {minutes:.0f} 分钟）：{names}。\n\n" if zh else
+            f"Task plan created ({len(result['tasks'])} tasks, {minutes:.0f} min): {names}.\n\n")
+    if isinstance(started, dict) and started.get("success"):
+        return head + _execution_started_reply(project_id, "继续" if zh else "start")
+    return head + ("任务已保存，但执行没有自动开始，回复“开始执行”即可开始。" if zh else "The tasks are saved but execution did not start; reply \"start\" to begin.")
+
+
+def _persist_task_plan(pid: str, args: dict[str, Any], package_requests_this_turn: list[Any]) -> dict[str, Any]:
+    """Save a task plan (from the Main Agent's tool call or from the step planner) and apply
+    requirement coverage, planned assignments and library checks."""
+    # V2.21.1.1: tasks/dependencies may arrive as a JSON string.
+    from .project_api import _json_list_argument
+    args = {**args, "tasks": _json_list_argument(args.get("tasks"), "tasks"),
+            "dependencies": _json_list_argument(args.get("dependencies"), "dependencies")}
+    capability_report = _check_plan_capabilities(args.get("tasks") or [])
+    plan_result = create_project_task_plan(pid, args.get("tasks") or [], args.get("dependencies") or [], str(args.get("change_summary") or "Initial project task breakdown"), bool(args.get("replace_existing", False)),
+                                           approach=str(args.get("approach") or ""), require_spec=True)
+    if isinstance(plan_result, dict) and capability_report:
+        plan_result["capability_check"] = capability_report
+    if isinstance(plan_result, dict) and plan_result.get("success"):
+        try:
+            plan_result.update(requirements_service.apply_plan_requirements(pid, args.get("tasks") or [], plan_result))
+        except Exception:
+            logger.exception("Requirement coverage failed project_id=%s", pid)
+        assignments = _apply_planned_assignments(args.get("tasks") or [], plan_result)
+        if assignments:
+            plan_result["assignments"] = assignments
+        planned_files = [str(file) for task in (args.get("tasks") or []) if isinstance(task, dict)
+                         for file in (task.get("deliverables") or task_spec.deliverables_from_spec(task_spec.spec_from_task_payload(task)))]
+        needs = python_packages.missing_for_deliverables(planned_files)
+        if needs:
+            if python_packages.auto_install():
+                plan_result["libraries"] = {"note": "These libraries are not installed yet; the Specialist installs them with request_python_packages (auto-install is on).",
+                                            "needed": needs}
+            else:
+                request = python_packages.record_request(
+                    list(needs), "Deliverables: " + ", ".join(file for files in needs.values() for file in files), "Main Agent")
+                package_requests_this_turn.append(request)
+                plan_result["libraries"] = {
+                    "needed": needs,
+                    "note": ("These deliverables need libraries that are not installed. An install request is waiting for the user "
+                             "(Install button under your reply, or the Tool page). Tell the user in one sentence; the tasks wait "
+                             "for the library or fall back to .md/.xlsx if the user declines. Do not change the plan."),
+                }
+        plan_result["note"] = "Tasks and dependencies are saved. Do not call add_task_dependency or create_project_task for them; next call start_or_resume_project_execution once."
+    return plan_result
+
+
+def _bind_quick_project_inputs(project_id: str, draft: dict[str, Any]) -> list[str]:
+    """Copy each confirmed input file into the project's folder under the user's file name and
+    register it as a project input, so planning and every Specialist read that exact file."""
+    from .services.resource_registry import bind_resource_to_project, register_file
+    from .agent_config_paths import get_agent_workspace
+    bound: list[str] = []
+    workspace = get_agent_workspace().resolve()
+    folder = workspace / "workspaces" / project_id / "artifacts"
+    for item in draft.get("input_files") or []:
+        chosen = item.get("chosen") or {}
+        if item.get("status") != "found" or not chosen.get("path"):
+            continue
+        source = Path(chosen["path"])
+        if not source.is_file():
+            continue
+        try:
+            folder.mkdir(parents=True, exist_ok=True)
+            target = folder / Path(str(item["name"])).name
+            if not target.exists() or target.stat().st_size != source.stat().st_size:
+                shutil.copy2(source, target)
+            relative = target.resolve().relative_to(workspace).as_posix()
+            resource = register_file(target, relative)
+            bind_resource_to_project(project_id, str(resource["resource_id"]), purpose="input",
+                                     selection={"name": target.name, "source": chosen.get("location"), "sha256": chosen.get("sha256")})
+            bound.append(target.name)
+        except Exception:
+            logger.exception("Binding input %s to project %s failed", item.get("name"), project_id)
+    return bound
+
+
+def _chat_attachment_names(chat: dict[str, Any]) -> list[str]:
+    """File names the user attached in this Chat: inputs, never deliverables."""
+    names: list[str] = []
+    for message in chat.get("messages") or []:
+        for relative in message.get("context_files") or []:
+            name = str(relative).replace("\\", "/").rsplit("/", 1)[-1]
+            if name and name not in names:
+                names.append(name)
+    return names
 
 
 def _resolve_chat_context_files(chat: dict[str, Any], user_text: str, current_paths: list[str] | None = None) -> list[str]:
@@ -3472,7 +4601,13 @@ async def _send_message_impl(chat_id: str, payload: SendMessage, event_callback=
 
     chat.pop("last_context_report", None)
     user_message = {"role": "user", "content": text, "created_at": _now(), "context_files": list(payload.context_files)}
+    if payload.origin == "system":
+        user_message["origin"] = "system"
+        if payload.recovery_key:
+            user_message["recovery_key"] = payload.recovery_key
     chat["messages"].append(user_message)
+    # V2.22.5.2: tools can tell a turn the user started from a backend recovery turn.
+    _TURN_ORIGIN.set("system" if payload.origin == "system" else "user")
     effective_context_files = _resolve_chat_context_files(chat, text, payload.context_files)
     user_message["context_files"] = effective_context_files
     chat["updated_at"] = _now()
@@ -3528,8 +4663,25 @@ async def _send_message_impl(chat_id: str, payload: SendMessage, event_callback=
     quick_project_answer: str | None = None
     quick_created_project: dict[str, Any] | None = None
     quick_card: dict[str, Any] = {}  # draft to render as a confirmation card this turn
+    quick_revision_pending = False  # V2.22.2.0: a change to a pending draft goes to the Main Agent
+    quick_first_request = not isinstance(chat.get(quick_project.DRAFT_KEY), dict)
     if not chat.get("project_id") and quick_project.quick_project_enabled():
         quick_outcome = quick_project.handle_turn(chat, text)
+        quick_revision_pending = quick_outcome.kind == "revise"
+        if quick_revision_pending or (quick_outcome.kind == "none" and quick_project.is_quick_project_intent(text)):
+            # V2.22.2.1: one focused drafting call before the general Main Agent turn.
+            drafted = await _quick_project_draft_with_model(chat, text)
+            if drafted is not None:
+                _write_chats(chats)
+                quick_revision_pending = False
+                if drafted.get("action") == "reply":
+                    quick_project_answer = str(drafted["reply"]).strip()
+                    if isinstance(chat.get(quick_project.DRAFT_KEY), dict):
+                        quick_card["draft"] = chat[quick_project.DRAFT_KEY]
+                        quick_project_answer += "\n\n" + quick_project.render_draft(chat[quick_project.DRAFT_KEY])
+                else:
+                    quick_card["draft"] = drafted["draft"]
+                    quick_project_answer = drafted.get("prefix", "") + quick_project.render_draft(drafted["draft"])
         if quick_outcome.kind != "none":
             _write_chats(chats)
         if quick_outcome.kind == "reply":
@@ -3559,7 +4711,7 @@ async def _send_message_impl(chat_id: str, payload: SendMessage, event_callback=
                 except Exception:
                     logger.exception("Quick project P4 activation failed project_id=%s; start_project_execution will retry", created["id"])
                 quick_created_project = {"id": str(created["id"]), "name": str(created.get("name") or ""),
-                                         "lang": str(quick_draft.get("lang") or "zh")}
+                                         "lang": str(quick_draft.get("lang") or "zh"), "draft": dict(quick_draft)}
                 _record_execution_evidence(
                     chat_id=chat_id, action="project.quick_create", object_type="project",
                     object_id=quick_created_project["id"], status="succeeded",
@@ -3567,8 +4719,30 @@ async def _send_message_impl(chat_id: str, payload: SendMessage, event_callback=
                             "deliverables": quick_draft.get("deliverables") or []},
                 )
                 logger.info("[QUICK_PROJECT] created project_id=%s chat_id=%s", quick_created_project["id"], chat_id)
-                # Continue this turn as an explicit plan-and-start instruction for the new Project.
-                text = quick_project.planning_instruction(quick_draft)
+                saved_requirements = requirements_service.save_project_requirements(
+                    quick_created_project["id"], list(quick_draft.get("requirements") or []))
+                # V2.22.3.0: the input files found and confirmed on the card become the project's inputs,
+                # copied under the name the user used.
+                bound_inputs = _bind_quick_project_inputs(quick_created_project["id"], quick_draft)
+                if bound_inputs:
+                    logger.info("[QUICK_PROJECT] project_id=%s inputs bound: %s", quick_created_project["id"], bound_inputs)
+                playbook_reply = None
+                if (quick_draft.get("playbook") or {}).get("id"):
+                    playbook_reply = await _start_project_from_playbook(
+                        quick_created_project["id"], str(quick_draft["playbook"]["id"]), saved_requirements, chat_id, text,
+                        zh=quick_draft.get("lang") != "en",
+                    )
+                if playbook_reply:
+                    quick_project_answer = playbook_reply
+                else:
+                    # V2.22.4.0: the step planner writes the plan; the Main Agent turn is the fallback.
+                    planned_reply = await _plan_project_in_steps(
+                        quick_created_project["id"], chat_id, text, zh=quick_draft.get("lang") != "en")
+                    if planned_reply:
+                        quick_project_answer = planned_reply
+                    else:
+                        # Continue this turn as an explicit plan-and-start instruction for the new Project.
+                        text = quick_project.planning_instruction(quick_draft)
             except Exception as exc:
                 logger.exception("Quick project creation failed chat_id=%s", chat_id)
                 chat[quick_project.DRAFT_KEY] = {**quick_draft, "status": "awaiting_confirmation"}
@@ -3578,6 +4752,19 @@ async def _send_message_impl(chat_id: str, payload: SendMessage, event_callback=
                     if quick_draft.get("lang") == "en" else
                     f"项目创建失败（{type(exc).__name__}: {exc}）。需求草稿已保留，回复 **确认** 可以重试。"
                 )
+
+    if (quick_project_answer is None and chat.get("project_id") and _REPLAN_RE.search(text or "")
+            and not re.search(r"[?？]\s*$", text or "")):
+        # V2.22.4.0: "重新规划" / "plan the tasks" for the bound project goes to the step planner.
+        with connect() as plan_conn:
+            existing_tasks = int(plan_conn.execute("SELECT COUNT(*) FROM sys_tasks WHERE project_id=? AND status!='cancelled'",
+                                                   (chat["project_id"],)).fetchone()[0])
+        explicit = bool(re.search(r"重新|再|重做|replan|re-plan|again", text or "", re.IGNORECASE))
+        if existing_tasks == 0 or explicit:
+            planned_reply = await _plan_project_in_steps(chat["project_id"], chat_id, text, replace_existing=existing_tasks > 0,
+                                                         zh=language_settings.is_zh(text or ""))
+            if planned_reply:
+                quick_project_answer = planned_reply
 
     # Natural-language formal approval is mapped to the real lifecycle service
     # only when the user gives an explicit affirmative instruction. A discussion
@@ -3608,6 +4795,8 @@ async def _send_message_impl(chat_id: str, payload: SendMessage, event_callback=
         ))
     )
 
+    if quick_project_answer is None and chat.get("project_id") and _SAVE_PLAYBOOK_RE.match(text or ""):
+        quick_project_answer = _save_playbook_reply(str(chat["project_id"]), language_settings.is_zh(text))
     if quick_project_answer is not None:
         answer = quick_project_answer
     elif _is_project_team_formation_request(text):
@@ -3715,25 +4904,39 @@ async def _send_message_impl(chat_id: str, payload: SendMessage, event_callback=
                         result={"project_id": project_id, "discovery_id": active_discovery_for_approval["discovery_id"],
                                 "proposal_id": None, "execution_authorized": False},
                     )
-                    answer = (
-                        "正式 Project 已创建。后端已确认数据库记录并绑定当前 Chat。\n\n"
+                    answer = _t(
+                        "正式项目已创建，后端已确认数据库记录并把当前对话绑定到该项目。\n\n"
+                        f"**项目：** {project_result.get('name', '')}\n"
+                        f"**项目 ID：** {project_id}\n"
+                        "**提案：** 不需要，未使用提案 ID。\n"
+                        "**状态：** 已正式立项。\n"
+                        "**执行：** 尚未授权，任务、分配和执行都还没有开始。",
+                        "The formal Project has been created. The backend confirmed the database record and bound this chat to it.\n\n"
                         f"**Project:** {project_result.get('name', '')}\n"
                         f"**Project ID:** {project_id}\n"
                         "**Proposal:** Not required; no Proposal ID was used.\n"
                         "**Lifecycle:** Formal Project Approved.\n"
-                        "**Execution:** Not authorised. Tasks, assignments and execution have not started."
+                        "**Execution:** Not authorised. Tasks, assignments and execution have not started.",
+                        text,
                     )
                 except HTTPException as exc:
-                    answer = f"Project authorization could not be completed (HTTP {exc.status_code}): {exc.detail}. No successful creation is claimed."
+                    answer = _t(f"项目授权没有完成（HTTP {exc.status_code}）：{exc.detail}。项目没有创建。",
+                                f"Project authorization could not be completed (HTTP {exc.status_code}): {exc.detail}. No successful creation is claimed.", text)
                 except Exception as exc:
                     logger.exception("Proposal-optional Project initiation failed. chat_id=%s", chat_id)
-                    answer = f"Project creation failed due to a backend error ({type(exc).__name__}). No successful creation is claimed."
+                    answer = _t(f"后端出错，项目没有创建（{type(exc).__name__}）。",
+                                f"Project creation failed due to a backend error ({type(exc).__name__}). No successful creation is claimed.", text)
             else:
-                answer = (
-                    "当前没有待批准的 Proposal，也没有已保存的 Project 创建授权请求。\n\n"
-                    "**Proposal ID 不是创建正式 Project 的必要条件。** 但为了保留 Product Owner 授权，"
-                    "我不会把普通的“确认”自动解释为项目创建批准。请先让 Main Agent 完成项目方案，并明确询问："
-                    "是否授权创建正式 Project？该授权只创建 Project，不启动 Execution。"
+                answer = _t(
+                    "当前没有待批准的提案，也没有已保存的建项目请求。\n\n"
+                    "**创建正式项目不需要提案 ID。** 但为了确保是你本人同意，"
+                    "我不会把普通的“确认”当作建项目的批准。请先让 Main Agent 完成项目方案，并明确询问："
+                    "是否同意创建正式项目？同意后只会建项目，不会开始执行。",
+                    "There is no Proposal waiting for approval and no saved request to create a Project.\n\n"
+                    "**A Proposal ID is not required to create a formal Project.** To keep the decision yours, "
+                    "a plain \"confirm\" is not taken as approval to create a Project. Let the Main Agent finish the project plan "
+                    "and ask explicitly whether you approve creating the formal Project. Approval only creates the Project; it does not start execution.",
+                    text,
                 )
     else:
         answer = None
@@ -3832,6 +5035,17 @@ async def _send_message_impl(chat_id: str, payload: SendMessage, event_callback=
                         answer = f"Proposal status updated: {result['status']}."
                 except HTTPException as exc:
                     answer = f"Proposal decision could not be completed: {exc.detail}"
+            elif chat.get("project_id") and _is_stop_request(text):
+                # "停止" / "stop" in a project chat stops at once; it must not depend
+                # on the model picking the right tool while a Specialist is running.
+                stop_result = await stop_project_execution(str(chat["project_id"]), post_notice=False)
+                answer = (("⏹️ **" + _t("已停止执行", "Execution stopped", text) + "**\n\n" + stop_result["message"] + "\n\n"
+                           + _t("已完成的任务和交付物都保留；重启后端也不会自动继续。点「继续执行」会从未完成的任务接着做。",
+                                "Finished tasks and deliverables are kept, and a backend restart will not continue on its own. "
+                                "\"Continue execution\" picks up the unfinished tasks.", text))
+                          if stop_result["stopped"] else stop_result["message"])
+                direct_ui_actions = [{"type": "project.resume", "project_id": str(chat["project_id"]),
+                                      "label": _t("继续执行", "Continue execution", text)}]
             elif text.startswith("/search") or text.startswith("/搜索"):
                 command = "/search" if text.startswith("/search") else "/搜索"
                 query = text.removeprefix(command).strip()
@@ -3923,14 +5137,23 @@ async def _send_message_impl(chat_id: str, payload: SendMessage, event_callback=
                     and not (conversation_route.intent == "project_initiation" and not pending_project_authorization and not direct_project_creation)
                     and (
                         _needs_management_mutations(text)
+                        # In a Chat bound to a Project, the Main Agent decides whether to
+                        # change Tasks or resume; keyword detection missed "重新开始第一步".
+                        or bool(chat.get("project_id"))
                         or task_decomposition_mode
                         or direct_project_creation
                         or _is_project_orchestration_request(chat.get("project_id"), text)
                     )
                 )
-                database_mode = _needs_database_tools(text)
+                # A project-start turn plans Tasks; the database is read by the Task later.
+                # A recovery turn repairs Tasks; table names inside its error text
+                # must not trigger the database pre-check (a 14k-token detour).
+                database_mode = _needs_database_tools(text) and not quick_created_project and payload.origin != "system"
                 database_modify_mode = _needs_database_modify(text)
-                search_mode = _needs_search_tools(text)
+                # Web search is offered when the request asks for it or matches the
+                # tool's scene hints (weather, exchange rates, today...).
+                search_requested = _needs_search_tools(text) or tool_catalog.scene_match("web_search", text)
+                search_mode = search_requested and tool_catalog.is_ready("web_search")
                 workspace_file_mode = _needs_workspace_file_tools(text) or workspace_analysis_mode
                 workspace_output_mode = bool(re.search(
                     r"导出|输出文件|生成文件|下载|(?:export|save (?:as|to)|generate (?:a )?(?:file|report|document)).{0,40}(?:excel|xlsx|csv|spreadsheet|file|report)|(?:excel|xlsx|csv|spreadsheet).{0,40}(?:export|导出|生成|输出)",
@@ -3962,8 +5185,11 @@ async def _send_message_impl(chat_id: str, payload: SendMessage, event_callback=
                     context={"target_project_id": chat.get("project_id")},
                 )
                 configured_tool_catalog = ToolRegistry(TOOL_REGISTRY_FILE).list_tools()
-                custom_tool_query = bool(configured_tool_catalog) and bool(re.search(
+                custom_tool_query = bool(configured_tool_catalog) and (bool(re.search(
                     r"\b(search|look up|query|retrieve)\b|搜索|查询|查找|检索", text, flags=re.IGNORECASE
+                )) or any(
+                    item.get("enabled") and tool_catalog.scene_hint_matches(text, item.get("scene_hints") or [])
+                    for item in configured_tool_catalog
                 ))
                 if custom_tool_query and intent.mode == "direct_response":
                     intent = replace(intent, mode="tool_query", reason="request matches configured API Tool operation")
@@ -3990,7 +5216,8 @@ async def _send_message_impl(chat_id: str, payload: SendMessage, event_callback=
                     def _persist_quick_draft(draft: dict[str, Any]) -> None:
                         quick_card["draft"] = draft
                         _write_chats(chats)
-                    quick_project.register_propose_tool(tool_manager, chat, user_text=text, on_draft=_persist_quick_draft)
+                    quick_project.register_propose_tool(tool_manager, chat, user_text=text, on_draft=_persist_quick_draft,
+                                                        attachments=_chat_attachment_names(chat))
                 if discovery_mode:
                     if active_discovery and active_discovery.get("discovery_id"):
                         ensure_discovery_workflow(active_discovery["discovery_id"])
@@ -4082,7 +5309,10 @@ async def _send_message_impl(chat_id: str, payload: SendMessage, event_callback=
                 # Discovery and Project planning are not execution. Proposal is
                 # optional; keep substantive Specialist dispatch disabled until a
                 # formal Project exists and the relevant execution gates are met.
-                if intent.allow_agent_delegation and enabled_specialists and not proposal_mode and not discovery_mode:
+                # In a Project-bound Chat, Specialist work runs as Tasks in the background
+                # worker. A synchronous delegate call blocked one Chat turn for 70 minutes.
+                if (intent.allow_agent_delegation and enabled_specialists and not proposal_mode and not discovery_mode
+                        and not chat.get("project_id")):
                     project_tools.append(dispatch_schema)
                 if chat.get("project_id"):
                     project_tools.extend([
@@ -4157,25 +5387,26 @@ async def _send_message_impl(chat_id: str, payload: SendMessage, event_callback=
                     project_tools.extend(_management_tool_schemas(include_mutations=management_modify_mode))
                 # Main Agent receives the Search capability when the user explicitly asks for current/web information.
                 if search_mode:
-                    async def google_search_handler(args):
-                        query = str(args.get("query", "")).strip()
-                        if not query:
-                            raise ValueError("A search query is required.")
-                        return {"query": query, "results": await _search_web(query), "configured": bool(SERPAPI_API_KEY)}
-                    tool_manager.register(
-                        "google_search",
-                        "Search the public web through the configured Google Search provider. Use for current information, documentation and news. This capability is available to Main Agent; Specialist internet access is not automatic.",
-                        {"type": "object", "properties": {"query": {"type": "string", "description": "What to search for"}}, "required": ["query"], "additionalProperties": False},
-                        google_search_handler,
-                    )
+                    web_search_tool.register_web_search(tool_manager)
+                # "install pandas" and similar: the Main Agent may request approved libraries;
+                # the install itself waits for the owner's click unless auto-install is on.
+                package_requests_this_turn: list[dict[str, Any]] = []
+                if re.search(r"(安装|装一下|装上|装个|install).{0,30}(库|包|模块|package|library|module|python|"
+                             + "|".join(re.escape(entry["name"]) for entry in python_packages.approved().values()) + ")",
+                             text, re.IGNORECASE):
+                    python_packages.register_request_tool(tool_manager, requested_by="Main Agent",
+                                                          on_request=package_requests_this_turn.append)
 
                 # Owner-configured API tools are exposed only for Tool Query turns.
                 # They are never loaded as arbitrary Python code.
                 if intent.mode == "tool_query":
                     configured_registry = ToolRegistry(TOOL_REGISTRY_FILE)
-                    for configured_tool in configured_registry.list_tools():
-                        if not configured_tool.get("enabled"):
-                            continue
+                    # Optional tools are capped per turn (small models choose worse
+                    # from long lists); tools whose scene hints match come first.
+                    ready_tools = [item for item in configured_registry.list_tools() if ToolRegistry.status(item)[0] == "ready"]
+                    ready_tools.sort(key=lambda item: not tool_catalog.scene_hint_matches(text, item.get("scene_hints") or []))
+                    room = max(0, tool_catalog.OPTIONAL_TOOL_LIMIT - int("web_search" in tool_manager.names()))
+                    for configured_tool in ready_tools[:room]:
                         function_schema = {
                             "type": "function",
                             "function": {
@@ -4310,29 +5541,32 @@ async def _send_message_impl(chat_id: str, payload: SendMessage, event_callback=
                     elif tool_name == "get_project_orchestration_context":
                         def get_bound_orchestration_context(args, pid=chat.get("project_id")):
                             if not pid:
-                                return {"success": False, "error": "当前 Chat 未绑定正式 Project。"}
+                                return {"success": False, "error": "This Chat is not bound to a formal Project."}
                             return get_project_orchestration_context(pid)
                         handler = get_bound_orchestration_context
                     elif tool_name == "list_project_tasks":
                         def list_bound_project_tasks(args, pid=chat.get("project_id")):
                             if not pid:
-                                return {"success": False, "error": "当前 Chat 未绑定正式 Project。请从目标 Project 页面打开 Chat。"}
+                                return {"success": False, "error": "This Chat is not bound to a formal Project. Open the Chat from the target Project page."}
                             tasks = list_project_tasks(pid)
                             return {"success": True, "project_id": pid, "count": len(tasks), "tasks": tasks}
                         handler = list_bound_project_tasks
+                    elif tool_name in {"find_project_results", "read_project_deliverable"}:
+                        def read_bound_results(args, pid=chat.get("project_id"), n=tool_name):
+                            if not pid:
+                                return {"success": False, "error": "This Chat is not bound to a formal Project."}
+                            return _execute_management_tool(n, {**dict(args), "project_id": pid})
+                        handler = read_bound_results
                     elif tool_name == "create_project_task_plan":
                         def create_bound_project_task_plan(args, pid=chat.get("project_id")):
                             if not pid:
-                                return {"success": False, "error": "当前 Chat 尚未绑定正式 Project。请先在 Chat 顶部选择目标 Project；不会使用 P4 等占位符作为项目 ID。"}
-                            plan_result = create_project_task_plan(pid, args.get("tasks") or [], args.get("dependencies") or [], str(args.get("change_summary") or "Initial project task breakdown"), bool(args.get("replace_existing", False)))
-                            if isinstance(plan_result, dict) and plan_result.get("success"):
-                                plan_result["note"] = "Tasks and dependencies are saved. Do not call add_task_dependency or create_project_task for them; next call start_or_resume_project_execution once."
-                            return plan_result
+                                return {"success": False, "error": "This Chat is not bound to a formal Project yet. Select the target Project at the top of the Chat first; placeholders such as P4 are never used as a project ID."}
+                            return _persist_task_plan(pid, args, package_requests_this_turn)
                         handler = create_bound_project_task_plan
                     elif tool_name == "create_project_task":
                         def create_bound_single_task(args, pid=chat.get("project_id")):
                             if not pid:
-                                return {"success": False, "error": "当前 Chat 尚未绑定正式 Project。请先在 Chat 顶部选择目标 Project。"}
+                                return {"success": False, "error": "This Chat is not bound to a formal Project yet. Select the target Project at the top of the Chat first."}
                             task_payload = dict(args)
                             task_payload["project_id"] = pid
                             return {"success": True, "task": create_task(TaskCreate.model_validate(task_payload)), "message": "Task added to the current Project. Existing tasks were preserved."}
@@ -4340,13 +5574,19 @@ async def _send_message_impl(chat_id: str, payload: SendMessage, event_callback=
                     elif tool_name == "start_or_resume_project_execution":
                         async def start_bound_project_workflow(args, pid=chat.get("project_id"), cid=chat_id, request_text=text):
                             if not pid:
-                                return {"success": False, "error": "当前 Chat 未绑定正式 Project。请先选择目标 Project。"}
+                                return {"success": False, "error": "This Chat is not bound to a formal Project. Select the target Project first."}
                             return await start_or_resume_project_workflow(pid, {
                                 "conversation_id": cid,
                                 "request_summary": request_text[:2000],
                                 "reassign_all": bool(args.get("reassign_all", False)),
                             })
                         handler = start_bound_project_workflow
+                    elif tool_name == "stop_project_execution":
+                        async def stop_bound_project(args, pid=chat.get("project_id")):
+                            if not pid:
+                                return {"success": False, "error": "This Chat is not bound to a formal Project."}
+                            return await stop_project_execution(pid)
+                        handler = stop_bound_project
                     elif tool_name in {"list_projects", "list_project_proposals", "list_available_agents", "list_project_tasks", "create_project", "assign_task_agent", "update_project_task", "add_task_dependency"}:
                         handler = lambda args, n=tool_name: _execute_management_tool(n, args)
                     else:
@@ -4459,37 +5699,26 @@ async def _send_message_impl(chat_id: str, payload: SendMessage, event_callback=
                 ) + ("" if task_decomposition_request else business_context_prompt + discovery_decision_prompt)
                 if not planning_profile:
                     base_system_prompt += (
-                        "\n\nDEFAULT MAIN AGENT EXECUTION CAPABILITIES: "
-                        "You have search_chat_history and get_chat_history tools. Read-only sqlite_query is available only when the current request is a database query. "
-                        "Use search_chat_history to find earlier discussions only within the current Project (or Global Chats when this is a Global Chat), then get_chat_history "
-                        "when an exact transcript is needed. Use sqlite_query only for explicit read-only database requests, never as a substitute for reading workspace files. "
-                        "sqlite_modify is exposed only when the current user request explicitly asks for a database change. "
-                        "You may delegate temporary work to an enabled Specialist without creating Project records. "
-                        "If a task is project-scoped, use project dispatch only for an existing task and after governance authorisation."
+                        "\n\n" + prompt_store.get("process.main_capabilities")
                     )
                 cross_chat_context_prompt = (_retrieve_cross_chat_context(text, chat_id, chat.get("project_id"))
                                              if (not task_decomposition_request and not project_orchestration_request and _should_retrieve_cross_chat_context(text, chat.get("project_id"))) else "")
                 if cross_chat_context_prompt:
                     base_system_prompt += "\n\n[RETRIEVED CONTEXT - SCOPED CROSS-CHAT MATERIAL]\n" + cross_chat_context_prompt
                 runtime_evidence_contract = (
-                    "\n\nRUNTIME EVIDENCE CONTRACT — HARD RESPONSE CONSTRAINTS\n"
-                    "You may describe only UI controls, buttons, menus, pages, routes, URLs, files, identifiers, "
-                    "records, dates, and actions that are explicitly present in current-turn runtime context or "
-                    "returned by a tool/service in this turn. Never invent a button, link, endpoint, file path, "
-                    "Project ID, Proposal ID, status, deadline, notification, or completion event. "
-                    "A suggested command is not an executed action. A draft in chat is not a saved record. "
-                    "A tool call is not successful until its result explicitly confirms success. "
-                    "If the UI has no control for an action, say that no such control is available; do not invent "
-                    "a workaround file or pretend to click it. If no backend action exists, state that limitation "
-                    "and do not simulate the action. Use dates only when supplied by the user or runtime; otherwise "
-                    "use relative durations or mark dates as undecided. These constraints apply even in direct-response mode. "
-                    "OUTPUT/EXECUTION PROTOCOL: Do not narrate internal planning or announce an intended tool call. "
-                    "When an operation is required, emit the actual structured Tool Call; the backend executes it. "
-                    "After tool results arrive, continue processing until you can provide a complete user-facing response. "
-                    "Only final conclusions, necessary clarification questions, explicit approval requests, and verified status updates belong in user-facing Content."
+                    "\n\n" + prompt_store.get("process.main_evidence")
                 )
                 if planning_profile:
-                    runtime_evidence_contract = PLANNING_TRUTH_RULES
+                    runtime_evidence_contract = "\n\n" + prompt_store.get("process.planning_truth")
+                if search_requested and not search_mode:
+                    # Asked for live information but the search tool is not set up:
+                    # say so instead of claiming there is no way to search.
+                    _, search_problems = tool_catalog.group_status("web_search")
+                    runtime_evidence_contract += (
+                        "\n\nWEB SEARCH UNAVAILABLE THIS TURN: " + " ".join(search_problems)
+                        + " Tell the user that web search is not set up yet and that it is configured on the Tool page "
+                        "(Tools → Built-in tools → Web search). Do not claim to have searched and do not guess current facts."
+                    )
                 if workspace_analysis_mode:
                     runtime_evidence_contract += (
                         "\n\nWORKSPACE DATA ANALYSIS PROTOCOL: This is a workspace-scoped data analysis task, not a database query and not a formal Project initiation. "
@@ -4508,27 +5737,23 @@ async def _send_message_impl(chat_id: str, payload: SendMessage, event_callback=
                             "If discovery.found is false, ask the user to place/select a CSV in the searched workspace scope.\n"
                         )
                 if project_orchestration_request and re.search(r"(重新制定|重新规划|重新分配|重新安排|replan|reassign)", text, re.IGNORECASE):
-                    base_system_prompt += REPLAN_RULES
+                    base_system_prompt += "\n\n" + prompt_store.get("process.replan_rules")
                 project_capabilities = (
-                    f"\nMAIN AGENT ROUTING MODE: {intent.mode}. Routing reason: {intent.reason}. "
-                    "Use only the tools supplied in this turn. A Tool is not an Agent. The delegate_to_specialist tool is available for bounded ad-hoc work when a Specialist is better suited or you lack a required capability. Prefer direct execution when your own tools are sufficient. Temporary delegation does not create a Project, Proposal, Milestone or formal Project Task and does not require Project execution authorisation. Only a dispatch explicitly marked task_scope=project for an existing Project Task requires Project execution authorisation and an Active Project Prompt. Never convert an ordinary query into a Project workflow. "
-                    f"\nConnected project directory: {project_settings['project_root']}. "
-                    f"Read access: {'enabled' if project_settings['read_enabled'] else 'disabled'}; "
-                    f"Write access: {'enabled' if project_settings['write_enabled'] else 'disabled'}. "
-                    "When a user selects a specific Proposal/Project from a query result, resolve the exact database ID and call bind_business_context before proceeding; do not rely on chat-history text alone. When the user explicitly says to start or continue the bound formal Project, call start_or_resume_project_execution; do not merely emit a JSON tool-call example. This tool persists/resumes a Workflow Run, assigns Specialists, and queues a background serial execution worker; use its returned queued/running state as evidence. Do not repeat the same start call to wait for a Specialist. The backend worker advances dependency-ready tasks and internally reviews routine results. Report queued/running status accurately; genuine external resource/capability/permission blockers are escalated, not routine planning or assignment steps. Use only tools supplied in this turn. For one-off exports or generated text files without a formal Project, call create_task_workspace first, then write_workspace_output; this creates and registers a real downloadable Artifact. For formal Project work, the workspace tool binds to the current Project. Do not claim a file exists until write_workspace_output returns success. Read relevant files before editing. Report success only when a tool confirms it. "
-                    "For multi-step operations on an existing Project, first use get_project_orchestration_context and the task/assignment read tools to inspect persisted state; do not replay the full Chat transcript as a substitute for current Project state. The current User message defines the requested operation; use only relevant prior messages when needed to resolve a reference or constraint. "
-                    "For task decomposition of an existing formal Project, do NOT create a Proposal. Derive project identity only from the trusted current Chat project binding; never use placeholders such as P4 and ignore any model-supplied project_id. When the user explicitly says start/continue execution and the Project has no Tasks, inspect the Project objective, scope and existing records, then immediately create a complete initial Task Plan with create_project_task_plan; do not ask whether to create it or seek routine plan approval. Include task_key/name, descriptions, deliverables, completion criteria, priority, effort and dependencies. Use registered Specialist capabilities/tools only; omit speculative capability/tool requirements. For demo/sample-data tasks, create synthetic-data tasks instead of treating not_assessed data readiness as a blocker. After the plan tool succeeds, call start_or_resume_project_execution to auto-assign and dispatch. If tasks already exist, do not duplicate them; resume execution. For one incremental task, use create_project_task. Initial Task Plan, assignment and routine Team Plan approval are covered by the user's explicit execution-start instruction. Material scope changes and genuine missing external resources/permissions remain escalation conditions. Match task content language to the user's request. "
-                    "Keep Proposal, formal Project and Temporary Workspace as separate business objects. When the Product Owner explicitly asks to directly create a Project or write a test Project into the Project table, call create_project; do not call prepare_project_proposal or create_task_workspace. A direct Project creation writes sys_projects and its lifecycle record, but does not create tasks or authorise execution. Use prepare_project_proposal only when the user asks for a Proposal or project proposal planning. Create a Temporary Workspace only when the user requests a temporary workspace or downloadable output. "
-                    "Do not run terminal commands or assume unavailable tools. If standard tool_calls are unavailable, request a tool using a single-line JSON object with the exact tool name and complete arguments object. "
-                    "CRITICAL MUTATION EVIDENCE RULE: Never claim a Proposal, Project, Task, Assignment, approval, or execution was created/completed unless the corresponding backend tool/service actually returned success in this turn or a verified persisted record is present in supplied evidence. A SQL statement shown in prose is not execution. An example/placeholder ID is never a real ID. If no actual tool result exists, state clearly that no record was created and identify the missing action."
+                    ("\n" + prompt_store.get(
+                    "process.main_routing", mode=intent.mode, reason=intent.reason,
+                    project_root=project_settings['project_root'],
+                    read_access='enabled' if project_settings['read_enabled'] else 'disabled',
+                    write_access='enabled' if project_settings['write_enabled'] else 'disabled'))
                 ) if project_mode or discovery_mode or prompt_update_requested or proposal_mode or management_mode or database_mode or intent.allow_agent_delegation or workspace_output_mode or workspace_analysis_mode else (
                     f"\nMAIN AGENT ROUTING MODE: {intent.mode}. Routing reason: {intent.reason}. "
                     "Answer directly. Do not invent tool execution or Agent dispatch."
                 )
                 if planning_profile:
-                    project_capabilities = PLANNING_RULES
+                    project_capabilities = "\n\n" + prompt_store.get("process.planning_rules")
                 if quick_start_mode:
-                    project_capabilities += quick_project.PROMPT_RULE
+                    project_capabilities += "\n" + prompt_store.get("process.project_proposal")
+                    if isinstance(chat.get(quick_project.DRAFT_KEY), dict):
+                        project_capabilities += quick_project.revision_rule(chat[quick_project.DRAFT_KEY])
                 if chat.get("project_id") and not planning_profile and re.search(r"(拆分|分解|task\s*plan|任务计划|任务拆分|任务分解|确认.{0,20}(创建|写入).{0,20}(task|任务)|计划.{0,20}(创建|写入))", text, re.IGNORECASE):
                     project_capabilities += ("\nPROJECT TASK DECOMPOSITION: Existing Project task planning is not Proposal planning. Read current Project Tasks first. If the user has explicitly requested execution and no Tasks exist, create a complete actionable initial Task Plan immediately, without asking for approval; the recorded execution-start authorization covers routine initial planning. Include dependencies, deliverables and measurable completion criteria. Use registered Specialist capabilities/tools only; do not invent requirements. Synthetic/demo data is a valid planned source when the objective calls for sample data and no external source is required. After saving the plan, continue the execution workflow and do not stop to ask the user to approve task planning, team formation or assignment. Execution start returns a queued background dispatch; do not repeat the same tool call to wait for Specialist inference. Do not create placeholder tasks.")
                 if chat.get("project_id") and not planning_profile:
@@ -4556,6 +5781,14 @@ async def _send_message_impl(chat_id: str, payload: SendMessage, event_callback=
                         "\n\nCURRENT DATABASE TOOL EVIDENCE:\n"
                         + json.dumps(database_evidence, ensure_ascii=False, indent=2, default=str)
                     )
+                    if not database_preflight_ok:
+                        project_capabilities += (
+                            "\nDATABASE PRE-CHECK FAILED: the backend's automatic database check returned the error shown above. "
+                            "This is not necessarily the user's problem. If the user's request needs database facts, call "
+                            "list_database_tables / get_table_schema / sqlite_query yourself (correct the SQL if the error was a "
+                            "SQL error). If the request does not need the database (for example planning or starting a Project), "
+                            "ignore the failed check and continue the task. Mention the failure only if it affects the answer."
+                        )
                     if any(item.get("tool") == "sqlite_query" for item in database_evidence):
                         project_capabilities += (
                             "\nEXPLICIT SQL RESULT REQUIREMENT: The user supplied a concrete SQL statement and the backend executed it. "
@@ -4588,6 +5821,10 @@ async def _send_message_impl(chat_id: str, payload: SendMessage, event_callback=
                         "The backend Workflow Controller is authoritative for stage progression and recovery. Persist structured outputs before treating analysis as complete. "
                         "Current Discovery reference: " + json.dumps({"discovery_id": (discovery_record or {}).get("discovery_id"), "status": (discovery_record or {}).get("status")}, ensure_ascii=False)
                     )
+                if chat.get("project_id"):
+                    # V2.22.6.0: the Project's result files and how to answer questions about them.
+                    from .services import project_results as _project_results
+                    project_capabilities += _project_results.prompt_block(str(chat["project_id"]))
                 if chat.get("project_id"):
                     # Give the model the real execution state every turn so it does
                     # not claim a Specialist/QA is "working" when nothing is running.
@@ -4666,7 +5903,7 @@ async def _send_message_impl(chat_id: str, payload: SendMessage, event_callback=
                             "\n\nCONTEXT SAFETY NOTICE: Earlier unsummarised messages were not included in this model call "
                             "because automatic compaction was unavailable. They remain stored in the conversation database. "
                             "Do not claim to have reviewed omitted history; ask the user to retrieve it if needed."
-                        )
+                        ) + _earlier_user_requirements(model_history[:-4])
                         try:
                             model_messages, context_report = assemble_llm_messages(
                                 fallback_prompt, recent_history, prompt_content,
@@ -4772,7 +6009,24 @@ async def _send_message_impl(chat_id: str, payload: SendMessage, event_callback=
                             max_tool_invocations = 24
                         max_tool_invocations = max(12, min(max_tool_invocations, 64))
                         main_agent_iterations = 0
+                        execution_started_this_turn = False
+                        request_body: dict[str, Any] | None = None
+                        refused_streak = 0
                         for main_agent_iteration in range(max_main_agent_iterations):
+                            if refused_streak >= 2:
+                                # The model keeps repeating calls the guards refuse: each costs a full inference
+                                # (two minutes here). Answer from the evidence so far instead.
+                                answer = await _final_answer_without_tools(client, request_body, model_messages, text) or _t(
+                                    "这一轮没能找到答案：查询工具连续被拦下。请换个说法，或告诉我去哪里找。",
+                                    "I could not find the answer this turn: the lookups kept being refused. Rephrase, or tell me where to look.",
+                                    text)
+                                break
+                            if execution_started_this_turn:
+                                # Execution is queued in the background. Another Main Agent
+                                # inference here only delays the reply and competes with the
+                                # Specialist for the same local model, so reply from facts.
+                                answer = _execution_started_reply(chat.get("project_id"), text)
+                                break
                             main_agent_iterations = main_agent_iteration + 1
                             available_tool_schemas = tool_manager.schemas()
                             if planning_profile:
@@ -4800,11 +6054,20 @@ async def _send_message_impl(chat_id: str, payload: SendMessage, event_callback=
                                 has_tool_evidence=has_tool_evidence,
                                 available_tool_count=len(available_tool_schemas),
                             )
+                            generation_step = None
+                            if not think_override and think_policy != "off":
+                                if getattr(payload, "origin", None) == "system":
+                                    generation_step = "main_recovery"
+                                elif planning_profile and not plan_was_saved(model_messages):
+                                    generation_step = "main_planning"
+                                if generation_step:
+                                    think_enabled = step_thinking(generation_step)
                             request_body = {
                                 "model": selected_model,
                                 "messages": _serialize_tool_calls_for_openai(model_messages),
                                 "stream": True,
                                 "think": think_enabled,
+                                "options": generation_options(selected_model, think=think_enabled),
                             }
                             # Derive num_predict from the same per-model Runtime
                             # Profile shown in Settings. Output Token Reserve is the
@@ -4921,10 +6184,14 @@ async def _send_message_impl(chat_id: str, payload: SendMessage, event_callback=
                                                "execution_id": payload.request_id},
                                     )
                                     continue
-                                answer = (
-                                    "本轮模型输出达到生成上限，未能形成完整答复或有效工具调用。"
-                                    "为避免把未完成的内部处理内容当作结果展示，本轮未将其保存为正式答复，"
-                                    "也未将未执行的操作标记为完成。请重试，或缩小本次任务范围。"
+                                answer = _t(
+                                    "本轮模型输出达到生成上限，没有形成完整答复或有效的工具调用。"
+                                    "为避免把没写完的内部内容当作结果展示，本轮没有保存为正式答复，"
+                                    "也没有把未执行的操作标记为完成。请重试，或缩小这次的任务范围。",
+                                    "The model reached its output limit this turn without a complete answer or a valid tool call. "
+                                    "The unfinished output was not saved as an answer, and no operation was marked as done. "
+                                    "Please try again, or narrow the request.",
+                                    text,
                                 )
                                 logger.error(
                                     "[MODEL_RECOVERY] incomplete_response_aborted finish_reason=%s",
@@ -4936,7 +6203,7 @@ async def _send_message_impl(chat_id: str, payload: SendMessage, event_callback=
                             text_call = None
                             if not calls:
                                 content = assistant_result.get("content") or ""
-                                text_call = _parse_text_tool_call(content, set(tool_manager.names()))
+                                text_call = _parse_text_tool_call(content, set(tool_manager.names()), tool_manager.schemas())
                                 if not text_call and proposal_mode:
                                     proposal_payload = _parse_proposal_payload(content)
                                     if proposal_payload is not None:
@@ -5024,6 +6291,11 @@ async def _send_message_impl(chat_id: str, payload: SendMessage, event_callback=
                                 if name in {"start_or_resume_project_execution", "list_project_tasks"}:
                                     duplicate_tool_call = False
                                 tool_invocation_count += 1
+                                # V2.22.6.0: count calls the guards refuse; two in a row end the loop with an answer.
+                                if tool_failure_counts.get(name, 0) >= 2 or duplicate_tool_call or tool_invocation_count > max_tool_invocations:
+                                    refused_streak += 1
+                                else:
+                                    refused_streak = 0
                                 try:
                                     if tool_failure_counts.get(name, 0) >= 2:
                                         result = json.dumps({
@@ -5242,6 +6514,11 @@ async def _send_message_impl(chat_id: str, payload: SendMessage, event_callback=
                                         model_tool_message.get("content", "")
                                     )
                                     model_messages.append(model_tool_message)
+                                if name == "start_or_resume_project_execution" and chat.get("project_id"):
+                                    try:
+                                        execution_started_this_turn = bool(json.loads(result).get("success"))
+                                    except (TypeError, ValueError, AttributeError):
+                                        pass
                             # Continue the tool loop after Proposal creation so Main Agent can
                             # save the Initiation Package in the same Chat turn when ready.
                         else:
@@ -5258,11 +6535,16 @@ async def _send_message_impl(chat_id: str, payload: SendMessage, event_callback=
                                      "iteration_budget": max_main_agent_iterations,
                                      "tool_invocation_budget": max_tool_invocations},
                                 )
-                                answer = (
-                                    f"本轮 Main Agent 推理达到安全轮数上限（{main_agent_iterations}/{max_main_agent_iterations}），但 Discovery 已保存。"
-                                    f"\\n\\n**Discovery ID:** {active_now['discovery_id']}"
-                                    f"\\n**当前阶段：** {active_now.get('status', 'open')}"
-                                    "\\n\\n尚未创建 Proposal 或正式 Project。可以继续当前 Discovery；无需重复提供已经记录的信息。"
+                                answer = _t(
+                                    f"本轮 Main Agent 达到安全轮数上限（{main_agent_iterations}/{max_main_agent_iterations}），需求梳理（Discovery）已保存。"
+                                    f"\n\n**Discovery ID：** {active_now['discovery_id']}"
+                                    f"\n**当前阶段：** {active_now.get('status', 'open')}"
+                                    "\n\n还没有创建提案或正式项目。可以接着梳理，已经记录的信息不用重复。",
+                                    f"The Main Agent reached its safety limit of rounds this turn ({main_agent_iterations}/{max_main_agent_iterations}); the Discovery is saved."
+                                    f"\n\n**Discovery ID:** {active_now['discovery_id']}"
+                                    f"\n**Current stage:** {active_now.get('status', 'open')}"
+                                    "\n\nNo Proposal or formal Project has been created yet. You can continue the Discovery; information already recorded does not need repeating.",
+                                    text,
                                 )
                             else:
                                 save_workflow_checkpoint(
@@ -5274,12 +6556,20 @@ async def _send_message_impl(chat_id: str, payload: SendMessage, event_callback=
                                      "iteration_budget": max_main_agent_iterations,
                                      "tool_invocation_budget": max_tool_invocations},
                                 )
-                                last_action = f"\\n\\n最近完成的操作：{tool_activity[-1]}" if tool_activity else ""
-                                answer = (
-                                    "本轮处理达到工具调用上限。已保留当前对话和已完成的操作，"
-                                    "不会要求你重新输入已经提供的信息。"
-                                    + last_action
-                                    + "\\n请继续说明下一步需要处理的内容。"
+                                # V2.22.6.0: before giving up, answer once from what the tools returned (no tools
+                                # offered), the way agent frameworks end at max_turns with a final reply. A question
+                                # whose answer was not found gets "not found / not computed" instead of nothing.
+                                final_answer = await _final_answer_without_tools(client, request_body, model_messages, text)
+                                if final_answer:
+                                    answer = final_answer
+                                last_action = (_t(f"\n\n最近完成的操作：{tool_activity[-1]}", f"\n\nLast completed operation: {tool_activity[-1]}", text)
+                                               if tool_activity and "failed: ." not in str(tool_activity[-1]) else "")
+                                answer = answer if final_answer else _t(
+                                    "本轮处理达到工具调用上限。当前对话和已完成的操作都已保留，"
+                                    "不需要重新输入已经提供的信息。" + last_action + "\n请继续说明下一步要做什么。",
+                                    "This turn reached the tool-call limit. The conversation and the completed operations are kept, "
+                                    "so nothing you already provided needs repeating." + last_action + "\nPlease say what to do next.",
+                                    text,
                                 )
                 except httpx.HTTPStatusError as exc:
                     upstream_response = exc.response
@@ -5341,27 +6631,50 @@ async def _send_message_impl(chat_id: str, payload: SendMessage, event_callback=
                         ),
                     ) from exc
 
-                if database_mode and not database_preflight_ok:
+                if database_mode and not database_preflight_ok and not str(answer or "").strip():
+                    # The Main Agent saw the failure and could react; only fill in when it produced nothing.
                     failure = (
                         database_evidence[0].get("error", "Unknown database inspection error.")
                         if database_evidence else "No database evidence was returned."
                     )
                     answer = (
-                        "## Database Inspection Failed\\n\\n"
-                        f"{failure}\\n\\n"
+                        "## Database Inspection Failed\n\n"
+                        f"{failure}\n\n"
                         "No database schema facts have been verified. "
                         "Please check the database connection and backend log."
                     )
+
+                if chat.get("project_id") and answer and locals().get("model_messages"):
+                    answer = await _ground_project_answer(
+                        locals().get("request_body"), locals()["model_messages"], answer, text,
+                        full_tool_results=[str(item.get("content") or "") for item in chat.get("messages", [])[-60:]
+                                           if item.get("role") == "tool"])
 
                 completed_writes = [item for item in tool_activity if "Project file written:" in item]
                 if completed_writes and any(phrase in answer for phrase in ("need more tools", "reached the 6-call limit", "no text was returned")):
                     changed_paths = [item.split(" — ", 1)[0].split(": ", 1)[-1] for item in completed_writes]
                     answer = "Changes completed: " + ", ".join(dict.fromkeys(changed_paths)) + ". Original files were backed up automatically."
 
+    if (not quick_card.get("draft") and quick_project_answer is None and not quick_created_project
+            and not chat.get("project_id") and quick_project.quick_project_enabled()):
+        # V2.22.2.0: the model is asked first. When it answers without a draft, a change to a
+        # pending card falls back to the old line edit (marked on the card), and a clear first
+        # request falls back to the keyword draft, so the flow never dead-ends.
+        fallback = (quick_project.fallback_revision(chat, text) if quick_revision_pending
+                    else quick_project.fallback_draft_for_chat(chat, text) if quick_first_request else None)
+        if fallback:
+            chat[quick_project.DRAFT_KEY] = fallback
+            quick_card["draft"] = fallback
+            _write_chats(chats)
+            logger.info("[QUICK_PROJECT] model gave no draft; %s fallback used chat_id=%s",
+                        "revision" if quick_revision_pending else "first-request", chat_id)
     if quick_card.get("draft") and quick_project_answer is None:
         # The card text comes from the backend, not from model prose.
         answer = quick_project.render_draft(quick_card["draft"])
     if quick_created_project:
+        fallback_reply = await _ensure_quick_project_started(quick_created_project, chat_id, text)
+        if fallback_reply:
+            answer = fallback_reply
         created_notice = (
             f"Created project **{quick_created_project['name']}** (ID: {quick_created_project['id']}); "
             "this chat is now bound to it.\n\n"
@@ -5397,6 +6710,9 @@ async def _send_message_impl(chat_id: str, payload: SendMessage, event_callback=
     except Exception:
         logger.exception("Could not persist pending Project authorization request for chat_id=%s", chat_id)
 
+    unbacked_action_claim = _unbacked_execution_claim(chat, payload, answer, tool_activity, text)
+    if unbacked_action_claim:
+        answer = (answer or "").rstrip() + "\n\n" + unbacked_action_claim
     assistant_message = {"role": "assistant", "content": answer, "created_at": _now()}
     saved_proposal_match = re.search(r"Proposal ID\s*[:：]\s*\*{0,2}\s*`?([0-9a-fA-F-]{36})", answer or "", re.IGNORECASE)
     saved_proposal_id = saved_proposal_match.group(1) if saved_proposal_match else None
@@ -5414,17 +6730,17 @@ async def _send_message_impl(chat_id: str, payload: SendMessage, event_callback=
                     package_status = package_confirmation.get("status")
                     if package_status == "draft":
                         assistant_message["ui_actions"] = [{
-                            "type": "initiation.validate", "label": "验证立项方案完整性",
+                            "type": "initiation.validate", "label": _t("验证立项方案完整性", "Validate the initiation package"),
                             "proposal_id": saved_proposal_id, "snapshot_hash": package_confirmation["snapshot_hash"]
                         }]
                     elif package_status == "ready_for_approval":
                         assistant_message["ui_actions"] = [{
-                            "type": "initiation.submit", "label": "提交完整立项方案，进入一次性审批",
+                            "type": "initiation.submit", "label": _t("提交完整立项方案，进入一次性审批", "Submit the complete package for approval"),
                             "proposal_id": saved_proposal_id, "snapshot_hash": package_confirmation["snapshot_hash"]
                         }]
                     elif package_status == "pending_approval":
                         assistant_message["ui_actions"] = [{
-                            "type": "initiation.approve", "label": "确认完整方案并正式立项",
+                            "type": "initiation.approve", "label": _t("确认完整方案并正式立项", "Approve the package and create the Project"),
                             "proposal_id": saved_proposal_id, "snapshot_hash": package_confirmation["snapshot_hash"]
                         }]
                 else:
@@ -5434,6 +6750,19 @@ async def _send_message_impl(chat_id: str, payload: SendMessage, event_callback=
             logger.warning("Saved Proposal action card omitted because Proposal lookup failed: %s", saved_proposal_id)
     if quick_card.get("draft") and (chat.get(quick_project.DRAFT_KEY) or {}).get("status") == "awaiting_confirmation":
         assistant_message["ui_actions"] = quick_project.card_actions(quick_card["draft"])
+    for package_request in locals().get("package_requests_this_turn") or []:
+        assistant_message.setdefault("ui_actions", []).append({
+            "type": "python.install_packages", "packages": package_request["packages"],
+            "label": _t(f"安装 {'、'.join(package_request['packages'])}", f"Install {', '.join(package_request['packages'])}", text)})
+    if locals().get("direct_ui_actions"):
+        assistant_message["ui_actions"] = locals()["direct_ui_actions"]
+    if locals().get("execution_started_this_turn") and chat.get("project_id") and not assistant_message.get("ui_actions"):
+        # Stop and Continue come as a pair: a project that just started offers Stop.
+        assistant_message["ui_actions"] = [{"type": "project.stop", "project_id": str(chat["project_id"]),
+                                            "label": _t("停止执行", "Stop execution", text)}]
+    if unbacked_action_claim and not assistant_message.get("ui_actions"):
+        assistant_message["ui_actions"] = [{"type": "project.resume", "project_id": str(chat["project_id"]),
+                                            "label": _t("继续执行", "Continue execution", text)}]
     if not (text.startswith("/search") or text.startswith("/搜索")) and tool_activity:
         assistant_message["actions"] = tool_activity
     if created_artifacts:
@@ -5483,7 +6812,12 @@ async def _send_message_impl(chat_id: str, payload: SendMessage, event_callback=
     _write_chats(chats)
     _, persisted_chat = _get_chat(chat_id)
     if selected_model:
-        await _unload_ollama_model_runtime(selected_model, reason="main_chat_turn_completed")
+        if has_active_execution_workers():
+            # A background Specialist/QA may be using this same model right now;
+            # unloading it would abort or stall that inference.
+            logger.info("[MODEL_RUNTIME] model=%s phase=unload_skipped reason=project_worker_active", selected_model)
+        else:
+            await _unload_ollama_model_runtime(selected_model, reason="main_chat_turn_completed")
     return {"chat": persisted_chat, "answer": answer, "context_report": context_report}
 
 
@@ -5633,11 +6967,14 @@ async def execute_chat_action(chat_id: str, payload: ChatActionRequest) -> dict[
                 raise HTTPException(status_code=409, detail=str(exc)) from exc
             refreshed = get_proposal(proposal_id)
             confirmation = _initiation_package_confirmation_payload(refreshed)
-            user_text = "Validated the Project Initiation Package draft against backend governance checks."
-            answer = ("## 立项方案后端验证通过\n\n"
-                      f"**Package Version:** V{validated.get('version')}\n\n"
-                      "该版本现在可以提交一次性审批，但尚未提交，也尚未正式立项。")
-            next_actions = [{"type": "initiation.submit", "label": "提交完整立项方案，进入一次性审批", "proposal_id": proposal_id, "snapshot_hash": confirmation["snapshot_hash"]}]
+            user_text = _t("检查立项方案草稿是否符合后端规则。", "Validated the Project Initiation Package draft against backend governance checks.")
+            answer = _t("## 立项方案已通过后端检查\n\n"
+                        f"**方案版本：** V{validated.get('version')}\n\n"
+                        "这个版本现在可以提交审批，但还没有提交，也还没有正式立项。",
+                        "## Initiation Package passed the backend checks\n\n"
+                        f"**Package Version:** V{validated.get('version')}\n\n"
+                        "This version can now be submitted for approval. It has not been submitted, and no Project has been created yet.")
+            next_actions = [{"type": "initiation.submit", "label": _t("提交完整立项方案，进入一次性审批", "Submit the complete package for approval"), "proposal_id": proposal_id, "snapshot_hash": confirmation["snapshot_hash"]}]
             result = {"success": True, "package": validated}
             action_confirmation = confirmation
         elif payload.action == "initiation.request_changes":
@@ -5647,10 +6984,13 @@ async def execute_chat_action(chat_id: str, payload: ChatActionRequest) -> dict[
             decision = decide_proposal(proposal_id, ProposalDecision(action="request_changes", comment=comment))
             refreshed = get_proposal(proposal_id)
             confirmation = _initiation_package_confirmation_payload(refreshed)
-            user_text = f"Requested changes to the Project Initiation Package: {comment}"
-            answer = ("## 已退回立项方案修改\n\n"
-                      "原提交版本已保留。Main Agent 可以根据以下意见修改并重新提交新的 Package Version：\n\n"
-                      f"{comment}")
+            user_text = _t(f"要求修改立项方案：{comment}", f"Requested changes to the Project Initiation Package: {comment}")
+            answer = _t("## 立项方案已退回修改\n\n"
+                        "原提交版本已保留。Main Agent 可以按以下意见修改，再提交新的方案版本：\n\n"
+                        f"{comment}",
+                        "## Initiation Package returned for changes\n\n"
+                        "The submitted version is kept. The Main Agent can revise it with these comments and submit a new Package Version:\n\n"
+                        f"{comment}")
             next_actions = []
             result = {"success": True, "decision": decision}
             action_confirmation = confirmation
@@ -5663,12 +7003,16 @@ async def execute_chat_action(chat_id: str, payload: ChatActionRequest) -> dict[
                 raise HTTPException(status_code=409, detail=str(exc)) from exc
             refreshed = get_proposal(proposal_id)
             confirmation = _initiation_package_confirmation_payload(refreshed)
-            user_text = "Submitted the complete Project Initiation Package for one Product Owner decision."
-            answer = ("## 完整立项方案已提交\n\n"
-                      f"**Proposal:** {refreshed.get('title')}\n"
-                      f"**Package Version:** V{submitted.get('version')}\n"
-                      "现在请在下方卡片中审核并确认。此时尚未创建正式 Project。")
-            next_actions = [{"type": "initiation.approve", "label": "确认完整方案并正式立项", "proposal_id": proposal_id,
+            user_text = _t("提交完整立项方案，等待我一次性审批。", "Submitted the complete Project Initiation Package for one Product Owner decision.")
+            answer = _t("## 完整立项方案已提交\n\n"
+                        f"**提案：** {refreshed.get('title')}\n"
+                        f"**方案版本：** V{submitted.get('version')}\n"
+                        "请在下方卡片中审核并确认。现在还没有创建正式项目。",
+                        "## Complete Initiation Package submitted\n\n"
+                        f"**Proposal:** {refreshed.get('title')}\n"
+                        f"**Package Version:** V{submitted.get('version')}\n"
+                        "Review and confirm it in the card below. No formal Project has been created yet.")
+            next_actions = [{"type": "initiation.approve", "label": _t("确认完整方案并正式立项", "Approve the package and create the Project"), "proposal_id": proposal_id,
                              "snapshot_hash": confirmation["snapshot_hash"]}]
             result = {"success": True, "package": submitted}
             action_confirmation = confirmation
@@ -5684,10 +7028,13 @@ async def execute_chat_action(chat_id: str, payload: ChatActionRequest) -> dict[
             chat["project_id"] = project_id
             chat["project_name"] = project.get("name")
             _record_execution_evidence(chat_id=chat_id, action="project.initiation.approved", object_type="proposal", object_id=proposal_id, status="succeeded", result={"project_id": project_id, "package_id": package_record.get("id")})
-            user_text = "Approved the complete Project Initiation Package through the chat card."
-            answer = ("## Project 已正式立项\n\n"
-                      f"**Project:** {project.get('name')}\n**Project ID:** {project_id}\n\n"
-                      "批准的 Scope、Plan 和 Team Plan 已纳入 Project Baseline。正式 Team Formation、Task Assignment 和 Execution Authorization 仍按后续流程执行。")
+            user_text = _t("通过对话卡片批准完整立项方案。", "Approved the complete Project Initiation Package through the chat card.")
+            answer = _t("## 项目已正式立项\n\n"
+                        f"**项目：** {project.get('name')}\n**项目 ID：** {project_id}\n\n"
+                        "批准的范围、计划和团队方案已作为项目基线保存。组建团队、分配任务和授权执行仍按后续步骤进行。",
+                        "## Project formally created\n\n"
+                        f"**Project:** {project.get('name')}\n**Project ID:** {project_id}\n\n"
+                        "The approved Scope, Plan and Team Plan are now the Project Baseline. Team Formation, Task Assignment and Execution Authorization follow as separate steps.")
             next_actions = []
             action_confirmation = None
     elif payload.action == "proposal.formal_approve":
@@ -5709,25 +7056,34 @@ async def execute_chat_action(chat_id: str, payload: ChatActionRequest) -> dict[
             raise HTTPException(status_code=502, detail="Approval service did not return a Project ID.")
         chat["project_id"] = project_id
         chat["project_name"] = project.get("name")
-        user_text = "Approved the proposal for formal project creation using the chat action card."
-        answer = (
+        user_text = _t("通过对话卡片批准提案并正式建项目。", "Approved the proposal for formal project creation using the chat action card.")
+        answer = _t(
+            "正式项目已创建，后端已确认项目记录。\n\n"
+            f"**提案 ID：** {proposal_id}\n**项目 ID：** {project_id}\n\n"
+            "团队规划和任务规划另外进行。执行尚未授权。",
             "Formal project creation completed. The Backend confirmed the Project record.\n\n"
             f"**Proposal ID:** {proposal_id}\n**Project ID:** {project_id}\n\n"
-            "Team Planning and Task Planning remain separate. Execution is not authorised."
+            "Team Planning and Task Planning remain separate. Execution is not authorised.",
         )
         next_actions = []
     elif payload.action == "proposal.team_plan":
         plan = await analyze_proposal_team_plan(proposal_id)
-        user_text = "Started Team Planning using the chat action card."
-        answer = (
+        user_text = _t("通过对话卡片开始团队规划。", "Started Team Planning using the chat action card.")
+        answer = _t(
+            "## 团队方案（待批准）\n\n"
+            f"**提案 ID：** {proposal_id}\n"
+            f"**概要：** {plan.get('project_summary', '')}\n\n"
+            f"**工作流：** {len(plan.get('workstreams', []))}\n"
+            f"**配置缺口：** {len(plan.get('capability_gaps', []))}\n\n"
+            "请先查看生成的团队方案，再决定是否批准。",
             "## Proposed Team Plan\n\n"
             f"**Proposal ID:** {proposal_id}\n"
             f"**Summary:** {plan.get('project_summary', '')}\n\n"
             f"**Workstreams:** {len(plan.get('workstreams', []))}\n"
             f"**Configuration gaps:** {len(plan.get('capability_gaps', []))}\n\n"
-            "Review the generated Team Plan before approving it."
+            "Review the generated Team Plan before approving it.",
         )
-        next_actions = [{"type": "proposal.formal_approve", "label": "Formal Project Approval", "proposal_id": proposal_id}]
+        next_actions = [{"type": "proposal.formal_approve", "label": _t("批准正式立项", "Formal Project Approval"), "proposal_id": proposal_id}]
     else:
         raise HTTPException(status_code=400, detail="Unsupported chat action.")
 
@@ -5802,6 +7158,12 @@ async def upload_chat_attachment(chat_id: str, file: UploadFile = File(...)) -> 
     if target.stat().st_size > 50 * 1024 * 1024:
         target.unlink(missing_ok=True)
         raise HTTPException(status_code=413, detail="Attachment exceeds the 50 MB upload limit.")
+    # V2.22.3.0: the same file uploaded again is the same file. Reuse the stored copy instead of
+    # creating "name (2).csv", which then no longer matched the name the user writes.
+    duplicate = _same_upload(destination, filename, target)
+    if duplicate is not None:
+        target.unlink(missing_ok=True)
+        target = duplicate
     relative_path = target.resolve().relative_to(WORKSPACE.resolve()).as_posix()
     try:
         resource = register_global_resource(target, relative_path)

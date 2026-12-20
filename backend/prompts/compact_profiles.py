@@ -10,35 +10,24 @@ from __future__ import annotations
 import json
 import re
 from collections import Counter
+from pathlib import Path
 from typing import Any, Iterable
 
+
+def _default(relative: str) -> str:
+    """Default text of a managed prompt; the user's version is applied at runtime via prompt_store."""
+    return (Path(__file__).resolve().parent / relative).read_text(encoding="utf-8").strip()
+
+
 # Replaces the long RUNTIME EVIDENCE CONTRACT for planning turns.
-PLANNING_TRUTH_RULES = (
-    "\n\n# Truthfulness\n"
-    "- State only IDs, statuses, files and results that appear in this turn's context or tool results; never invent IDs, controls, paths or dates.\n"
-    "- An action is done only when its tool result confirms success. Otherwise say it was not done and why; never simulate execution or edit status to look successful.\n"
-    "- Call tools directly instead of narrating plans. After tool results, continue until you can give a final answer."
-)
+PLANNING_TRUTH_RULES = "\n\n" + _default("process/planning_truth.md")
 
 # Replaces MAIN AGENT ROUTING MODE + PROJECT TASK DECOMPOSITION + governance +
 # ORCHESTRATION REQUEST blocks for planning turns.
-PLANNING_RULES = (
-    "\n\n# Project Planning Rules\n"
-    "- The Project is the one bound to this Chat; ignore any model-supplied project_id. Do not create a Proposal.\n"
-    "- Inspect first: get_project_orchestration_context, list_project_tasks, list_available_agents. Do not replay old chat.\n"
-    "- Save the plan with ONE create_project_task_plan call (tasks + dependencies). It saves dependencies too: never call add_task_dependency for them. Do not duplicate existing tasks; use create_project_task only for a single extra task.\n"
-    "- Use only capabilities/tools that registered Specialists really have (see list_available_agents); leave out speculative requirements. For demo/sample data, plan synthetic-data tasks.\n"
-    "- The user's start/continue-execution instruction already authorises routine plan approval, assignment and dispatch. After saving, call start_or_resume_project_execution once; do not repeat it to wait. Escalate only material scope changes or genuinely missing resources/permissions.\n"
-    "- Write task text in the user's language."
-)
+PLANNING_RULES = "\n\n" + _default("process/planning_rules.md")
 
 # Added only when the user asked for a project-wide replan/reassignment.
-REPLAN_RULES = (
-    "\n\n# Replan\n"
-    "- Do not trust old Completed status: judge by execution jobs/results. Keep history; never delete.\n"
-    "- Use create_project_task_plan with replace_existing=true (old tasks are retired, history kept, new tasks get new IDs). Then call start_or_resume_project_execution with reassign_all=true.\n"
-    "- Never mark tasks completed or bypass dependency validation to look executable. Report capability gaps and tool errors as they are."
-)
+REPLAN_RULES = "\n\n" + _default("process/replan_rules.md")
 
 # Trailing sentence appended after the advisory route JSON in planning turns.
 PLANNING_ROUTE_NOTE = "\nCURRENT CONVERSATION ROUTE (advisory; backend gates are authoritative): "

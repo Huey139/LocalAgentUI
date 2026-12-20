@@ -1,0 +1,20 @@
+{
+  "id": "database_modify",
+  "order": 60,
+  "name": {
+    "zh": "数据库修改",
+    "en": "Database changes"
+  },
+  "description": {
+    "zh": "修改本地 SQLite 的记录或表结构，导入文件到数据库。",
+    "en": "Change local SQLite records or schema; import files into the database."
+  },
+  "functions": [
+    "sqlite_modify",
+    "import_file_to_database"
+  ],
+  "permissions": [
+    "sqlite_modify"
+  ],
+  "risk": "high"
+}

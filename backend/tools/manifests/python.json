@@ -1,0 +1,20 @@
+{
+  "id": "python",
+  "order": 40,
+  "name": {
+    "zh": "Python",
+    "en": "Python"
+  },
+  "description": {
+    "zh": "在项目的 artifacts 目录里运行模型写的 Python 脚本；脚本会保存下来，出错时只改出错的几行再运行。",
+    "en": "Run model-written Python scripts in the project's artifacts folder; the script is saved so a fix changes only the failing lines."
+  },
+  "functions": [
+    "python_run",
+    "python_patch_run"
+  ],
+  "permissions": [
+    "python_run"
+  ],
+  "risk": "high"
+}

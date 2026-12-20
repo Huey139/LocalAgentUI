@@ -44,3 +44,12 @@ backups/
 
 # macOS
 .DS_Store
+
+# Database backups (e.g. data/local_agent.db.bak-v23)
+*.db.bak*
+*.bak
+*.bak-*
+
+# Internal notes and handoff snapshots (not published)
+docs/_internal/
+.handoff*

@@ -1,0 +1,31 @@
+{
+  "id": "pdf",
+  "order": 80,
+  "name": {
+    "zh": "PDF",
+    "en": "PDF"
+  },
+  "description": {
+    "zh": "读取 PDF：页数、每页文字、图片数量和表格。只读。QA 用它核对 PDF 交付物。",
+    "en": "Read PDFs: page count, the text and image count of each page, and tables. Read-only; QA uses it to check PDF deliverables."
+  },
+  "functions": [
+    "pdf_read_text",
+    "pdf_extract_tables"
+  ],
+  "permissions": [],
+  "risk": "read_only",
+  "providers": [
+    {
+      "id": "pypdf",
+      "name": {
+        "zh": "本机 pypdf + pdfplumber",
+        "en": "pypdf + pdfplumber on this computer"
+      },
+      "python_modules": [
+        "pypdf",
+        "pdfplumber"
+      ]
+    }
+  ]
+}

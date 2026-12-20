@@ -46,4 +46,4 @@ The application currently uses **Schema v4**. Schema version is independent of t
 - v003: independent, versioned Team Plans.
 - v004: Business Context, Workspace, Artifact Registry and execution evidence.
 
-`docs/architecture/DATABASE_SCHEMA_V2.md` is retained as historical documentation for the original Schema v2 baseline; use this document for the current schema.
+`docs/releases/archive/DATABASE_SCHEMA_V2.md` is retained as historical documentation for the original Schema v2 baseline; use this document for the current schema.

@@ -1,0 +1,18 @@
+{
+  "id": "ocr",
+  "order": 90,
+  "planned": true,
+  "name": {
+    "zh": "OCR",
+    "en": "OCR"
+  },
+  "description": {
+    "zh": "识别图片和扫描件里的文字。计划在下一阶段提供。",
+    "en": "Recognise text in images and scans. Planned for the next phase."
+  },
+  "functions": [
+    "ocr_extract_text"
+  ],
+  "permissions": [],
+  "risk": "read_only"
+}

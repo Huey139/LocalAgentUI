@@ -121,6 +121,10 @@ def test_project_task_execution_creates_its_own_job_context_and_handoff_artifact
             assert kwargs["execution_job_id"]
             assert kwargs["context_id"]
             assert "Project Chat history" in kwargs["context"]
+            # V2.21.1.0: a reply without any file is rework, so the job writes one.
+            folder = orchestrator._project_artifact_dir(kwargs["project_id"])
+            folder.mkdir(parents=True, exist_ok=True)
+            (folder / "workbook_notes.md").write_text("# Workbook\n\nGenerated for the job test.\n", encoding="utf-8")
             return {"success": True, "content": "Workbook generated.", "dispatch_id": "dispatch-1"}
 
     monkeypatch.setattr(orchestrator, "_require_authorized", lambda _project_id: None)

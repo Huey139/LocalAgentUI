@@ -107,9 +107,18 @@ else
   )
 fi
 
-sleep 3
-port_is_listening 8000 || { say "后端未能启动。最近日志："; tail -n 35 "$BACKEND_LOG" 2>/dev/null || true; fail "后端启动失败。"; }
-port_is_listening 5173 || { say "前端未能启动。最近日志："; tail -n 35 "$FRONTEND_LOG" 2>/dev/null || true; fail "前端启动失败。"; }
+# V2.22.2.2: wait up to 60 s for each port instead of a fixed 3 s; the first start after
+# an update (migrations, imports) can take longer, and a slow start is not a failure.
+wait_for_port() {
+  for _ in $(seq 1 60); do
+    port_is_listening "$1" && return 0
+    sleep 1
+  done
+  return 1
+}
+say "等待服务就绪（最多 60 秒）..."
+wait_for_port 8000 || { say "后端未能启动。最近日志："; tail -n 35 "$BACKEND_LOG" 2>/dev/null || true; fail "后端启动失败。"; }
+wait_for_port 5173 || { say "前端未能启动。最近日志："; tail -n 35 "$FRONTEND_LOG" 2>/dev/null || true; fail "前端启动失败。"; }
 
 say "日志模式：$([ "${LOG_ENABLED:-false}" = "true" ] && echo "${LOG_MODE:-NORMAL}" || echo "DISABLED")；Payload Trace：${LOG_PAYLOAD_ENABLED:-false}；日志目录：$RUN_DIR/logs"
 say "Local Agent 已启动。"

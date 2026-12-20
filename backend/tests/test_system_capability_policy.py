@@ -17,7 +17,8 @@ from backend.agents.agent_runtime import AgentRuntime
 class SystemCapabilityPolicyTests(unittest.TestCase):
     def test_management_read_only_schema_excludes_mutations(self):
         names = {item["function"]["name"] for item in _management_tool_schemas(include_mutations=False)}
-        self.assertEqual(names, {"list_projects", "list_project_proposals", "list_available_agents", "list_project_tasks", "get_project_orchestration_context"})
+        self.assertEqual(names, {"list_projects", "list_project_proposals", "list_available_agents", "list_project_tasks", "get_project_orchestration_context",
+                                "find_project_results", "read_project_deliverable"})
 
     def test_management_main_agent_schema_includes_mutations(self):
         names = {item["function"]["name"] for item in _management_tool_schemas(include_mutations=True)}

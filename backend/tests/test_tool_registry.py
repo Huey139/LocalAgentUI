@@ -24,7 +24,7 @@ class ToolRegistryTests(unittest.TestCase):
         self.temp.cleanup()
 
     def test_crud_and_system_generated_id(self):
-        with patch.object(ToolRegistry, "_validate_endpoint", side_effect=lambda value: value):
+        with patch.object(ToolRegistry, "_validate_endpoint", side_effect=lambda value, local_service=False: value):
             created = self.registry.create(self.payload)
             self.assertTrue(created["tool_id"].startswith("tool_"))
             self.assertFalse(created["enabled"])
@@ -43,7 +43,7 @@ class ToolRegistryTests(unittest.TestCase):
             ToolRegistry._validate_endpoint("https://127.0.0.1/api")
 
     def test_rejects_invalid_method(self):
-        with patch.object(ToolRegistry, "_validate_endpoint", side_effect=lambda value: value):
+        with patch.object(ToolRegistry, "_validate_endpoint", side_effect=lambda value, local_service=False: value):
             with self.assertRaises(ValueError):
                 self.registry.create({**self.payload, "method": "DELETE"})
 

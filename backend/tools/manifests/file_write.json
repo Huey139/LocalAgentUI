@@ -1,0 +1,23 @@
+{
+  "id": "file_write",
+  "order": 20,
+  "name": {
+    "zh": "文件写入",
+    "en": "File writing"
+  },
+  "description": {
+    "zh": "在授权的工作区里写文件、建目录、移动、改名和复制。不能删除文件。",
+    "en": "Write, create folders, move, rename and copy files inside the authorised workspace. Deleting is not allowed."
+  },
+  "functions": [
+    "workspace_write",
+    "workspace_create_directory",
+    "workspace_move",
+    "workspace_rename",
+    "workspace_copy"
+  ],
+  "permissions": [
+    "workspace_modify"
+  ],
+  "risk": "workspace_write"
+}

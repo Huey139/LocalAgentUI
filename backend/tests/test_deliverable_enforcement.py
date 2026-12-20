@@ -75,12 +75,12 @@ def test_text_only_result_without_file_is_failed(project_env):
         _seed_task(conn, "t1", deliverables=["sales_report.xlsx（含汇总表）"])
     result = asyncio.run(orchestrator.execute_project_task("t1"))
     assert result["success"] is False
-    assert "缺少交付物：sales_report.xlsx" in result["result"]["error"]
+    assert "Missing deliverables: sales_report.xlsx" in result["result"]["error"]   # V2.22.5.4: follows the language setting
     with database.connect() as conn:
         task = conn.execute("SELECT status FROM sys_tasks WHERE id='t1'").fetchone()
         job = conn.execute("SELECT status,error_message FROM sys_task_execution_jobs WHERE task_id='t1'").fetchone()
     assert task["status"] == "rework_required"
-    assert job["status"] == "failed" and "缺少交付物" in job["error_message"]
+    assert job["status"] == "failed" and "Missing deliverables" in job["error_message"]
 
 
 def test_stale_file_does_not_count(project_env):
@@ -97,7 +97,7 @@ def test_stale_file_does_not_count(project_env):
 
 def test_fresh_file_is_registered_and_visible_downstream(project_env):
     orchestrator, state, art_dir = project_env
-    state["writer"] = lambda: (art_dir / "sales_report.xlsx").write_bytes(b"PK-data")
+    state["writer"] = lambda: _real_xlsx(art_dir / "sales_report.xlsx")
     with database.connect() as conn:
         _seed_task(conn, "t1", deliverables=["sales_report.xlsx"])
         _seed_task(conn, "qa", deliverables=[], role="qa_agent")
@@ -125,7 +125,7 @@ def test_retry_carries_previous_attempt_error(project_env):
     asyncio.run(orchestrator.execute_project_task("t1"))
     asyncio.run(orchestrator.execute_project_task("t1"))
     retry_context = json.loads(state["calls"][-1]["context"].split("\n", 1)[1])
-    assert "缺少交付物：out.csv" in retry_context["previous_attempt_error"]
+    assert "Missing deliverables: out.csv" in retry_context["previous_attempt_error"]
     first_context = json.loads(state["calls"][0]["context"].split("\n", 1)[1])
     assert "previous_attempt_error" not in first_context
 
@@ -156,7 +156,8 @@ def _run_runtime(monkeypatch, tmp_path, replies, *, agent_id="excel_specialist",
     queue = list(replies)
 
     async def fake_chat(_client, _url, body, num_ctx):
-        seen.append({"messages": [dict(m) for m in body["messages"]], "tools": [t["function"]["name"] for t in body.get("tools", [])]})
+        seen.append({"messages": [dict(m) for m in body["messages"]], "tools": [t["function"]["name"] for t in body.get("tools", [])],
+                     "stream": body.get("stream")})
         return {"choices": [{"message": queue.pop(0)}]}
 
     monkeypatch.setattr(rt, "ollama_native_chat", fake_chat)
@@ -175,6 +176,13 @@ def test_runtime_nudges_once_when_no_tool_called(monkeypatch, tmp_path):
     assert len(seen) == 3
     assert "你还没有调用任何工具" in seen[1]["messages"][-1]["content"]
     assert (tmp_path / "ws" / "workspaces" / PROJECT_ID / "artifacts" / "sales_report.xlsx").is_file()
+
+
+def test_specialist_requests_are_streamed(monkeypatch, tmp_path):
+    # Streaming makes the 600 s HTTP timeout apply between chunks, so a long
+    # Thinking round is not cut off as ReadTimeout.
+    _, seen = _run_runtime(monkeypatch, tmp_path, [{"content": "x"}, {"content": "y"}])
+    assert all(call["stream"] is True for call in seen)
 
 
 def test_runtime_nudges_only_once(monkeypatch, tmp_path):
@@ -228,12 +236,14 @@ def plan_db(tmp_path, monkeypatch):
     return project_api
 
 
-def test_plan_rejects_too_many_tasks(plan_db, monkeypatch):
+def test_plan_over_the_limit_gets_concrete_merges(plan_db, monkeypatch):
+    from backend.core import language
+    language.update_settings(language="zh-CN")
     monkeypatch.setenv("LOCAL_AGENT_MAX_PLAN_TASKS", "3")
     tasks = [{"task_key": f"t{i}", "name": f"T{i}", "deliverables": [f"f{i}.csv"]} for i in range(4)]
     with pytest.raises(HTTPException) as exc:
         plan_db.create_project_task_plan("p1", tasks)
-    assert exc.value.status_code == 400 and "不超过 3 个任务" in exc.value.detail
+    assert exc.value.status_code == 400 and "只需要减少 1 个" in exc.value.detail and "不要把所有任务合成一个" in exc.value.detail
 
 
 def test_plan_rejects_non_qa_task_without_file(plan_db):
@@ -305,3 +315,13 @@ def test_project_file_tools_accept_paths_copied_from_other_tools(tmp_path):
     assert fm.resolve("artifacts/sales_report.csv") == (root / "sales_report.csv").resolve()
     with pytest.raises(ValueError):
         fm.resolve("../../secret.txt")
+
+
+def _real_xlsx(path, rows=3):
+    from openpyxl import Workbook
+    workbook = Workbook()
+    sheet = workbook.active
+    sheet.append(["region", "amount"])
+    for index in range(rows):
+        sheet.append([f"r{index}", index + 1])
+    workbook.save(path)

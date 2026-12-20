@@ -1,136 +1,171 @@
 # LocalAgentUI
 
-**本地优先的 AI 团队：Main Agent 负责规划，Specialist Agent 负责执行，QA Agent 负责检查——全部在你自己的 Mac 上通过 Ollama 运行。**
+**在自己 Mac 上运行的本地 AI 团队：Main Agent 把需求变成项目计划，Specialist Agent 动手完成，QA Agent 检查结果。全部基于 Ollama 本地模型，不用云端模型。**
 
-[English](README.md) · [更新日志](CHANGELOG.md) · [版本说明](docs/releases/README.md)
+[English](README.md) · [更新日志](CHANGELOG.md) · [文档](docs/README.md)
 
-> **状态：实验性项目，持续开发中（当前版本 V2.16.0.0）。** 主要在 macOS（Apple Silicon）上开发和测试，使用 `qwen3:1.7b`、`qwen3.5:4b` 等小型本地模型。不同版本之间 API 和数据库结构可能变化。
+> **状态：实验性，持续开发中（当前版本 2.22.7.2）。** 主要在 macOS（Apple Silicon，8 GB）上，用 `qwen3.5:4b`、`qwen3:1.7b` 等小模型开发和测试。不同版本之间 API 和数据库结构可能变化。
 
-![对话中的项目完成通知](docs/images/chat.png)
+![带需求清单的立项卡片](docs/images/chat.png)
 
-## 它能做什么
+## 为什么做 LocalAgentUI
 
-你在 Chat 里描述需求，LocalAgentUI 判断这是一个简单问题、一次性任务，还是一个真正的项目：
+小型本地模型也能做实际的工作，比如清洗数据、做回归、生成 Excel 或 PDF 报告，前提是外围系统替它做好它自己做不稳的事：分小步规划、每一步只给必要的上下文、用代码检查结果、失败后不用从头再来。LocalAgentUI 就是这样一套系统，按照 Anthropic 和 OpenAI 公开的 Agent 工程方法设计，并针对几十亿参数的小模型做了调整。
 
-1. **对话** —— 普通提问和交流，由 Main Agent 直接回答。
-2. **临时任务** —— 有边界的查询或操作（SQL 查询、查看文件、计算、联网搜索），使用已注册的工具，不创建项目记录。
-3. **项目** —— 当你需要一个交付物（例如"帮我做一个销售报表项目"），Main Agent 会弹出项目确认卡片，点一下即创建项目并开始执行。
+## 能做什么
 
-项目执行过程中：
+在对话里说出你要什么，Main Agent 每一轮判断属于哪种情况：
 
-- Main Agent 生成**任务计划**，并把每个任务分配给内置的 **Specialist**（Data Analyst、Developer、Excel Specialist、File Manager、Research Agent、SQL Agent）。
-- Specialist 在**后台 Worker** 中逐个运行，每个任务都有独立的上下文、工具调用记录和产出文件，文件保存在 `~/AgentWorkspace/workspaces/<project_id>/artifacts/`。
-- 独立的 **QA Agent** 用只读工具检查每个结果：通过则任务完成，不通过则在限定次数内返工。
-- 项目完成、暂停或失败时，会**自动在项目 Chat 里发送通知**，列出交付物、任务结果和项目文件夹，并提供"打开文件夹"、"下载文件"、"继续执行"等按钮。
+1. **对话**：提问和交流。
+2. **临时任务**：用已注册的工具完成一次性的查询或操作（SQL 查询、查看文件、计算、联网搜索），不建项目。
+3. **项目**：当你要的是交付物（如「分析这份销售数据并预测下月营收」），Main Agent 起草一个项目让你确认。
 
-![项目 Workspace](docs/images/project-workspace.png)
+## 一个项目怎么跑
+
+**1. 立项：先说清楚交付什么。**
+Main Agent 起草项目卡片：编号的需求清单（R1、R2……）、交付物和输入文件。直接用话修改（「去掉 R3，加一张分地区的图」），Main Agent 会改写整份草稿，卡片会标出本次改动。输入文件按文件名在你的上传、项目文件夹和你授权的目录里查找，逐个核对（行数、列或工作表、SHA-256）。有输入文件缺失或不确定时，不能开始执行。
+
+**2. 规划：小模型能执行的计划。**
+分步规划器先思考，再列出任务、依赖和任务之间传递的文件，然后给每个任务写一份契约：目标、输入、方法、固定选择（缺失值处理、时间范围、数据划分、随机种子等）、输出、不做的范围、工作量，以及从系统可执行的检查目录中选出的结构化检查（`columns`、`row_count`、`sum_equals`、`value_between` 等）。一个计划最多 8 个任务，含最后一个总体验收的 QA 任务，更大的项目分阶段做。保存前系统会用数据的真实列名校验计划。任务可以在执行页面直接编辑，也可以在项目对话里说（「把任务 3 改成按月预测，重新跑」）。
+
+**3. 执行：Specialist 各自独立工作。**
+后台按计划顺序执行任务。每个 Specialist 只看到自己的任务、输入和前序任务的输出。开工前会要求它根据真实数据说明「怎样算完成」，系统再用实际文件核对这些标准。它在沙箱里写 Python，运行本任务的检查（`run_task_checks`），失败就修。每次尝试结束后，系统自己再跑一遍契约。脚本出错时，系统给出出错的行和已安装库的真实文档，让它修改原脚本而不是重写。是否停止看进展而不看时钟：卡住的尝试会提前停下，预算用完但仍在推进的尝试会从检查点继续。
+
+**4. QA：方法审查，结论由系统复核。**
+QA 拿到契约检查结果、带行号的 Specialist 脚本和固定选择，审查的是方法（是否用了原始数据？分组对不对？基准对不对？），而不是把工作重做一遍。QA 的结论本身也会被检查：证据里的每个数字都必须来自它实际读到的工具结果，判定通过必须有打开过交付物的记录。Specialist 可以对 QA 的意见提出异议，由 Main Agent 裁决一次；裁决不了就暂停，由你决定。
+
+**5. 交付与后续。**
+项目完成、暂停或失败时，项目对话里会出现通知，列出交付物、各任务结果和项目文件夹，并带有打开文件夹、下载文件、继续执行的按钮。项目随时可以停止，之后再继续。问到结果（「回归的 R² 是多少？」）时，回答来自项目文件，回答里的每个数字都会对照这些文件检查，没算过的值会直接说没算过。成功的项目可以保存为 **Playbook**，下次遇到类似需求时复用。
+
+![项目工作区与交付文件](docs/images/project-workspace.png)
 
 ## 功能一览
 
 | 模块 | 内容 |
 |---|---|
-| Chat | 分类（`Project`、`Chat` 及自定义分类）、置顶、重命名、附件、自动打开上次对话、上下文预算查看 |
-| Projects | 从 Chat 确认卡片创建项目；Overview、Execution（任务计划、QA、运行监控）、Team、Project Prompt（P4）、Knowledge（P5）页签 |
-| Agents | 设置 Main Agent 模型；启用、停用、编辑或新增 Specialist，可单独配置模型、能力和工具 |
-| Tools | 项目工作区内的文件管理、Excel 读写、在项目工作区执行 Python、只读 SQL、CSV/JSON 导入、聊天记录查询、可选的 SerpApi 搜索、自定义 HTTPS API 工具 |
-| Workspace | 浏览、上传和整理本地工作区文件 |
-| 治理 | 后端强制的工具权限、明确的执行授权、持久化的 QA 证据、审计事件 |
-| 持久化 | SQLite 加版本化迁移；聊天记录、摘要、项目、任务、运行记录和产出物都保存在本机 |
+| 对话 | 分类（`Project`、`Chat` 和自定义分类）、置顶、重命名、附件、公式显示（KaTeX）、上下文预算查看与压缩、打开时回到上次的对话 |
+| 项目 | 带需求清单和输入文件核对的确认卡片；概览、执行（计划、任务契约、QA、运行监控、停止/继续）、团队、项目 Prompt、知识库等页签 |
+| Agent | Main Agent，内置 Specialist（Data Analyst、Developer、Excel Specialist、File Manager、Research Agent、SQL Agent）和 QA Agent；每个都有自己的模型、能力和工具；可新增、编辑、移除和恢复；不同 Agent 可以用不同模型 |
+| 工具 | 内置工具组（文件读写、Excel、Python、数据库查询与修改、联网搜索、PDF 读取）、自定义 HTTPS API 工具、存放在仓库之外的密钥、能力总览、Python 库管理（批准清单、一键安装、Agent 申请安装） |
+| Prompts | 项目层以上的所有 prompt 集中在一个页面：编辑、版本历史、恢复默认、按输入预算检查；还包括 Playbook 和按步骤的模型设置页签 |
+| 设置 | 语言（默认英文，可选中文）、时区与位置、QA 分歧的处理方式、模型与上下文预算、按步骤的思考模式 |
+| 工作区 | 浏览、上传、整理本地工作区里的文件 |
+| 治理 | 后端强制的工具权限、明确的执行授权、受限的 `python_run`、由系统执行的任务契约、保存的 QA 证据、审计事件 |
+| 持久化 | SQLite 加版本化迁移：对话、摘要、项目、任务、执行记录和产出物都留在本机 |
 
-![Execution 页面](docs/images/execution.png)
+![执行页面：任务、分配的 Specialist 和 QA 结果](docs/images/execution.png)
+
+![Prompt 管理：分层 prompt 与版本](docs/images/prompts.png)
+
+## 已知局限
+
+- 检查对结构性错误（文件缺失、列不对、合计对不上）很可靠，对分析本身的错误还不够：项目可能通过所有检查，模型或报告里的数字仍然是错的。关键结果请自己核对。
+- 书面报告和图表里的数字还没有和数据文件核对，目前只核对项目对话里的回答。
+- 在 8 GB 的 Mac 上用 4B 模型，多步骤的分析项目可能要跑好几个小时。
+- 目前只支持一个 Ollama 服务地址，所有 Agent 用同一个。
 
 ## 环境要求
 
 - macOS（主要平台，其他系统未测试）
 - Python 3.10+
 - Node.js 20.19+ 或 22.13+，以及 npm
-- [Ollama](https://ollama.com)，并至少下载一个本地模型
+- [Ollama](https://ollama.com)，至少一个本地模型
 - Git
 
 ## 快速开始
 
-```bash
-# 1. 下载模型
-ollama pull qwen3:1.7b        # 也可以用更大的，例如 qwen3.5:4b
+先拉取模型（4B 模型的规划质量明显好于 1.7B）：
 
-# 2. 获取代码
+```bash
+ollama pull qwen3.5:4b
+```
+
+获取代码并启动：
+
+```bash
 git clone https://github.com/Huey139/LocalAgentUI.git
 cd LocalAgentUI
-
-# 3. 可选：覆盖默认配置（模型、Ollama 地址、SerpApi Key、工作区路径）
-cp .env.example .env
-
-# 4. 启动
 chmod +x START_LOCAL_AGENT.command STOP_LOCAL_AGENT.command
 ./START_LOCAL_AGENT.command
 ```
 
-启动脚本的工作：
-
-- 创建项目自己的 `.venv`；`backend/requirements.txt` 有变化时自动安装后端依赖。
-- 首次运行时安装前端依赖。
-- 同时启动前后端。
-
-也可以在 Finder 里直接双击这两个 `.command` 文件。
+启动脚本会创建项目内的 `.venv`，在 `backend/requirements.txt` 变化时安装后端依赖，首次运行时安装前端依赖，然后启动前后端。也可以在 Finder 里双击 `.command` 文件。
 
 - 界面：<http://127.0.0.1:5173>
 - API：<http://127.0.0.1:8000>（交互式文档在 `/docs`）
 - 停止：`./STOP_LOCAL_AGENT.command`
 
+做数据分析和 PDF/Word 报告需要可选的 Python 库，首次启动后安装（也可以在 **Tools → Built-in tools → Python → Libraries** 里安装）：
+
+```bash
+.venv/bin/python -m pip install -r requirements-analysis.txt
+```
+
+大多数情况下不需要 `.env`。如果要改默认模型、Ollama 地址或工作区目录，把 `.env.example` 复制为 `.env` 再修改。联网搜索的密钥在 Tool 页面填写。
+
 ### 试一试
 
-在 Chat 中输入：
+在对话里附上一份销售数据 CSV，然后输入例如：
 
-> 帮我做一个销售报表项目：生成 20 条随机销售数据，汇总后输出 sales_report.xlsx
+> 分析这份销售数据：清洗数据、看月度趋势、用回归预测下月营收，交付一份 PDF 报告。
 
-确认项目卡片后，执行在后台进行，4B 模型大约需要几分钟。完成后，项目 Chat 中会出现结果通知和 Excel 文件。
+核对卡片上的需求清单后确认。执行在后台进行，用 4B 模型跑这样规模的项目需要一段时间。进度在执行页面查看，完成后结果通知和报告会出现在项目对话里。
 
 ## 配置
 
 | 变量 | 默认值 | 用途 |
 |---|---|---|
 | `OLLAMA_BASE_URL` | `http://localhost:11434/v1` | Ollama 地址 |
-| `OLLAMA_MODEL` | `qwen3:1.7b` | Main Agent 和内置 Specialist 的默认模型（可在 Agents 页面单独修改） |
+| `OLLAMA_MODEL` | `qwen3:1.7b` | Main Agent 和内置 Specialist 的默认模型（可在 Agent 页面逐个修改） |
 | `AGENT_WORKSPACE` | `~/AgentWorkspace` | 项目工作区、产出物和 Agent 状态 |
 | `LOCAL_AGENT_DB_PATH` | `data/local_agent.db` | SQLite 数据库 |
-| `SERPAPI_API_KEY` | — | 可选，联网搜索 |
+| `LOCAL_AGENT_MAX_PLAN_TASKS` | `8` | 一个计划的任务上限（含最后的 QA 任务） |
+| `LOCAL_AGENT_PROJECT_TIME_BUDGET_SECONDS` | `10800` | 单次执行的时长上限，到达后暂停 |
+| `SERPAPI_API_KEY` | — | 可选，优先于 Tool 页面里填写的 SerpApi 密钥 |
 
-日志选项在 `START_LOCAL_AGENT.command` 文件开头。更多说明见 [配置](docs/CONFIGURATION.md) 和 [故障排查](docs/TROUBLESHOOTING.md)。
+日志选项在 `START_LOCAL_AGENT.command` 顶部。全部选项见[配置说明](docs/CONFIGURATION.md)，常见问题见[故障排查](docs/TROUBLESHOOTING.md)。
 
 ## 架构
 
 ```text
-frontend/  React + Vite 界面（Chat、Projects、Workspace、Agents、Tools、Capabilities、Settings）
+frontend/                React + Vite 界面（对话、项目、工作区、Agent、工具、Prompts、设置）
 backend/
-  main.py                  FastAPI 应用、Chat 接口、Main Agent 循环、项目工具
-  project_api.py           项目、任务、团队、概览 API
-  orchestration/           后台执行 Worker、QA 调度、Chat 通知
-  agents/                  Agent 注册、Specialist 运行时和调度
-  tools/                   文件、Excel、Python、SQL、聊天记录工具
-  prompts/roles/           Main Agent 和各 Specialist 的角色提示词
-  migrations/              版本化 SQLite 迁移
-  tests/                   pytest 测试
-docs/      安装、配置、架构、版本说明
+  main.py                FastAPI 应用、对话接口、Main Agent 循环
+  project_api.py         项目、任务、团队、概览 API
+  services/              立项、输入文件解析、规划器、任务规格、需求清单、Playbook、结果问答
+  orchestration/         后台执行、任务契约与检查、QA 分派与复核、通知
+  agents/                Agent 注册表、Specialist 运行时、进展与卡住检测
+  tools/                 文件、Excel、Python 沙箱、SQL、PDF、联网搜索、API 工具及其清单
+  prompts/               分层 prompt：系统、角色、流程指引、参考卡片
+  core/                  Ollama 客户端、语言层、按步骤的生成设置、日志
+  db/                    版本化 SQLite 迁移
+  evals/                 轨迹评估
+  tests/                 pytest 测试
+docs/                    安装、配置、架构、版本说明
+examples/                带预期结果的 Excel 示例项目
 ```
 
-更多：[架构概览](docs/architecture/README.md) · [提示词架构](docs/architecture/PROMPT_ARCHITECTURE.md) · [对话记忆](docs/CONVERSATION_MEMORY.md)。
+更多内容：[架构概览](docs/architecture/README.md) · [Prompt 架构](docs/architecture/PROMPT_ARCHITECTURE.md) · [对话记忆](docs/CONVERSATION_MEMORY.md)。
 
 ## 开发
 
+后端测试（使用脚本化的模型，不会调用本机 Ollama）：
+
 ```bash
-.venv/bin/python -m pytest -q backend/tests   # 后端测试
-cd frontend && npm run build                  # 前端生产构建
+.venv/bin/python -m pytest -q backend/tests
 ```
 
-版本号保存在 `VERSION`（后端读取，并显示在侧边栏）和 `frontend/package.json`。每次发版都在 [CHANGELOG.md](CHANGELOG.md) 顶部新增一条记录。
+前端生产构建：
+
+```bash
+cd frontend && npm run build
+```
+
+版本号分四位 `A.B.C.D`：第二位是大的调整，第三位是新功能或需求，第四位是 bug 修复。版本号写在 `VERSION` 和 `frontend/package.json`。参见 [CHANGELOG.md](CHANGELOG.md) 和[发布流程](docs/GITHUB_RELEASE_CHECKLIST.md)。
 
 ## 数据与隐私
 
-所有数据都在本地处理：
-
-- 模型请求只发送到你配置的 Ollama 地址。
-- 只有配置了 Key，搜索请求才会发送到 SerpApi。
-- 数据库（`data/`）、工作区、日志（`.local-agent-run/`）和 `.env` 已被 Git 忽略，不要提交到公开仓库。
+所有内容都在本地运行。模型请求只发往你配置的 Ollama 地址；只有填写了密钥，联网搜索才会把查询发给 SerpApi。Tool 页面里填写的密钥保存在 `~/AgentWorkspace/.agent_state/secrets.json`（仅你本人可读），不在仓库里。数据库及其备份（`data/`）、工作区、日志（`.local-agent-run/`）和 `.env` 都已被 Git 忽略，请不要放进公开仓库。
 
 ## 许可证
 

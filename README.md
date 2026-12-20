@@ -1,126 +1,171 @@
 # LocalAgentUI
 
-**A local-first AI workforce: one Main Agent plans the work, Specialist Agents do it, a QA Agent checks it — all on your own Mac with Ollama.**
+**A local-first AI team on your own Mac. A Main Agent turns a request into a project plan, Specialist Agents do the work, and a QA Agent checks it. Everything runs on Ollama, with no cloud model.**
 
-[中文说明](README_CN.md) · [Changelog](CHANGELOG.md) · [Release notes](docs/releases/README.md)
+[中文说明](README_CN.md) · [Changelog](CHANGELOG.md) · [Documentation](docs/README.md)
 
-> **Status: experimental, active development (current version V2.16.0.0).** Developed and tested mainly on macOS (Apple Silicon) with small local models such as `qwen3:1.7b` and `qwen3.5:4b`. APIs and database schema may change between releases.
+> **Status: experimental, under active development (version 2.22.7.2).** Developed and tested mainly on macOS (Apple Silicon, 8 GB) with small local models such as `qwen3.5:4b` and `qwen3:1.7b`. APIs and the database schema may change between releases.
 
-![Chat with a completed project notice](docs/images/chat.png)
+![Project card with the requirement checklist](docs/images/chat.png)
+
+## Why LocalAgentUI
+
+Small local models can do real work, such as cleaning a dataset, fitting a regression or building an Excel or PDF report, if the system around them does what the model cannot do reliably on its own: plan in small steps, keep each step's context short, check results with code, and recover from failure without starting over. LocalAgentUI is that system. It follows the agent-engineering practices published by Anthropic and OpenAI, adapted to models of a few billion parameters.
 
 ## What it does
 
-You describe what you want in Chat. LocalAgentUI decides whether it is a quick answer, a one-off task, or a real project:
+You describe what you want in Chat. The Main Agent decides, turn by turn, which of three modes fits:
 
-1. **Chat** — ordinary questions and conversation with the Main Agent.
-2. **Temporary task** — a bounded lookup or operation (SQL query, file inspection, calculation, web search) using registered tools, without creating project records.
-3. **Project** — when you ask for a deliverable ("make me a sales report project"), the Main Agent proposes a project on a confirmation card. One click creates it and starts execution.
+1. **Chat**: questions and conversation.
+2. **Temporary task**: a bounded lookup or operation (an SQL query, a file inspection, a calculation, a web search) with registered tools, without creating a project.
+3. **Project**: when you ask for deliverables ("analyse this sales data and forecast next month's revenue"), the Main Agent drafts a project for you to confirm.
 
-During project execution:
+## How a project runs
 
-- The Main Agent writes a **Task Plan** and assigns each task to a built-in **Specialist** (Data Analyst, Developer, Excel Specialist, File Manager, Research Agent, SQL Agent).
-- Specialists run in a **background worker**, one at a time, each with its own isolated context, tool trace and artifacts under `~/AgentWorkspace/workspaces/<project_id>/artifacts/`.
-- A separate **QA Agent** inspects every result with read-only tools. A pass completes the task; a fail triggers bounded rework.
-- When the project finishes, pauses or fails, a **notice is posted back into the project Chat** listing the deliverables, task results and the project folder, with buttons to open the folder, download files or resume execution.
+**1. Start: agree on what will be delivered.**
+The Main Agent drafts a project card with a numbered requirement checklist (R1, R2, …), the deliverables and the input files. You change it in plain words ("drop R3, add a chart by region"). The Main Agent revises the whole draft, and the card shows what changed. Input files are found by name in your uploads, the project folder and the folders you authorised. Each file is checked (rows, columns or sheets, SHA-256), and the project cannot start while an input is missing or ambiguous.
 
-![Project workspace](docs/images/project-workspace.png)
+**2. Planning: a plan a small model can carry out.**
+A step-by-step planner thinks first, then lays out the Tasks, their dependencies and the files they pass on, then writes one contract per Task: goal, inputs, method, pinned choices (missing values, time range, split, seed…), outputs, out of scope, effort, and structured checks from a catalogue the system can run (`columns`, `row_count`, `sum_equals`, `value_between`, …). A plan has at most 8 Tasks, including a final QA Task. Larger projects are split into phases. The system validates the plan against the real column names of the data before saving it. You can edit any Task on the Execution page, or ask in the project chat ("change Task 3 to forecast by month and run it again").
+
+**3. Execution: Specialists work in isolation.**
+A background worker runs the Tasks in plan order. Each Specialist sees only its own Task, its inputs and the outputs of earlier Tasks. It is asked to state what "done" means for the real data before it starts, and the system validates those criteria against the actual files. It writes Python in a sandbox, runs its own Task checks (`run_task_checks`) and fixes what fails. After every attempt the system runs the contract itself. A failed script is patched rather than rewritten, with the failing line and the installed library's real documentation. Progress, not the clock, decides when to stop: a stuck attempt is stopped early, and an attempt that runs out of budget while still making progress continues from a checkpoint.
+
+**4. QA: a method review, verified by the system.**
+QA receives the contract results, the Specialist's script with line numbers and the pinned choices, and reviews the method (raw data used? right grouping? baselines?) instead of re-running the work. Its verdict is checked as well: every number in its evidence must come from a tool result it actually read, and a pass must be backed by opened deliverables. A Specialist can dispute a QA finding. The Main Agent rules once, and if it cannot, execution pauses and you decide.
+
+**5. Delivery and follow-up.**
+When a project finishes, pauses or fails, a notice in the project chat lists the deliverables, the Task results and the folder, with buttons to open the folder, download files or resume. You can stop a project at any time and continue it later. Questions about the results ("what was the R² of the regression?") are answered from the project's files: every number in the answer is checked against those files, and a value that was never computed is reported as not computed. A successful project can be saved as a **Playbook** and reused for a similar request.
+
+![Project workspace with the delivered files](docs/images/project-workspace.png)
 
 ## Features
 
 | Area | What you get |
 |---|---|
-| Chat | Categories (`Project`, `Chat` and your own), pinning, rename, file attachments, reopens the last conversation, context budget view |
-| Projects | Confirm-card creation from Chat, Overview, Execution (task plan, QA, runtime monitor), Team, Project Prompt (P4) and Knowledge (P5) tabs |
-| Agents | Main Agent model selection; enable, disable, edit or add Specialists with their own model, capabilities and tools |
-| Tools | File management inside the project workspace, Excel read/write, Python execution in the project workspace, read-only SQL, CSV/JSON import, chat history lookup, optional SerpApi web search, custom HTTPS API tools |
+| Chat | Categories (`Project`, `Chat` and your own), pinning, renaming, file attachments, formulas (KaTeX), context-budget view and compaction, reopens the last conversation |
+| Projects | Confirmation card with a requirement checklist and input-file check; Overview, Execution (plan, Task contracts, QA, runtime monitor, Stop/Continue), Team, Project Prompt and Knowledge tabs |
+| Agents | Main Agent plus built-in Specialists (Data Analyst, Developer, Excel Specialist, File Manager, Research Agent, SQL Agent) and a QA Agent. Each has its own model, capabilities and tools. You can add, edit, remove or restore agents, and different agents can run different models |
+| Tools | Built-in tool groups (file reading and writing, Excel, Python, database query and changes, web search, PDF reading), custom HTTPS API tools, keys stored outside the repository, Capability overview, and Python library management (approved list, one-click install, agent requests) |
+| Prompts | Every prompt layer above the project level in one page: edit, version history, restore defaults, and a check against the input budget. Also contains the Playbook and per-step model settings tabs |
+| Settings | Language (English by default, or Chinese), time zone and location, how QA disagreements are settled, model and context budgets, per-step thinking |
 | Workspace | Browse, upload and organise files in the local workspace |
-| Governance | Backend-enforced tool permissions, explicit execution authorisation, persisted QA evidence, audit events |
-| Persistence | SQLite with versioned migrations; chat history, summaries, projects, tasks, runs and artifacts stay on your machine |
+| Governance | Tool permissions enforced by the backend, explicit execution authorisation, a confined `python_run`, Task contracts run by the system, persisted QA evidence, audit events |
+| Persistence | SQLite with versioned migrations: chats, summaries, projects, tasks, runs and artifacts stay on your machine |
 
-![Execution page](docs/images/execution.png)
+![Execution page: Tasks, assigned Specialists and QA results](docs/images/execution.png)
+
+![Prompt management: layered prompts with versions](docs/images/prompts.png)
+
+## Known limitations
+
+- Checks catch structural errors (missing files, wrong columns, totals that do not add up) much more reliably than wrong analysis. A project can pass every check and still contain a wrong model or wrong numbers in a report. Review the key results yourself.
+- Numbers in written reports and charts are not yet checked against the data files. Only answers in the project chat are.
+- With a 4B model on an 8 GB Mac, a multi-step analysis project can take hours.
+- Only one Ollama server is supported; all agents use the same endpoint.
 
 ## Requirements
 
 - macOS (primary platform; other systems are untested)
 - Python 3.10+
-- Node.js 20.19+ or 22.13+ and npm
+- Node.js 20.19+ or 22.13+, and npm
 - [Ollama](https://ollama.com) with at least one local model
 - Git
 
 ## Quick start
 
-```bash
-# 1. Pull a model
-ollama pull qwen3:1.7b        # or a larger one, e.g. qwen3.5:4b
+Pull a model (a 4B model gives clearly better plans than 1.7B):
 
-# 2. Get the code
+```bash
+ollama pull qwen3.5:4b
+```
+
+Get the code and start:
+
+```bash
 git clone https://github.com/Huey139/LocalAgentUI.git
 cd LocalAgentUI
-
-# 3. Optional: override defaults (model, Ollama URL, SerpApi key, workspace path)
-cp .env.example .env
-
-# 4. Start
 chmod +x START_LOCAL_AGENT.command STOP_LOCAL_AGENT.command
 ./START_LOCAL_AGENT.command
 ```
 
-The start script creates a project `.venv`, installs backend dependencies when `backend/requirements.txt` changes, installs frontend dependencies on first run, then starts both services. You can also double-click the `.command` files in Finder.
+The start script creates a project `.venv`, installs backend dependencies whenever `backend/requirements.txt` changes, installs frontend dependencies on the first run, and starts both services. You can also double-click the `.command` files in Finder.
 
 - UI: <http://127.0.0.1:5173>
 - API: <http://127.0.0.1:8000> (interactive docs at `/docs`)
 - Stop: `./STOP_LOCAL_AGENT.command`
 
+For data analysis and PDF/Word reports, install the optional Python libraries after the first start (or from **Tools → Built-in tools → Python → Libraries**):
+
+```bash
+.venv/bin/python -m pip install -r requirements-analysis.txt
+```
+
+Most people need no `.env`. To change the default model, the Ollama address or the workspace folder, copy `.env.example` to `.env` and edit it. Web search keys go on the Tool page.
+
 ### Try it
 
-In Chat, type something like:
+Attach a CSV of sales data in Chat and write, for example:
 
-> 帮我做一个销售报表项目：生成 20 条随机销售数据，汇总后输出 sales_report.xlsx
+> Analyse this sales data: clean it, show the monthly trend, fit a regression to forecast next month's revenue, and deliver a PDF report.
 
-Confirm the project card. Execution runs in the background, and with a 4B model it takes a few minutes. When it finishes, the result notice and the Excel file appear in the project Chat.
+Check the requirement checklist on the card and confirm. Execution runs in the background, and with a 4B model a project of this size takes a while. Progress is shown on the Execution page, and the result notice with the report appears in the project chat.
 
 ## Configuration
 
 | Variable | Default | Purpose |
 |---|---|---|
 | `OLLAMA_BASE_URL` | `http://localhost:11434/v1` | Ollama endpoint |
-| `OLLAMA_MODEL` | `qwen3:1.7b` | Default model for the Main Agent and built-in Specialists (each can be overridden in the Agents page) |
+| `OLLAMA_MODEL` | `qwen3:1.7b` | Default model for the Main Agent and built-in Specialists (each can be changed on the Agents page) |
 | `AGENT_WORKSPACE` | `~/AgentWorkspace` | Project workspaces, artifacts and agent state |
 | `LOCAL_AGENT_DB_PATH` | `data/local_agent.db` | SQLite database |
-| `SERPAPI_API_KEY` | — | Optional web search |
+| `LOCAL_AGENT_MAX_PLAN_TASKS` | `8` | Maximum Tasks in one plan, including the final QA Task |
+| `LOCAL_AGENT_PROJECT_TIME_BUDGET_SECONDS` | `10800` | Upper limit for one execution run before it pauses |
+| `SERPAPI_API_KEY` | — | Optional; overrides the SerpApi key set on the Tool page |
 
-Logging options are at the top of `START_LOCAL_AGENT.command`. See [Configuration](docs/CONFIGURATION.md) and [Troubleshooting](docs/TROUBLESHOOTING.md).
+Logging options are at the top of `START_LOCAL_AGENT.command`. See [Configuration](docs/CONFIGURATION.md) for all options and [Troubleshooting](docs/TROUBLESHOOTING.md) for common problems.
 
 ## Architecture
 
 ```text
-frontend/  React + Vite UI (Chat, Projects, Workspace, Agents, Tools, Capabilities, Settings)
+frontend/                React + Vite UI (Chat, Projects, Workspace, Agents, Tools, Prompts, Settings)
 backend/
-  main.py                  FastAPI app, Chat endpoint, Main Agent loop, project tools
-  project_api.py           Projects, tasks, team, overview APIs
-  orchestration/           Background execution worker, QA dispatch, chat notices
-  agents/                  Agent registry, Specialist runtime and dispatcher
-  tools/                   File, Excel, Python, SQL and chat-history tools
-  prompts/roles/           Main Agent and Specialist role prompts
-  migrations/              Versioned SQLite migrations
-  tests/                   pytest suite
-docs/      Installation, configuration, architecture, release notes
+  main.py                FastAPI app, Chat endpoint, Main Agent loop
+  project_api.py         Projects, Tasks, team and overview APIs
+  services/              Project start, input-file resolution, planner, Task specs, requirements, Playbooks, result answers
+  orchestration/         Background execution worker, Task contracts and checks, QA dispatch and verification, notices
+  agents/                Agent registry, Specialist runtime, progress and stuck detection
+  tools/                 File, Excel, Python sandbox, SQL, PDF, web search, API tools and their manifests
+  prompts/               Layered prompts: system, roles, process guidance, reference cards
+  core/                  Ollama client, language layer, per-step generation settings, logging
+  db/                    Versioned SQLite migrations
+  evals/                 Trajectory evaluations
+  tests/                 pytest suite
+docs/                    Installation, configuration, architecture, release notes
+examples/                A sample Excel project with expected results
 ```
 
 More detail: [Architecture overview](docs/architecture/README.md) · [Prompt architecture](docs/architecture/PROMPT_ARCHITECTURE.md) · [Conversation memory](docs/CONVERSATION_MEMORY.md).
 
 ## Development
 
+Backend tests (they use a scripted model and never call your local Ollama):
+
 ```bash
-.venv/bin/python -m pytest -q backend/tests   # backend tests
-cd frontend && npm run build                  # frontend production build
+.venv/bin/python -m pytest -q backend/tests
 ```
 
-The version number lives in `VERSION` (read by the backend and shown in the sidebar) and `frontend/package.json`. Every release adds an entry at the top of [CHANGELOG.md](CHANGELOG.md).
+Frontend production build:
+
+```bash
+cd frontend && npm run build
+```
+
+Versions have four parts, `A.B.C.D`: B is a major change, C a new feature, D a bug fix. The version lives in `VERSION` and `frontend/package.json`. See [CHANGELOG.md](CHANGELOG.md) and the [release procedure](docs/GITHUB_RELEASE_CHECKLIST.md).
 
 ## Data and privacy
 
-Everything runs locally. Model requests go only to your configured Ollama endpoint; web search queries go to SerpApi only if you configure a key. The database (`data/`), workspaces, logs (`.local-agent-run/`) and `.env` are ignored by Git — keep them out of public repositories.
+Everything runs locally. Model requests go only to your configured Ollama endpoint, and web search queries go to SerpApi only if you add a key. Keys entered on the Tool page are stored in `~/AgentWorkspace/.agent_state/secrets.json` (readable only by you), outside the repository. The database and its backups (`data/`), workspaces, logs (`.local-agent-run/`) and `.env` are ignored by Git. Keep them out of public repositories.
 
 ## License
 

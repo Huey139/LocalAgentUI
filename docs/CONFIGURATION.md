@@ -68,15 +68,35 @@ The following legacy environment variables affect rolling-summary refresh logic:
 
 Automatic summary refresh is considered when the new-message threshold is reached or the estimated combined context reaches 60% of the configured legacy summary budget. The primary request input/output envelope is configured per model in Ollama Runtime Settings.
 
-## 4. Optional web search
+## 4. Tools, keys and web search
 
-The web-search command requires a SerpApi API key. Add it to `.env`:
+Open **Tools** in the app. It has five tabs:
+
+- **Built-in tools** — tool groups that ship with the app (files, Excel, Python, database, web search; PDF and OCR are planned). You can enable or disable a group, pick its provider, change its settings and the description the model reads, and run a test.
+- **API tools** — your own HTTPS endpoints. Authentication can be none, a Bearer header, a custom header (for example `X-API-KEY`) or a query parameter (for example `api_key`). Fixed parameters are sent on every call; result fields keep only the parts of the response the model needs. "Service on this computer" allows a `localhost`/`127.0.0.1` endpoint that you run yourself; other private addresses stay blocked.
+- **Keys & connections** — credentials. Values are stored in `~/AgentWorkspace/.agent_state/secrets.json` with owner-only permissions and are never shown again in full (only the last four characters). A variable in `.env` with the same name (for example `SERPAPI_API_KEY`) takes priority.
+- **Capability** — which tool groups each Capability brings and whether it is available. A Capability whose tools need setup or are disabled grants nothing until that is fixed.
+- **System tools** — the Main Agent's project workflow tools (read only).
+
+Web search uses SerpApi (Google results; the free plan has 250 searches a month). Add the key under Keys & connections, or in `.env`:
 
 ```dotenv
 SERPAPI_API_KEY=your_actual_key
 ```
 
-Without the key, web search remains unconfigured; local chat and model execution do not require SerpApi.
+Without a key, web search shows "Needs setup"; local chat and model execution do not need it.
+
+### Python libraries
+
+`python_run` uses the backend's own Python (the project `.venv`), which starts with the standard library and `openpyxl` only. Tools → Built-in tools → Python → **Libraries** shows the approved list — data analysis (pandas, numpy, scipy, statsmodels, scikit-learn, matplotlib) and documents (pypdf, pdfplumber, python-docx, reportlab) — with the installed version of each, and installs missing ones with one click. You can add other packages to the list there; check the spelling, because `pip install` runs code from the internet.
+
+Agents can only *request* packages from that list (the `request_python_packages` tool). By default you approve each request with the Install button in the chat or on the Tool page; with "Let Agents install listed libraries without asking" switched on, the system installs listed packages straight away. Nothing outside the list is ever installed by an Agent.
+
+To install the same set by hand:
+
+```bash
+.venv/bin/python -m pip install -r requirements-analysis.txt
+``` Requests about weather, news, exchange rates, prices or "today" give the Main Agent the search tool automatically; Specialists get it through the Web Search Capability.
 
 ## 5. Data locations
 

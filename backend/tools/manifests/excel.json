@@ -1,0 +1,33 @@
+{
+  "id": "excel",
+  "order": 30,
+  "name": {
+    "zh": "Excel",
+    "en": "Excel"
+  },
+  "description": {
+    "zh": "创建和检查项目里的 Excel 工作簿。",
+    "en": "Create and inspect Excel workbooks in a project."
+  },
+  "functions": [
+    "excel_create_workbook",
+    "excel_inspect_workbook"
+  ],
+  "permissions": [
+    "excel_create_workbook",
+    "excel_inspect_workbook"
+  ],
+  "risk": "workspace_write",
+  "providers": [
+    {
+      "id": "openpyxl",
+      "name": {
+        "zh": "本机 openpyxl",
+        "en": "openpyxl on this computer"
+      },
+      "python_modules": [
+        "openpyxl"
+      ]
+    }
+  ]
+}

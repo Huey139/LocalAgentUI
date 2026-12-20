@@ -1,0 +1,19 @@
+{
+  "id": "archive",
+  "order": 110,
+  "planned": true,
+  "name": {
+    "zh": "压缩包",
+    "en": "Archives"
+  },
+  "description": {
+    "zh": "创建和解压 ZIP。计划中。",
+    "en": "Create and extract ZIP archives. Planned."
+  },
+  "functions": [
+    "archive_create",
+    "archive_extract"
+  ],
+  "permissions": [],
+  "risk": "workspace_write"
+}

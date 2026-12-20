@@ -1,0 +1,20 @@
+{
+  "id": "database_query",
+  "order": 50,
+  "name": {
+    "zh": "数据库查询",
+    "en": "Database query"
+  },
+  "description": {
+    "zh": "只读查询本地 SQLite 数据库，导出表到 Excel。",
+    "en": "Read-only queries on the local SQLite database; export tables to Excel."
+  },
+  "functions": [
+    "sqlite_query",
+    "export_tables_to_excel"
+  ],
+  "permissions": [
+    "sqlite_query"
+  ],
+  "risk": "read_only"
+}

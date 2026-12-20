@@ -20,7 +20,7 @@ async def _raise_for_status_with_diagnostics(response: Any, payload: dict[str, A
     """
     try:
         response.raise_for_status()
-    except Exception:
+    except Exception as error:
         body = "<unavailable>"
         try:
             if hasattr(response, "aread"):
@@ -30,11 +30,45 @@ async def _raise_for_status_with_diagnostics(response: Any, payload: dict[str, A
                 body = raw[:2000]
         except Exception as read_error:
             body = f"<unable to read upstream response body: {type(read_error).__name__}>"
-        logger.exception(
-            "[OLLAMA_HTTP_ERROR] status=%s model=%s transport=%s error_body=%r",
-            getattr(response, "status_code", None), payload.get("model"), transport, body,
-        )
+        # Callers decide on retries from Ollama's own message (e.g. "does not support thinking").
+        error.ollama_error_body = body  # type: ignore[attr-defined]
+        error.ollama_status_code = getattr(response, "status_code", None)  # type: ignore[attr-defined]
+        if _is_unsupported_thinking(error) and payload.get("think"):
+            logger.warning("[OLLAMA_HTTP_ERROR] status=%s model=%s transport=%s error_body=%r (retrying without thinking)",
+                           error.ollama_status_code, payload.get("model"), transport, body)
+        else:
+            logger.exception(
+                "[OLLAMA_HTTP_ERROR] status=%s model=%s transport=%s error_body=%r",
+                getattr(response, "status_code", None), payload.get("model"), transport, body,
+            )
         raise
+
+
+# Models that told Ollama they cannot think (e.g. qwen2.5-coder, llama3.2). Each
+# Agent can use its own model, and the per-step Thinking policy (generation_profiles)
+# was written for Qwen3; a non-thinking model answers think=true with HTTP 400.
+# The first refusal is remembered for the life of the backend process, so later
+# calls for that model simply omit `think`.
+_MODELS_WITHOUT_THINKING: set[str] = set()
+
+
+def _is_unsupported_thinking(error: BaseException) -> bool:
+    return (getattr(error, "ollama_status_code", None) == 400
+            and "does not support thinking" in str(getattr(error, "ollama_error_body", "") or ""))
+
+
+def _is_unsupported_tools(error: BaseException) -> bool:
+    return (getattr(error, "ollama_status_code", None) == 400
+            and "does not support tools" in str(getattr(error, "ollama_error_body", "") or ""))
+
+
+def model_supports_thinking(model: str) -> bool:
+    """False once Ollama has refused Thinking for this model in this process."""
+    return str(model or "") not in _MODELS_WITHOUT_THINKING
+
+
+class ModelCapabilityError(RuntimeError):
+    """The configured model cannot do what this Agent needs; retrying will not help."""
 
 def ollama_api_root(base_url: str) -> str:
     return base_url.rstrip("/").removesuffix("/v1")
@@ -148,7 +182,97 @@ async def ollama_native_chat(
     num_ctx: int,
     on_delta=None,
 ) -> dict[str, Any]:
-    """Call native /api/chat and normalize its response to the app's OpenAI-shaped internal contract."""
+    """Call native /api/chat and normalize its response to the app's OpenAI-shaped internal contract.
+
+    A model without Thinking support gets the request again without `think`
+    (and every later request for it omits `think`). A model without tool
+    support raises ModelCapabilityError with a message that names the model.
+    """
+    model = str(request_body.get("model") or "")
+    if "think" in request_body and not model_supports_thinking(model):
+        request_body = {key: value for key, value in request_body.items() if key != "think"}
+    try:
+        return await _with_transient_retries(
+            lambda delta: _ollama_native_chat_once(client, base_url, request_body, num_ctx=num_ctx, on_delta=delta),
+            on_delta, model=model)
+    except Exception as error:
+        if _is_unsupported_thinking(error) and request_body.get("think"):
+            _MODELS_WITHOUT_THINKING.add(model)
+            logger.warning("[GENERATION] model=%s does not support Thinking; this and later requests run without it", model)
+            plain = {key: value for key, value in request_body.items() if key != "think"}
+            return await _ollama_native_chat_once(client, base_url, plain, num_ctx=num_ctx, on_delta=on_delta)
+        if _is_unsupported_tools(error):
+            raise ModelCapabilityError(
+                f"Model {model} does not support tool calling, so it cannot work as this Agent: every step of a task "
+                f"needs tool calls. Choose a model with tool support for this Agent in Agent Management "
+                f"(e.g. qwen3.5:4b or qwen2.5-coder). Ollama said: {getattr(error, 'ollama_error_body', '')}"
+            ) from error
+        raise
+
+
+# V2.22.5.3: Ollama's runner process can die mid-request (memory pressure on a small Mac, a runner
+# crash); Ollama answers 500 "…/completions: EOF" and starts a new runner on the next request. Like
+# the OpenAI and Anthropic SDKs, which retry connection errors and 5xx responses with backoff by
+# default, a transient failure is retried; a request that already streamed text to the user is not.
+TRANSIENT_RETRY_DELAYS = (3.0, 10.0)
+_PERMANENT_500 = ("requires more system memory", "not found", "invalid", "unsupported", "does not support")
+
+
+def is_transient_model_error(error: BaseException) -> bool:
+    """A failure a second attempt can fix: the connection broke, or Ollama's runner went away."""
+    import httpx
+    if isinstance(error, (httpx.ConnectError, httpx.RemoteProtocolError, httpx.ReadError, httpx.WriteError)):
+        return True
+    status = getattr(error, "ollama_status_code", None)
+    body = str(getattr(error, "ollama_error_body", "") or "").lower()
+    if status in (502, 503, 504):
+        return True
+    return status == 500 and not any(marker in body for marker in _PERMANENT_500)
+
+
+async def _with_transient_retries(call, on_delta, *, model: str):
+    import asyncio
+    streamed = False
+
+    async def delta(event):
+        nonlocal streamed
+        streamed = True
+        if on_delta:
+            await on_delta(event)
+
+    for attempt, wait in enumerate((*TRANSIENT_RETRY_DELAYS, None), start=1):
+        try:
+            return await call(delta if on_delta else None)
+        except Exception as error:
+            if wait is None or streamed or not is_transient_model_error(error):
+                raise
+            logger.warning("[OLLAMA_RETRY] model=%s attempt=%s failed with %s %s; retrying in %.0fs", model, attempt,
+                           type(error).__name__, str(getattr(error, "ollama_error_body", "") or error)[:200], wait)
+            await asyncio.sleep(wait)
+
+
+def friendly_model_error(error: BaseException, *, zh: bool) -> str:
+    """What to show the user instead of a raw HTTPStatusError."""
+    body = str(getattr(error, "ollama_error_body", "") or "")
+    if "requires more system memory" in body:
+        return ("本地模型内存不够，Ollama 没能加载它。请关掉一些占内存的程序后再试。" if zh else
+                "The local model needs more memory than is free; close some apps and try again.")
+    if is_transient_model_error(error):
+        return ("本地模型（Ollama）在处理这一步时中断了，自动重试两次仍未恢复。通常是内存紧张导致模型进程退出；"
+                "稍等片刻再发一次即可，项目进度不会丢。" if zh else
+                "The local model (Ollama) stopped while working on this step and did not recover after two retries. "
+                "This is usually memory pressure; send the message again in a moment. Project progress is kept.")
+    return f"{type(error).__name__}: {error}"
+
+
+async def _ollama_native_chat_once(
+    client: Any,
+    base_url: str,
+    request_body: dict[str, Any],
+    *,
+    num_ctx: int,
+    on_delta=None,
+) -> dict[str, Any]:
     payload = build_native_chat_payload(request_body, num_ctx)
     root = ollama_api_root(base_url)
     content_parts: list[str] = []

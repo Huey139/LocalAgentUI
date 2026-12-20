@@ -1,0 +1,100 @@
+[
+ {
+  "name": "create_project_discovery",
+  "description": {
+   "zh": "从对话开始一次项目需求澄清",
+   "en": "Start a project discovery from a conversation"
+  }
+ },
+ {
+  "name": "propose_project",
+  "description": {
+   "zh": "显示项目确认卡片",
+   "en": "Show a project confirmation card"
+  }
+ },
+ {
+  "name": "save_project_initiation_package",
+  "description": {
+   "zh": "保存立项方案",
+   "en": "Save the project initiation package"
+  }
+ },
+ {
+  "name": "submit_project_initiation_package",
+  "description": {
+   "zh": "提交立项方案审批",
+   "en": "Submit the package for approval"
+  }
+ },
+ {
+  "name": "create_project_task_plan",
+  "description": {
+   "zh": "写入项目的任务计划",
+   "en": "Write the task plan of a project"
+  }
+ },
+ {
+  "name": "start_or_resume_project_execution",
+  "description": {
+   "zh": "开始或继续执行项目",
+   "en": "Start or resume project execution"
+  }
+ },
+ {
+  "name": "delegate_to_specialist",
+  "description": {
+   "zh": "把一个小任务交给 Specialist",
+   "en": "Hand a bounded task to a Specialist"
+  }
+ },
+ {
+  "name": "list_projects",
+  "description": {
+   "zh": "列出项目",
+   "en": "List projects"
+  }
+ },
+ {
+  "name": "search_chat_history",
+  "description": {
+   "zh": "搜索之前的对话",
+   "en": "Search earlier chats"
+  }
+ },
+ {
+  "name": "get_chat_history",
+  "description": {
+   "zh": "读取某个对话的记录",
+   "en": "Read the history of a chat"
+  }
+ },
+ {
+  "name": "propose_project_knowledge",
+  "description": {
+   "zh": "提议项目知识，等待确认",
+   "en": "Propose project knowledge for confirmation"
+  }
+ },
+ {
+  "name": "propose_project_prompt_update",
+  "description": {
+   "zh": "提议修改项目 Prompt",
+   "en": "Propose a change to the project prompt"
+  }
+ },
+ {
+  "name": "list_database_tables",
+  "description": {
+   "zh": "列出数据库的表",
+   "en": "List database tables"
+  }
+ },
+ {
+  "name": "get_table_schema",
+  "description": {
+   "zh": "读取表结构",
+   "en": "Read a table's schema"
+  }
+ }
+]

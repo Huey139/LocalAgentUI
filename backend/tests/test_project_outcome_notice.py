@@ -95,7 +95,7 @@ def env(tmp_path, monkeypatch):
             state["calls"].append(kwargs["agent_id"])
             if kwargs["agent_id"] == "qa_agent":
                 return {"success": True, "content": state["qa_replies"].pop(0)}
-            (art_dir / "sales_report.xlsx").write_bytes(b"PK" + b"x" * 5000)
+            _real_xlsx(art_dir / "sales_report.xlsx", rows=200)
             (art_dir / "scripts").mkdir(exist_ok=True)
             (art_dir / "scripts" / "generate_report.py").write_text("print('ok')\n", encoding="utf-8")
             (art_dir / ".cache").write_text("hidden", encoding="utf-8")
@@ -114,6 +114,7 @@ def _chat_messages():
     return [{"role": r["role"], "content": r["content"], "metadata": json.loads(r["metadata_json"])} for r in rows]
 
 
+@pytest.mark.zh_ui
 def test_completed_project_posts_deliverables_to_chat(env):
     orchestrator, state = env
     asyncio.run(orchestrator._run_execution_worker(PROJECT_ID))
@@ -141,8 +142,10 @@ def test_completed_project_posts_deliverables_to_chat(env):
     assert notice["metadata"]["project_folder"].endswith(f"workspaces/{PROJECT_ID}/artifacts")
     assert notice["metadata"]["project_folder"] in notice["content"]
     actions = notice["metadata"]["ui_actions"]
-    assert [a["target"] for a in actions] == ["artifacts", "workspace"]
-    assert all(a["type"] == "project.open_folder" and a["project_id"] == PROJECT_ID for a in actions)
+    assert actions[0] == {"type": "project.save_playbook", "project_id": PROJECT_ID, "label": "保存为 Playbook"}
+    folders = actions[1:]
+    assert [a["target"] for a in folders] == ["artifacts", "workspace"]
+    assert all(a["type"] == "project.open_folder" and a["project_id"] == PROJECT_ID for a in folders)
 
     # Posting again for the same run is a no-op.
     assert orchestrator._post_project_chat_notice(PROJECT_ID, "completed") is False
@@ -151,15 +154,16 @@ def test_completed_project_posts_deliverables_to_chat(env):
 
 def test_blocked_qa_posts_pause_notice_and_resume_reruns_qa(env):
     orchestrator, state = env
-    state["qa_replies"] = ["I could not decide.", MALFORMED_PASS]
+    # QA without a verdict is retried once automatically; two in a row pause the run.
+    state["qa_replies"] = ["I could not decide.", "Still undecided.", MALFORMED_PASS]
     asyncio.run(orchestrator._run_execution_worker(PROJECT_ID))
 
     with database.connect() as conn:
         task = conn.execute("SELECT status,qa_status FROM sys_tasks WHERE id='t1'").fetchone()
         workflow = conn.execute("SELECT status FROM sys_workflow_runs WHERE id='wf-1'").fetchone()
-    assert (task["status"], task["qa_status"]) == ("under_review", "in_progress")
+    assert (task["status"], task["qa_status"]) == ("under_review", "pending")
     assert workflow["status"] == "waiting_review"
-    assert any(m["metadata"].get("notice_kind") == "waiting_review" for m in _chat_messages())
+    assert any(m["metadata"].get("notice_kind") == "qa_blocked" for m in _chat_messages())
 
     # The Specialist job is found as the QA target (not the QA job sharing its execution id).
     targets = orchestrator._pending_qa_targets(PROJECT_ID)
@@ -242,11 +246,12 @@ def test_notice_goes_to_most_recently_used_project_chat(env):
     assert [r["chat_id"] for r in rows] == ["newer-chat"]
 
 
+@pytest.mark.zh_ui
 def test_pause_notice_has_resume_button_and_button_resumes(env):
     orchestrator, state = env
-    state["qa_replies"] = ["no verdict", MALFORMED_PASS]
+    state["qa_replies"] = ["no verdict", "no verdict again", MALFORMED_PASS]
     asyncio.run(orchestrator._run_execution_worker(PROJECT_ID))
-    pause = [m for m in _chat_messages() if m["metadata"].get("notice_kind") == "waiting_review"][0]
+    pause = [m for m in _chat_messages() if m["metadata"].get("notice_kind") == "qa_blocked"][0]
     assert pause["metadata"]["ui_actions"][0] == {"type": "project.resume", "project_id": PROJECT_ID, "label": "继续执行"}
 
     async def click():
@@ -272,3 +277,13 @@ def test_main_injects_live_execution_state():
     from pathlib import Path
     source = (Path(__file__).resolve().parents[1] / "main.py").read_text(encoding="utf-8")
     assert "LIVE PROJECT EXECUTION STATE" in source and "project_execution_state(" in source
+
+
+def _real_xlsx(path, rows=3):
+    from openpyxl import Workbook
+    workbook = Workbook()
+    sheet = workbook.active
+    sheet.append(["region", "amount"])
+    for index in range(rows):
+        sheet.append([f"r{index}", index + 1])
+    workbook.save(path)

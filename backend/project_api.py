@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
 import sqlite3
@@ -9,12 +10,14 @@ from typing import Any
 from fastapi import APIRouter, HTTPException, Query
 from pydantic import BaseModel, Field
 
+from .services import task_spec
 from .database import connect, new_id, now_iso
 from .project_prompts import (initialise_project_prompt, get_project_prompt, update_project_prompt, activate_project_prompt, list_project_prompt_versions, read_project_prompt_version, rollback_project_prompt)
 from .governance.approval_manager import ApprovalManager, ProjectLifecycle
 from .agents.agent_registry import AgentRegistry
 
 router = APIRouter(prefix="/api/v1", tags=["Project Management"])
+logger = logging.getLogger(__name__)
 
 PROJECT_STATUSES = {"planning", "active", "on_hold", "completed", "closed", "cancelled"}
 TASK_STATUSES = {"not_started", "in_progress", "blocked", "under_review", "rework_required", "completed", "cancelled"}
@@ -69,6 +72,8 @@ class TaskUpdate(BaseModel):
     required_capabilities: list[str] | None = Field(default=None, max_length=30)
     required_tools: list[str] | None = Field(default=None, max_length=30)
     output_summary: str | None = None
+    spec: dict[str, Any] | None = None
+    reset_for_rerun: bool | None = None
     change_reason: str | None = Field(default=None, max_length=1200)
 
 class TaskQualityReviewPayload(BaseModel):
@@ -808,16 +813,20 @@ def update_project(project_id: str, payload: ProjectUpdate):
     return project_result
 
 
-_PLAN_FILE_RE = re.compile(r"[^\s/\\:*?\"<>|，。；、（）()\[\]]+\.(?:xlsx|csv|json|txt|md)\b", re.IGNORECASE)
+_PLAN_FILE_RE = re.compile(r"[^\s/\\:*?\"<>|，。；、（）()\[\]]+\.(?:xlsx|xlsm|csv|json|txt|md|py|ipynb|pdf|docx|pptx|png|jpe?g|svg|html|zip|parquet|sql)\b", re.IGNORECASE)
+# A plan this much over the limit is a multi-phase project: merging would make Tasks too heavy.
+_PHASE_MARGIN = 4
+# One Task carrying this many files is too much for one Specialist run.
+_MAX_FILES_SINGLE_TASK = 4
 _QA_CAPABILITIES = {"quality_assurance", "data_validation", "quality_check", "file_validation", "excel_inspect", "final_review", "deliverable_review"}
 _QA_NAME_RE = re.compile(r"(\bqa\b|quality|质检|质量|验收|校验|审核|测试)", re.IGNORECASE)
 
 
 def _max_plan_tasks() -> int:
     try:
-        value = int(os.getenv("LOCAL_AGENT_MAX_PLAN_TASKS", "6"))
+        value = int(os.getenv("LOCAL_AGENT_MAX_PLAN_TASKS", "8"))
     except (TypeError, ValueError):
-        value = 6
+        value = 8
     return max(1, value)
 
 
@@ -828,14 +837,81 @@ def _is_qa_plan_item(item: dict[str, Any]) -> bool:
     return bool(_QA_NAME_RE.search(f"{item.get('task_key', '')} {item.get('name', '')}"))
 
 
+def _plan_files(item: dict[str, Any]) -> list[str]:
+    return [str(value) for value in (item.get("deliverables") or []) if _PLAN_FILE_RE.search(str(value))]
+
+
+def _merge_suggestions(normalized: list[dict[str, Any]], dependency_rows: list[dict[str, Any]], count: int) -> list[tuple[str, str]]:
+    """Pairs (keep, merge_into_keep) that shrink the plan by ``count`` with the least disruption.
+
+    A good pair is a step and the single step that follows it (B depends only on A,
+    nothing else depends on A); QA Tasks are never merged. Plain neighbours fill in
+    when there are not enough chain pairs.
+    """
+    qa = {item["task_key"] for item in normalized if _is_qa_plan_item(item)}
+    names = {item["task_key"]: item for item in normalized}
+    prerequisites: dict[str, set[str]] = {}
+    dependents: dict[str, set[str]] = {}
+    for edge in dependency_rows:
+        prerequisites.setdefault(edge.get("task_key"), set()).add(edge.get("depends_on"))
+        dependents.setdefault(edge.get("depends_on"), set()).add(edge.get("task_key"))
+    candidates = []
+    for item in normalized:
+        b = item["task_key"]
+        before = prerequisites.get(b, set())
+        if b in qa or len(before) != 1:
+            continue
+        a = next(iter(before))
+        if a in qa or a not in names or dependents.get(a, set()) != {b}:
+            continue
+        candidates.append((len(_plan_files(names[a])) + len(_plan_files(item)), a, b))
+    order = [item["task_key"] for item in normalized if item["task_key"] not in qa]
+    candidates += [(99, a, b) for a, b in zip(order, order[1:])]
+    chosen: list[tuple[str, str]] = []
+    used: set[str] = set()
+    for _, a, b in sorted(candidates, key=lambda entry: entry[0]):
+        if len(chosen) >= count:
+            break
+        if a in used or b in used:
+            continue
+        chosen.append((a, b))
+        used.update((a, b))
+    return chosen
+
+
 def _validate_plan_shape(normalized: list[dict[str, Any]], dependency_rows: list[dict[str, Any]], skip_keys: set[str] | None = None) -> None:
     """D1: reject plans small local models get wrong; auto-repair what is safe to repair.
 
     Mutates dependency_rows in place to add missing QA dependencies.
     """
+    from .core.language import pick
     limit = _max_plan_tasks()
-    if len(normalized) > limit:
-        raise HTTPException(400, f"任务数 {len(normalized)} 超过上限。请合并为不超过 {limit} 个任务：同一个文件由一个任务一次生成，数据生成、计算和写文件合并为一个任务，最后加一个 QA 任务。")
+    total = len(normalized)
+    if total > limit + _PHASE_MARGIN:
+        raise HTTPException(400, pick(
+            f"任务数 {total} 远超上限 {limit}，硬合并会让单个任务过重。不要再合并，也先不要创建计划：告诉用户这个项目建议分期实现，"
+            f"给出分期方案（每期不超过 {limit} 个任务，每期有自己的交付文件，写明第一期做什么），等用户同意后只为第一期创建计划。",
+            f"{total} tasks is far over the limit of {limit}; merging would make single tasks too heavy. Do not merge and do not create the plan yet: "
+            f"tell the user this project should be delivered in phases, propose the phases (at most {limit} tasks each, each with its own deliverable files, "
+            "say what phase 1 does), and once the user agrees create the plan for phase 1 only."))
+    if total > limit:
+        names = {item["task_key"]: item["name"] for item in normalized}
+        pairs = _merge_suggestions(normalized, dependency_rows, total - limit)
+        merges_zh = "；".join(f"把「{names[b]}」并入「{names[a]}」（交付文件归到合并后的任务）" for a, b in pairs)
+        merges_en = "; ".join(f"merge \"{names[b]}\" into \"{names[a]}\" (its deliverable files move with it)" for a, b in pairs)
+        raise HTTPException(400, pick(
+            f"任务数 {total} 超过上限 {limit}，只需要减少 {total - limit} 个：{merges_zh}。其余任务原样保留，保留最后的 QA 任务做整体验收；"
+            f"不要把所有任务合成一个。如果这样合并后单个任务太重，就改为建议用户分期实现。",
+            f"{total} tasks is over the limit of {limit}; remove only {total - limit}: {merges_en}. Keep every other task as it is and keep the final QA task "
+            "for the overall check; never merge everything into one task. If a merged task would be too heavy, suggest delivering the project in phases instead."))
+    work_items = [item for item in normalized if not _is_qa_plan_item(item)]
+    if len(work_items) == 1 and len(_plan_files(work_items[0])) > _MAX_FILES_SINGLE_TASK:
+        files = _plan_files(work_items[0])
+        raise HTTPException(400, pick(
+            f"「{work_items[0]['name']}」一个任务要产出 {len(files)} 个文件，一个 Specialist 一次做不完。按交付文件拆成 3 到 {limit} 个任务"
+            "（每个任务 1 到 2 个文件，后面的任务依赖前面的），最后加一个 QA 任务做整体验收。",
+            f"\"{work_items[0]['name']}\" alone produces {len(files)} files, too much for one Specialist run. Split it by deliverable into 3 to {limit} tasks "
+            "(1-2 files each, later tasks depending on earlier ones) and end with one QA task for the overall check."))
     qa_keys = {item["task_key"] for item in normalized if _is_qa_plan_item(item)}
     no_output = [
         item["name"] for item in normalized
@@ -863,10 +939,109 @@ def _validate_plan_shape(normalized: list[dict[str, Any]], dependency_rows: list
             dependency_rows.append({"task_key": qa_key, "depends_on": key})
 
 
-def create_project_task_plan(project_id: str, tasks_payload: list[dict[str, Any]], dependencies_payload: list[dict[str, str]] | None = None, change_summary: str = "Initial project task breakdown", replace_existing: bool = False) -> dict[str, Any]:
+def _normalize_dependency_rows(rows: Any, tasks: list[dict[str, Any]]) -> list[dict[str, str]]:
+    """Flatten dependency edges into one {task_key, depends_on} pair per prerequisite.
+
+    Models naturally write a task that waits for several others as
+    ``{"task_key": "T4", "depends_on": ["T2", "T3"]}`` (or put ``depends_on`` on
+    the task itself). Both are accepted instead of failing with a TypeError,
+    which used to make the model drop dependencies when it retried.
+    """
+    def as_list(value: Any) -> list[str]:
+        if isinstance(value, (list, tuple, set)):
+            return [str(item).strip() for item in value if str(item or "").strip()]
+        text = str(value or "").strip()
+        if not text:
+            return []
+        return [part.strip() for part in re.split(r"[,，、]", text) if part.strip()]
+
+    edges: list[dict[str, str]] = []
+    seen: set[tuple[str, str]] = set()
+
+    def add(task_keys: Any, prerequisites: Any) -> None:
+        for task_key in as_list(task_keys):
+            for prerequisite in as_list(prerequisites):
+                if (task_key, prerequisite) not in seen:
+                    seen.add((task_key, prerequisite))
+                    edges.append({"task_key": task_key, "depends_on": prerequisite})
+
+    for edge in rows or []:
+        if isinstance(edge, dict):
+            add(edge.get("task_key"), edge.get("depends_on") or edge.get("depends_on_task_key"))
+    for item in tasks:
+        if item.get("depends_on"):
+            add(item["task_key"], item.get("depends_on"))
+    return edges
+
+
+def _plan_context_files(project_id: str) -> tuple[set[str], dict[str, dict[str, Any]]]:
+    """Files a plan may read without a producing Task (uploads and existing artifacts) and facts about them."""
+    from .orchestration.project_orchestrator import _project_artifact_dir, _project_input_files
+    try:
+        uploads = _project_input_files(project_id)
+    except Exception:
+        uploads = []
+    names = {path.name for path in uploads}
+    try:
+        folder = _project_artifact_dir(project_id)
+        if folder.is_dir():
+            names |= {path.name for path in folder.iterdir() if path.is_file() and not path.name.startswith(".")}
+    except Exception:
+        pass
+    # V2.22.3.0: inputs confirmed on the project card are already in the project folder.
+    try:
+        from .orchestration.project_orchestrator import _bound_input_names
+        folder = _project_artifact_dir(project_id)
+        bound = [folder / name for name in _bound_input_names(project_id) if (folder / name).is_file()]
+    except Exception:
+        bound = []
+    return names, task_spec.data_facts([*uploads, *[path for path in bound if path.name not in {u.name for u in uploads}]])
+
+
+def plan_problems(project_id: str, tasks_payload: list[dict[str, Any]]) -> dict[str, list[str]]:
+    """V2.22.4.0: check a plan without saving it. Problems grouped by task_key ("" = plan-wide)."""
+    items: list[dict[str, Any]] = []
+    for index, raw in enumerate(tasks_payload):
+        item = dict(raw or {})
+        item["task_key"] = str(item.get("task_key") or item.get("name") or f"task_{index + 1}").strip()
+        item["name"] = str(item.get("name") or item["task_key"]).strip()
+        item["spec"] = task_spec.spec_from_task_payload(item)
+        item["deliverables"] = item.get("deliverables") or task_spec.deliverables_from_spec(item["spec"])
+        item["required_capabilities"] = item.get("required_capabilities") or []
+        items.append(item)
+    grouped: dict[str, list[str]] = {}
+    labels = {f"Task {item['task_key']} ({item['name']})": item["task_key"] for item in items}
+    for problem in task_spec.validate_plan_specs(items, *_plan_context_files(project_id)):   # blocking rules only
+        key = next((task_key for label, task_key in labels.items() if problem.startswith(label)), "")
+        grouped.setdefault(key, []).append(problem)
+    return grouped
+
+
+def _json_list_argument(value: Any, name: str) -> list[Any]:
+    """A list, or a JSON string holding one; anything else is a clear 400."""
+    if isinstance(value, str):
+        try:
+            value = json.loads(value)
+        except json.JSONDecodeError as exc:
+            raise HTTPException(400, f"{name} 必须是 JSON 数组（list），收到的是无法解析的字符串：{exc.msg}（位置 {exc.pos}）") from exc
+    if isinstance(value, dict):
+        value = [value]
+    if value is None:
+        return []
+    if not isinstance(value, list):
+        raise HTTPException(400, f"{name} 必须是 JSON 数组（list），收到的是 {type(value).__name__}")
+    return value
+
+
+def create_project_task_plan(project_id: str, tasks_payload: list[dict[str, Any]], dependencies_payload: list[dict[str, str]] | None = None, change_summary: str = "Initial project task breakdown", replace_existing: bool = False,
+                             approach: str | None = None, require_spec: bool = False) -> dict[str, Any]:
     """Persist a task plan atomically; explicit full replans supersede old tasks without deleting history."""
     if not project_id:
         raise HTTPException(400, "当前 Chat 未绑定正式 Project，不能写入项目 Task 表")
+    # V2.21.1.1: a model sometimes sends tasks/dependencies as a JSON string. len() of the
+    # string was compared with 100 and the plan was refused as "more than 100 tasks".
+    tasks_payload = _json_list_argument(tasks_payload, "tasks")
+    dependencies_payload = _json_list_argument(dependencies_payload, "dependencies") if dependencies_payload else dependencies_payload
     if not tasks_payload:
         raise HTTPException(400, "Task Plan 至少需要包含一个任务")
     if len(tasks_payload) > 100:
@@ -887,13 +1062,14 @@ def create_project_task_plan(project_id: str, tasks_payload: list[dict[str, Any]
         # Smaller/local models frequently omit fields even when the schema requests them.
         item["description"] = str(item.get("description") or "")
         item["completion_criteria"] = str(item.get("completion_criteria") or f"Complete the {name} task and provide its agreed deliverables.")
-        item["deliverables"] = item.get("deliverables") or []
+        item["spec"] = task_spec.spec_from_task_payload(item)
+        item["deliverables"] = item.get("deliverables") or task_spec.deliverables_from_spec(item["spec"])
         item["required_capabilities"] = item.get("required_capabilities") or []
         item["required_tools"] = item.get("required_tools") or []
         keys.add(key)
         normalized.append(item)
 
-    dependency_rows = list(dependencies_payload or [])
+    dependency_rows = _normalize_dependency_rows(dependencies_payload, normalized)
     if not dependency_rows:
         # Smaller local models often express sequencing with parent_task_key but omit
         # the separate dependency array. Preserve the hierarchy and materialise those
@@ -902,6 +1078,19 @@ def create_project_task_plan(project_id: str, tasks_payload: list[dict[str, Any]
             {"task_key": item["task_key"], "depends_on": str(item.get("parent_task_key"))}
             for item in normalized if item.get("parent_task_key")
         ]
+    # V2.21.0.0: a Task waits for the Task that produces each of its inputs.
+    for edge in task_spec.spec_dependencies(normalized):
+        if edge not in dependency_rows and {"task_key": edge["depends_on"], "depends_on": edge["task_key"]} not in dependency_rows:
+            dependency_rows.append(edge)
+    plan_files = _plan_context_files(project_id)
+    if require_spec:
+        # V2.22.5.0: only problems that make the plan impossible to execute block it.
+        problems = task_spec.validate_plan_specs(normalized, *plan_files)
+        if problems:
+            raise HTTPException(400, "The Task Plan cannot be executed as written. Fix these and call "
+                                     "create_project_task_plan again with the complete plan:\n- " + "\n- ".join(problems[:20]))
+    # Everything else becomes notes on the Tasks; checks the system cannot run are dropped.
+    task_spec.apply_plan_review(normalized, *plan_files)
     for edge in dependency_rows:
         if edge.get("task_key") not in keys or edge.get("depends_on") not in keys:
             raise HTTPException(400, "任务依赖引用了不存在的 task_key")
@@ -930,6 +1119,8 @@ def create_project_task_plan(project_id: str, tasks_payload: list[dict[str, Any]
     with connect() as conn:
         if not conn.execute("SELECT 1 FROM sys_projects WHERE id=?", (project_id,)).fetchone():
             raise HTTPException(404, "当前 Chat 关联的 Project 不存在")
+        if approach and approach.strip():
+            conn.execute("UPDATE sys_projects SET planning_approach=?,updated_at=? WHERE id=?", (approach.strip()[:4000], stamp, project_id))
         existing_rows = conn.execute("SELECT id,name,status FROM sys_tasks WHERE project_id=?", (project_id,)).fetchall()
         if replace_existing:
             # Preserve all historical Task/Job/QA rows. Retire old active Tasks and
@@ -959,12 +1150,13 @@ def create_project_task_plan(project_id: str, tasks_payload: list[dict[str, Any]
             task_id = new_id()
             priority = str(item.get("priority") or "medium")
             _check_priority(priority)
-            conn.execute("""INSERT INTO sys_tasks(id,project_id,parent_task_id,name,description,priority,planned_start,planned_due,estimated_duration_minutes,completion_criteria,deliverables_json,required_capabilities_json,required_tools_json,created_at,updated_at)
-                VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""", (
+            conn.execute("""INSERT INTO sys_tasks(id,project_id,parent_task_id,name,description,priority,planned_start,planned_due,estimated_duration_minutes,completion_criteria,deliverables_json,required_capabilities_json,required_tools_json,spec_json,created_at,updated_at)
+                VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""", (
                 task_id, project_id, None, name, item["description"], priority,
                 item.get("planned_start"), item.get("planned_due"), item.get("estimated_duration_minutes"),
                 item["completion_criteria"], json.dumps(item["deliverables"], ensure_ascii=False),
-                json.dumps(item["required_capabilities"], ensure_ascii=False), json.dumps(item["required_tools"], ensure_ascii=False), stamp, stamp))
+                json.dumps(item["required_capabilities"], ensure_ascii=False), json.dumps(item["required_tools"], ensure_ascii=False),
+                json.dumps(item["spec"], ensure_ascii=False), stamp, stamp))
             created[key] = task_id
             created_new.append(task_id)
             _log(conn, "task.created_from_plan", project_id, task_id, details={"name": name, "task_key": key})
@@ -986,9 +1178,9 @@ def create_project_task_plan(project_id: str, tasks_payload: list[dict[str, Any]
 
         if replace_existing:
             placeholders = ",".join("?" for _ in created_new)
-            task_rows = [dict(row) for row in conn.execute(f"SELECT * FROM sys_tasks WHERE id IN ({placeholders}) ORDER BY created_at,id", tuple(created_new)).fetchall()]
+            task_rows = [dict(row) for row in conn.execute(f"SELECT * FROM sys_tasks WHERE id IN ({placeholders}) ORDER BY created_at,rowid", tuple(created_new)).fetchall()]
         else:
-            task_rows = [dict(row) for row in conn.execute("SELECT * FROM sys_tasks WHERE project_id=? ORDER BY created_at,id", (project_id,)).fetchall()]
+            task_rows = [dict(row) for row in conn.execute("SELECT * FROM sys_tasks WHERE project_id=? ORDER BY created_at,rowid", (project_id,)).fetchall()]
         dep_rows = [dict(row) for row in conn.execute("SELECT d.* FROM sys_task_dependencies d JOIN sys_tasks t ON t.id=d.task_id WHERE t.project_id=?", (project_id,)).fetchall()]
         previous = conn.execute("SELECT id,version FROM sys_project_plan_versions WHERE project_id=? AND plan_type='task_plan' ORDER BY version DESC LIMIT 1", (project_id,)).fetchone()
         if not created_new and new_dependency_count == 0:
@@ -1016,7 +1208,7 @@ def create_project_task_plan(project_id: str, tasks_payload: list[dict[str, Any]
 def list_project_tasks(project_id: str):
     with connect() as conn:
         if not conn.execute("SELECT 1 FROM sys_projects WHERE id=?", (project_id,)).fetchone(): raise HTTPException(404, "项目不存在")
-        rows = conn.execute("""SELECT t.*, (SELECT a.name FROM sys_task_assignments x JOIN sys_agents a ON a.id=x.agent_id WHERE x.task_id=t.id AND x.assignment_type='primary' AND x.unassigned_at IS NULL LIMIT 1) AS assigned_agent FROM sys_tasks t WHERE t.project_id=? ORDER BY t.created_at""", (project_id,)).fetchall()
+        rows = conn.execute("""SELECT t.*, (SELECT a.name FROM sys_task_assignments x JOIN sys_agents a ON a.id=x.agent_id WHERE x.task_id=t.id AND x.assignment_type='primary' AND x.unassigned_at IS NULL LIMIT 1) AS assigned_agent FROM sys_tasks t WHERE t.project_id=? ORDER BY t.created_at,t.rowid""", (project_id,)).fetchall()
     return [dict(r) for r in rows]
 
 @router.post("/tasks", status_code=201)
@@ -1095,6 +1287,44 @@ def create_task_quality_review(task_id: str, payload: TaskQualityReviewPayload):
         return {"review_id": review_id, "task_id": task_id, "qa_status": "passed" if payload.decision == "pass" else "failed" if payload.decision == "fail" else "in_progress", "task_status": "completed" if payload.decision == "pass" else "rework_required" if payload.decision == "fail" else "under_review"}
 
 
+def _retire_saved_script(project_id: str, task_id: str) -> None:
+    """A reset Task starts from its new description, not by patching the old script."""
+    try:
+        from .orchestration.project_orchestrator import _project_artifact_dir
+        folder = _project_artifact_dir(project_id) / ".scripts" / task_id
+        if folder.is_dir():
+            folder.rename(folder.with_name(f"{task_id}-retired-{now_iso().replace(':', '').replace('+', '_')}"))
+    except Exception:
+        logger.exception("Could not retire the saved script of task %s", task_id)
+
+
+def _invalidate_downstream(conn, project_id: str, task_id: str) -> list[dict[str, Any]]:
+    """V2.22.0.0: a Task that runs again changes its outputs, so every Task that used them
+    (directly or further down) must run again too. Running Tasks are left alone."""
+    edges = conn.execute("SELECT d.task_id,d.depends_on_task_id FROM sys_task_dependencies d JOIN sys_tasks t ON t.id=d.task_id WHERE t.project_id=?",
+                         (project_id,)).fetchall()
+    downstream: set[str] = set()
+    frontier = {task_id}
+    while frontier:
+        nxt = {edge["task_id"] for edge in edges if edge["depends_on_task_id"] in frontier} - downstream - {task_id}
+        downstream |= nxt
+        frontier = nxt
+    reset: list[dict[str, Any]] = []
+    stamp = now_iso()
+    for row in conn.execute(f"SELECT id,name,status,qa_required FROM sys_tasks WHERE id IN ({','.join('?' * len(downstream))})",
+                            tuple(downstream)).fetchall() if downstream else []:
+        if row["status"] in {"not_started", "in_progress", "cancelled"}:
+            continue
+        conn.execute("UPDATE sys_tasks SET status='not_started',qa_status=?,retry_count=0,actual_completion=NULL,updated_at=? WHERE id=?",
+                     ("not_tested" if row["qa_required"] else "not_required", stamp, row["id"]))
+        _retire_saved_script(project_id, row["id"])
+        _log(conn, "task.reset_for_rerun", project_id, row["id"], details={"because": task_id})
+        reset.append({"task_id": row["id"], "name": row["name"], "previous_status": row["status"]})
+    if reset:
+        _log(conn, "task.downstream_reset", project_id, task_id, details={"reset": reset})
+    return reset
+
+
 @router.patch("/tasks/{task_id}")
 def update_task(task_id: str, payload: TaskUpdate):
     values = payload.model_dump(exclude_unset=True)
@@ -1105,9 +1335,25 @@ def update_task(task_id: str, payload: TaskUpdate):
         current = conn.execute("SELECT * FROM sys_tasks WHERE id=?", (task_id,)).fetchone()
         if not current: raise HTTPException(404, "任务不存在")
         change_reason = values.pop("change_reason", None) or "Task updated during Rolling Planning"
-        planning_fields = {"name", "description", "parent_task_id", "priority", "planned_start", "planned_due", "estimated_duration_minutes", "completion_criteria", "deliverables", "required_capabilities", "required_tools"}
+        reset_for_rerun = bool(values.pop("reset_for_rerun", False))
+        if "spec" in values:
+            # V2.21.0.0: the structured specification, edited on the Tasks page or by the Main Agent.
+            spec = task_spec.normalize_spec(values.pop("spec"))
+            values["spec_json"] = json.dumps(spec, ensure_ascii=False)
+            if "deliverables" not in values and spec.get("outputs"):
+                values["deliverables"] = task_spec.deliverables_from_spec(spec)
+        planning_fields = {"name", "description", "parent_task_id", "priority", "planned_start", "planned_due", "estimated_duration_minutes", "completion_criteria", "deliverables", "required_capabilities", "required_tools", "spec_json"}
         changed_planning_fields = planning_fields.intersection(values)
-        if current["status"] == "completed" and changed_planning_fields:
+        if reset_for_rerun:
+            if current["status"] == "in_progress":
+                raise HTTPException(409, "Stop the project before resetting a running task.")
+            values["status"] = "not_started"
+            values["qa_status"] = "not_tested" if current["qa_required"] else "not_required"
+            values["retry_count"] = 0
+            _retire_saved_script(current["project_id"], task_id)
+            # V2.22.5.4: files written before this point belong to the previous run of the Task.
+            _log(conn, "task.reset_for_rerun", current["project_id"], task_id, details={"reason": change_reason})
+        if current["status"] == "completed" and changed_planning_fields and not reset_for_rerun:
             raise HTTPException(409, "已完成任务的规划信息和历史记录不可覆盖；请创建后续任务或修订未完成任务")
         before_task = dict(current)
         if values.get("parent_task_id"):
@@ -1144,7 +1390,7 @@ def update_task(task_id: str, payload: TaskUpdate):
         conn.execute(f"UPDATE sys_tasks SET {assignments} WHERE id=?", (*values.values(), task_id))
         _log(conn, "task.updated", current["project_id"], task_id, details=values)
         if changed_planning_fields:
-            all_tasks = [dict(item) for item in conn.execute("SELECT * FROM sys_tasks WHERE project_id=? ORDER BY created_at,id", (current["project_id"],)).fetchall()]
+            all_tasks = [dict(item) for item in conn.execute("SELECT * FROM sys_tasks WHERE project_id=? ORDER BY created_at,rowid", (current["project_id"],)).fetchall()]
             all_dependencies = [dict(item) for item in conn.execute("SELECT d.* FROM sys_task_dependencies d JOIN sys_tasks t ON t.id=d.task_id WHERE t.project_id=?", (current["project_id"],)).fetchall()]
             task_by_id = {item["id"]: item for item in all_tasks}
             impacted = {task_id}
@@ -1169,8 +1415,29 @@ def update_task(task_id: str, payload: TaskUpdate):
             after_task = dict(conn.execute("SELECT * FROM sys_tasks WHERE id=?", (task_id,)).fetchone())
             conn.execute("INSERT INTO sys_plan_change_logs(id,project_id,plan_version_id,change_type,reason,before_json,after_json,impacted_task_ids_json,approval_status,created_at) VALUES(?,?,?,'rolling_task_revision',?,?,?,?,?,?)", (new_id(),current["project_id"],version_id,change_reason,json.dumps(before_task,ensure_ascii=False),json.dumps(after_task,ensure_ascii=False),json.dumps(sorted(impacted)),"pending" if high_impact else "not_required",revision_stamp))
             _log(conn, "task_plan.rolling_revision", current["project_id"], task_id, details={"version":next_version,"status":revision_status,"impacted_task_ids":sorted(impacted)})
+        invalidated: list[dict[str, Any]] = []
+        if reset_for_rerun:
+            invalidated = _invalidate_downstream(conn, current["project_id"], task_id)
         row = conn.execute("SELECT * FROM sys_tasks WHERE id=?", (task_id,)).fetchone()
-    return dict(row)
+    result = dict(row)
+    if reset_for_rerun:
+        # V2.22.0.0: what changed, so the Main Agent can check the action did what it meant.
+        result["downstream_reset"] = invalidated
+    return result
+
+_QA_WORK_RE = re.compile(r"\bQA\b|quality assurance|quality check|\bverif(y|ication)\b|\bvalidat(e|ion)\b|acceptance|验收|质检|质量检查|质量保证|核对|校验|检查交付", re.IGNORECASE)
+
+
+def _is_qa_work(task) -> bool:
+    """A Task whose work is checking other Tasks' results (the final QA), by its name and goal."""
+    if not task:
+        return False
+    try:
+        goal = str((json.loads(task["spec_json"] or "{}") or {}).get("goal") or "")
+    except (TypeError, json.JSONDecodeError):
+        goal = ""
+    return bool(_QA_WORK_RE.search(" ".join([str(task["name"] or ""), goal])))
+
 
 @router.post("/tasks/{task_id}/assign")
 def assign_task(task_id: str, payload: AssignmentCreate):
@@ -1189,7 +1456,17 @@ def assign_task(task_id: str, payload: AssignmentCreate):
         agent = conn.execute("SELECT * FROM sys_agents WHERE id=?", (agent_id,)).fetchone()
         if not agent: raise HTTPException(404, "Agent 不存在")
         if agent["status"] == "disabled": raise HTTPException(409, "不能分配已禁用的 Agent")
+        task_row = conn.execute("SELECT name,description,spec_json,qa_required,qa_status FROM sys_tasks WHERE id=?", (task_id,)).fetchone()
+        if payload.assignment_type == "primary" and agent["role"] == "qa_agent" and not _is_qa_work(task_row):
+            # V2.21.1.4: after a QA failure the Main Agent made the QA Agent the executor of
+            # the coffee T4 regression; the Task then ran without any QA at all.
+            raise HTTPException(409, "QA Agent 只负责核对，不能执行这个任务：它要产出分析结果，请指派给 Specialist（如 Data Analyst）。"
+                                     "任务完成后 QA Agent 会自动独立核对。QA 不通过时，应修改任务说明或规格后重置重跑，而不是改派给 QA Agent。")
         if payload.assignment_type == "primary":
+            previous = conn.execute("SELECT a.role FROM sys_task_assignments ta JOIN sys_agents a ON a.id=ta.agent_id WHERE ta.task_id=? AND ta.assignment_type='primary' AND ta.unassigned_at IS NULL", (task_id,)).fetchone()
+            if previous and previous["role"] == "qa_agent" and agent["role"] != "qa_agent" and task_row and not int(task_row["qa_required"] or 0):
+                # The QA requirement was dropped only because the QA Agent was doing the work.
+                conn.execute("UPDATE sys_tasks SET qa_required=1,qa_status='not_tested',updated_at=? WHERE id=?", (now_iso(), task_id))
             conn.execute("UPDATE sys_task_assignments SET unassigned_at=? WHERE task_id=? AND assignment_type='primary' AND unassigned_at IS NULL", (now_iso(),task_id))
         conn.execute("INSERT INTO sys_task_assignments(id,task_id,agent_id,assignment_type,assigned_at,team_member_id) VALUES(?,?,?,?,?,?)", (new_id(),task_id,agent_id,payload.assignment_type,now_iso(),payload.team_member_id))
         conn.execute("UPDATE sys_agents SET status='assigned',updated_at=? WHERE id=? AND status='available'", (now_iso(),agent_id))
@@ -1211,7 +1488,7 @@ def add_task_dependency(task_id: str, payload: DependencyCreate):
         try:
             conn.execute("INSERT INTO sys_task_dependencies(id,task_id,depends_on_task_id,created_at) VALUES(?,?,?,?)", (new_id(),task_id,payload.depends_on_task_id,now_iso()))
         except sqlite3.IntegrityError as exc: raise HTTPException(409, "该依赖关系已经存在") from exc
-        tasks_snapshot = [dict(row) for row in conn.execute("SELECT * FROM sys_tasks WHERE project_id=? ORDER BY created_at,id", (task["project_id"],)).fetchall()]
+        tasks_snapshot = [dict(row) for row in conn.execute("SELECT * FROM sys_tasks WHERE project_id=? ORDER BY created_at,rowid", (task["project_id"],)).fetchall()]
         dependency_snapshot = [dict(row) for row in conn.execute("SELECT d.* FROM sys_task_dependencies d JOIN sys_tasks t ON t.id=d.task_id WHERE t.project_id=?", (task["project_id"],)).fetchall()]
         previous = conn.execute("SELECT id,version FROM sys_project_plan_versions WHERE project_id=? AND plan_type='task_plan' ORDER BY version DESC LIMIT 1", (task["project_id"],)).fetchone()
         next_version = int(previous["version"])+1 if previous else 1
@@ -1230,7 +1507,7 @@ def analyze_task_plan(project_id: str):
     with connect() as conn:
         if not conn.execute("SELECT 1 FROM sys_projects WHERE id=?", (project_id,)).fetchone():
             raise HTTPException(404, "项目不存在")
-        tasks = [dict(row) for row in conn.execute("SELECT * FROM sys_tasks WHERE project_id=? ORDER BY created_at,id", (project_id,)).fetchall()]
+        tasks = [dict(row) for row in conn.execute("SELECT * FROM sys_tasks WHERE project_id=? ORDER BY created_at,rowid", (project_id,)).fetchall()]
         dependencies = [dict(row) for row in conn.execute("SELECT d.* FROM sys_task_dependencies d JOIN sys_tasks t ON t.id=d.task_id WHERE t.project_id=?", (project_id,)).fetchall()]
         assigned_task_ids = {row[0] for row in conn.execute("SELECT DISTINCT task_id FROM sys_task_assignments WHERE unassigned_at IS NULL").fetchall()}
     task_ids = {row["id"] for row in tasks}
@@ -1269,7 +1546,7 @@ def create_task_plan_version(project_id: str, payload: PlanVersionCreate):
     with connect() as conn:
         if not conn.execute("SELECT 1 FROM sys_projects WHERE id=?", (project_id,)).fetchone():
             raise HTTPException(404, "项目不存在")
-        tasks = [dict(row) for row in conn.execute("SELECT * FROM sys_tasks WHERE project_id=? ORDER BY created_at,id", (project_id,)).fetchall()]
+        tasks = [dict(row) for row in conn.execute("SELECT * FROM sys_tasks WHERE project_id=? ORDER BY created_at,rowid", (project_id,)).fetchall()]
         dependencies = [dict(row) for row in conn.execute("SELECT d.* FROM sys_task_dependencies d JOIN sys_tasks t ON t.id=d.task_id WHERE t.project_id=?", (project_id,)).fetchall()]
         if not tasks:
             raise HTTPException(409, "尚无任务，不能创建 Task Plan 版本")

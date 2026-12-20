@@ -1,8 +1,11 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
+import itertools
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -19,10 +22,15 @@ from ..tools.tool_registry import ToolRegistry
 from ..tools.file_management_tools import WorkspaceFileManager, register_file_tools
 from ..tools.excel_tools import register_excel_tools, _safe_project_dir
 from ..tools.python_tools import register_python_tools
+from ..tools.database_export_tools import register_database_export_tools
 from ..capability_catalog import resolve_agent_tool_permissions
 from ..core.ollama_native import ollama_native_chat
+from ..core.generation_profiles import apply_step, step_thinking
 from .agent_registry import AgentDefinition
+from .progress import ProgressTracker
 from ..agent_config_paths import get_agent_workspace
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -34,9 +42,11 @@ class AgentExecutionResult:
     error: str | None = None
     project_id: str | None = None
     task_id: str | None = None
+    progress: dict[str, Any] | None = None
+    failure_kind: str | None = None
 
     def as_dict(self) -> dict[str, Any]:
-        return {
+        data = {
             "success": self.success,
             "agent_id": self.agent_id,
             "content": self.content,
@@ -45,6 +55,11 @@ class AgentExecutionResult:
             "project_id": self.project_id,
             "task_id": self.task_id,
         }
+        if self.progress is not None:
+            data["progress"] = self.progress
+        if self.failure_kind:
+            data["failure_kind"] = self.failure_kind
+        return data
 
 
 NUDGE_NO_TOOL_CALL = (
@@ -63,6 +78,31 @@ NUDGE_QA_NO_TOOL_CALL = (
 )
 
 
+NUDGE_QA_FINAL_VERDICT = (
+    "检查轮数已用完，不能再调用工具。根据上面已经查到的证据，现在只返回一个 JSON 对象："
+    '{"decision": "pass|fail|blocked", "summary": "...", "findings": [], "evidence": []}。'
+    "证据已经显示有不符合要求的地方就用 fail，并把问题写进 findings；"
+    "所有要求都已查实符合才用 pass；只有关键要求完全没查到时才用 blocked。"
+)
+
+
+def _qa_tool_round_limit() -> int:
+    """QA inspects, it does not build: fewer rounds, then a forced verdict."""
+    try:
+        configured = int(os.getenv("LOCAL_AGENT_QA_MAX_TOOL_ROUNDS", "8"))
+    except (TypeError, ValueError):
+        configured = 8
+    return max(3, min(configured, 24))
+
+
+def _qa_time_budget_seconds() -> int:
+    try:
+        configured = int(os.getenv("LOCAL_AGENT_QA_TIME_BUDGET_SECONDS", "600"))
+    except (TypeError, ValueError):
+        configured = 600
+    return max(120, configured)
+
+
 def _specialist_tool_round_limit() -> int:
     """Bound Specialist tool-call turns while allowing multi-step file workflows."""
     try:
@@ -72,15 +112,254 @@ def _specialist_tool_round_limit() -> int:
     return max(4, min(configured, 24))
 
 
+SPECIALIST_TOOL_RESULT_MAX_CHARS = 8000
+
+
+def _cap_tool_result(result: str) -> str:
+    """Keep one tool result from flooding a small model's context.
+
+    A single sqlite_master dump was ~48k characters; every later round then took
+    minutes of prompt processing. The full result is never needed verbatim.
+    """
+    text = str(result or "")
+    try:
+        limit = int(os.getenv("LOCAL_AGENT_SPECIALIST_TOOL_RESULT_MAX_CHARS", str(SPECIALIST_TOOL_RESULT_MAX_CHARS)))
+    except ValueError:
+        limit = SPECIALIST_TOOL_RESULT_MAX_CHARS
+    if len(text) <= limit:
+        return text
+    return (text[:limit] + f"\n…[truncated: {len(text) - limit} more characters. Narrow the query "
+            "(fewer columns/rows) or use a tool that writes the full result to a file.]")
+
+
+SPECIALIST_FULL_TOOL_ROUNDS = 2
+_OLD_ARGUMENT_MAX_CHARS = 300
+_OLD_RESULT_MAX_CHARS = 600
+
+
+def _shorten_old_arguments(arguments: Any) -> Any:
+    """Replace long argument values (whole scripts, file bodies) with a marker."""
+    if isinstance(arguments, str):
+        try:
+            parsed = json.loads(arguments)
+        except (TypeError, ValueError):
+            return arguments if len(arguments) <= _OLD_ARGUMENT_MAX_CHARS else f"[earlier argument omitted: {len(arguments)} chars]"
+        return json.dumps(_shorten_old_arguments(parsed), ensure_ascii=False)
+    if isinstance(arguments, dict):
+        shortened = {}
+        for key, value in arguments.items():
+            if isinstance(value, str) and len(value) > _OLD_ARGUMENT_MAX_CHARS:
+                shortened[key] = f"[earlier version omitted: {len(value)} chars; see the latest call]"
+            else:
+                shortened[key] = value
+        return shortened
+    return arguments
+
+
+def _compact_tool_history(messages: list[dict[str, Any]], keep_rounds: int = SPECIALIST_FULL_TOOL_ROUNDS) -> list[dict[str, Any]]:
+    """Model-facing copy of a Specialist transcript with old tool rounds shortened.
+
+    Every round used to resend every earlier script (~4k chars each) and its
+    output, so a rework loop grew from 10k to 48k characters and single calls
+    took 5-10 minutes until one timed out. Only the latest rounds are needed
+    verbatim; older ones keep their tool names, arguments' keys and a result
+    excerpt. The persisted transcript is not changed.
+    """
+    tool_round_indexes = [i for i, m in enumerate(messages) if m.get("role") == "assistant" and m.get("tool_calls")]
+    if len(tool_round_indexes) <= keep_rounds:
+        return messages
+    cutoff = tool_round_indexes[-keep_rounds]
+    compacted: list[dict[str, Any]] = []
+    for index, message in enumerate(messages):
+        if index >= cutoff:
+            compacted.append(message)
+            continue
+        if message.get("role") == "assistant" and message.get("tool_calls"):
+            calls = []
+            for call in message.get("tool_calls") or []:
+                if not isinstance(call, dict):
+                    calls.append(call)
+                    continue
+                function = dict(call.get("function") or {})
+                function["arguments"] = _shorten_old_arguments(function.get("arguments", {}))
+                calls.append({**call, "function": function})
+            compacted.append({**message, "tool_calls": calls})
+        elif message.get("role") == "tool":
+            content = str(message.get("content") or "")
+            if len(content) > _OLD_RESULT_MAX_CHARS:
+                content = content[:_OLD_RESULT_MAX_CHARS] + f"…[earlier result shortened: {len(content) - _OLD_RESULT_MAX_CHARS} more chars]"
+            compacted.append({**message, "content": content})
+        else:
+            compacted.append(message)
+    return compacted
+
+
+class DeliverableGuard:
+    """Keep other Tasks' finished deliverables unchanged while this Task runs.
+
+    In one run the Excel Task's rework overwrote cleaning_log.md, the first
+    Task's deliverable, and nobody noticed. Files listed as deliverables of
+    other Tasks that are completed or awaiting QA are snapshotted; after every
+    tool call a changed or deleted one is restored and the tool result says so.
+    """
+
+    MAX_BYTES = 20 * 1024 * 1024
+
+    def __init__(self, artifacts_dir: Path, owners: dict[str, str]) -> None:
+        self.artifacts_dir = artifacts_dir
+        self.owners = owners
+        self.snapshots: dict[str, bytes] = {}
+        total = 0
+        for name in owners:
+            path = artifacts_dir / name
+            if path.is_file():
+                data = path.read_bytes()
+                total += len(data)
+                if total > self.MAX_BYTES:
+                    break
+                self.snapshots[name] = data
+
+    @classmethod
+    def for_task(cls, project_id: str | None, task_id: str | None) -> "DeliverableGuard | None":
+        if not project_id or not task_id:
+            return None
+        try:
+            with connect() as conn:
+                rows = conn.execute(
+                    "SELECT name,deliverables_json FROM sys_tasks WHERE project_id=? AND id!=? "
+                    "AND status IN ('completed','under_review')",
+                    (project_id, task_id),
+                ).fetchall()
+                own_row = conn.execute("SELECT deliverables_json FROM sys_tasks WHERE id=?", (task_id,)).fetchone()
+        except Exception:
+            return None
+        own = set()
+        try:
+            own = {Path(str(item)).name for item in json.loads((own_row["deliverables_json"] if own_row else None) or "[]")}
+        except (TypeError, ValueError):
+            pass
+        owners: dict[str, str] = {}
+        for row in rows:
+            try:
+                names = json.loads(row["deliverables_json"] or "[]")
+            except (TypeError, ValueError):
+                continue
+            for item in names:
+                name = Path(str(item)).name
+                if name and name not in own:
+                    owners.setdefault(name, str(row["name"]))
+        if not owners:
+            return None
+        artifacts_dir = get_agent_workspace() / "workspaces" / project_id / "artifacts"
+        guard = cls(artifacts_dir, owners)
+        return guard if guard.snapshots else None
+
+    def restore_changes(self) -> list[str]:
+        restored = []
+        for name, data in self.snapshots.items():
+            path = self.artifacts_dir / name
+            try:
+                current = path.read_bytes() if path.is_file() else None
+            except OSError:
+                current = None
+            if current != data:
+                try:
+                    path.write_bytes(data)
+                    restored.append(name)
+                except OSError:
+                    continue
+        return restored
+
+    def note(self, restored: list[str]) -> str:
+        items = ", ".join(f"{name} (deliverable of the finished task '{self.owners.get(name, '?')}')" for name in restored)
+        return (f"\n\n[SYSTEM] Restored {items}: files of other finished tasks are read-only for this task. "
+                "Write your own deliverables under their own names instead.")
+
+
+def _next_attempt_hint(project_id: str | None, task_id: str | None) -> str:
+    """What the next attempt should do: fix the saved script when there is one."""
+    from ..tools.python_tools import load_saved_script
+    saved = load_saved_script(get_agent_workspace(), project_id, task_id) if project_id and task_id else None
+    if saved:
+        return ("Next attempt: the last script is saved; fix it with python_patch_run (only the failing lines), "
+                "check its output once, then answer.")
+    return "Next attempt: write the deliverables in one complete python_run script, check its output once, then answer."
+
+
+def _specialist_time_budget_seconds() -> int:
+    """Wall-clock budget for one Specialist attempt (all of its model rounds)."""
+    try:
+        configured = int(os.getenv("LOCAL_AGENT_SPECIALIST_TASK_BUDGET_SECONDS", "1800"))
+    except (TypeError, ValueError):
+        configured = 1800
+    return max(120, configured)
+
+
+# V2.22.1.0: budgets follow the Task's size. "medium" is the configured default; a small
+# Task gets two thirds of it, a large one one and a half times. One continuation from a
+# checkpoint adds half again, and only while the work is still moving.
+EFFORT_SCALE = {"small": 2 / 3, "medium": 1.0, "large": 1.5}
+CONTINUATION_SHARE = 0.5
+
+
+def _task_effort(task_id: str | None) -> str:
+    if not task_id:
+        return "medium"
+    try:
+        with connect() as conn:
+            row = conn.execute("SELECT spec_json FROM sys_tasks WHERE id=?", (task_id,)).fetchone()
+        spec = json.loads(row["spec_json"] or "{}") if row else {}
+    except Exception:
+        return "medium"
+    effort = str((spec or {}).get("effort") or "medium").lower()
+    return effort if effort in EFFORT_SCALE else "medium"
+
+
+def specialist_budget(task_id: str | None) -> tuple[int, int, str]:
+    """(tool rounds, seconds, effort) for one Specialist attempt."""
+    effort = _task_effort(task_id)
+    scale = EFFORT_SCALE[effort]
+    rounds = max(4, min(30, round(_specialist_tool_round_limit() * scale)))
+    seconds = max(120, round(_specialist_time_budget_seconds() * scale))
+    return rounds, seconds, effort
+
+
+DATABASE_READ_CAPABILITIES = frozenset({
+    "database:read", "database_read", "database_query", "database_analysis", "database_inspection",
+    "schema_inspection", "schema_review", "sql_query", "sqlite_query",
+})
+
+
+def _task_declares_database_read(task_id: str | None) -> bool:
+    """True when the Task Plan declared that this Task reads the application database."""
+    if not task_id:
+        return False
+    try:
+        with connect() as conn:
+            row = conn.execute("SELECT required_capabilities_json FROM sys_tasks WHERE id=?", (task_id,)).fetchone()
+        declared = set(json.loads(row["required_capabilities_json"] or "[]")) if row else set()
+    except Exception:
+        return False
+    return bool(declared & DATABASE_READ_CAPABILITIES)
+
+
 class AgentRuntime:
     """Executes a Specialist with bounded tool access and the shared P0-P6 prompt builder."""
 
-    def __init__(self, base_url: str, default_model: str, timeout_seconds: float = 180.0) -> None:
+    def __init__(self, base_url: str, default_model: str, timeout_seconds: float | None = None) -> None:
         self.base_url = base_url.rstrip("/")
         self.default_model = default_model
-        self.timeout_seconds = timeout_seconds
+        if timeout_seconds is None:
+            # A local model serves one request at a time, so a Specialist call can
+            # wait behind a Main Agent or QA call and a model reload. 180 s was too short.
+            try:
+                timeout_seconds = float(os.getenv("LOCAL_AGENT_SPECIALIST_TIMEOUT_SECONDS", "600"))
+            except ValueError:
+                timeout_seconds = 600.0
+        self.timeout_seconds = max(60.0, timeout_seconds)
 
-    def _tool_manager(self, agent: AgentDefinition, project_id: str | None = None, *, project_task: bool = False) -> ToolManager:
+    def _tool_manager(self, agent: AgentDefinition, project_id: str | None = None, *, project_task: bool = False,
+                      database_read: bool = False, task_id: str | None = None) -> ToolManager:
         manager = ToolManager()
         permissions = resolve_agent_tool_permissions(agent.capabilities, agent.allowed_tools, agent.denied_tools)
         effective_tools = set(permissions["effective_tools"])
@@ -95,6 +374,13 @@ class AgentRuntime:
                 allow_modify="sqlite_modify" in effective_tools,
                 allow_query="sqlite_query" not in denied_tools,
             )
+        elif database_read and "sqlite_query" in effective_tools and "sqlite_query" not in denied_tools:
+            # A Task that explicitly declares a database capability (e.g. "export
+            # these tables") may read the application database. Read-only: the
+            # sqlite_query authorizer rejects every write.
+            register_sqlite_operation_tools(manager, allow_modify=False, allow_query=True)
+            # One-call table export, so the Specialist does not page through tables with SQL.
+            register_database_export_tools(manager, get_agent_workspace(), project_id)
 
         workspace = get_agent_workspace()
         state_dir = workspace / ".agent_state"
@@ -130,12 +416,31 @@ class AgentRuntime:
             )
 
         if "python_run" in effective_tools:
-            register_python_tools(manager, workspace, project_id)
+            # QA's check scripts are kept apart from the Specialist's saved script.
+            script_owner = f"{task_id}-qa" if task_id and agent.agent_id == "qa_agent" else task_id
+            register_python_tools(manager, workspace, project_id, script_owner)
+            if project_id:
+                from ..tools.python_packages import register_request_tool
+                register_request_tool(manager, requested_by=agent.display_name)
+            if project_id and agent.agent_id != "qa_agent":
+                # V2.22.0.1: reports with charts are built by a tool, not hand-written PDF code.
+                from ..tools.report_tools import register_report_tools
+                register_report_tools(manager, lambda: _safe_project_dir(workspace, project_id))
+
+        if project_task and project_id and task_id and agent.agent_id != "qa_agent":
+            # V2.22.0.0: the Specialist can run its Task's contract checks before finishing.
+            from ..tools.task_check_tools import register_task_check_tools
+            register_task_check_tools(manager, project_id, task_id)
+
+        if "web_search" in effective_tools:
+            # effective_tools already excludes it when the group is not ready.
+            from ..tools.web_search import register_web_search
+            register_web_search(manager)
 
         registry = ToolRegistry(state_dir / "tools.json")
         allowed = effective_tools
         for item in registry.list_tools():
-            if not item.get("enabled") or item.get("function_name") not in allowed:
+            if item.get("function_name") not in allowed or ToolRegistry.status(item)[0] != "ready":
                 continue
             schema = {
                 "type": "function",
@@ -187,6 +492,58 @@ class AgentRuntime:
         )
 
     @staticmethod
+    def _text_tool_calls(content: str, allowed: set[str]) -> list[dict[str, Any]]:
+        """Tool calls a model wrote as text instead of native tool_calls.
+
+        Some models (qwen2.5-coder:3b) write a correct call as a JSON object in
+        the message, often in a ```json fence or <tool_call> tags, and Ollama does
+        not convert it. Such a call is executed for real, but only when it names a
+        tool supplied in this request and its arguments are an object; anything
+        else stays plain text. Returns native-shaped calls, or [].
+        """
+        text = str(content or "").strip()
+        # raw_decode from every "{" finds each JSON object in the text: one or several,
+        # fenced, in <tool_call> tags or bare, and tolerates junk after an object
+        # (qwen2.5-coder:3b wrote two calls on two lines, and once an extra "}").
+        decoder = json.JSONDecoder()
+        blocks: list[Any] = []
+        position = text.find("{")
+        while position != -1:
+            try:
+                parsed, end = decoder.raw_decode(text, position)
+            except json.JSONDecodeError:
+                position = text.find("{", position + 1)
+                continue
+            blocks.append(parsed)
+            position = text.find("{", end)
+        calls: list[dict[str, Any]] = []
+        for parsed in blocks:
+            if not isinstance(parsed, dict):
+                continue
+            function = parsed.get("function") if isinstance(parsed.get("function"), dict) else parsed
+            name = function.get("name") or parsed.get("tool") or (parsed.get("function") if isinstance(parsed.get("function"), str) else None)
+            arguments = function.get("arguments", parsed.get("arguments", parsed.get("parameters")))
+            if isinstance(arguments, str):
+                try:
+                    arguments = json.loads(arguments) if arguments.strip() else {}
+                except json.JSONDecodeError:
+                    continue
+            if not isinstance(name, str) or name not in allowed or not isinstance(arguments, dict):
+                continue
+            calls.append({"id": f"text-call-{len(calls) + 1}", "type": "function",
+                          "function": {"name": name, "arguments": json.dumps(arguments, ensure_ascii=False)}})
+        return calls
+
+    @staticmethod
+    def _broken_text_tool_call(content: str, allowed: set[str]) -> str:
+        """Name of a supplied tool the text tries to call with JSON that does not parse, or ""."""
+        text = str(content or "")
+        if AgentRuntime._text_tool_calls(text, allowed):
+            return ""
+        match = re.search(r'"(?:name|tool)"\s*:\s*"([A-Za-z0-9_]+)"', text)
+        return match.group(1) if match and match.group(1) in allowed and '"arguments"' in text else ""
+
+    @staticmethod
     def _persist_task_messages(execution_job_id: str, messages: list[dict[str, Any]]) -> None:
         """Persist only this Task's own model transcript; no Project Chat history is read."""
         stamp = now_iso()
@@ -224,7 +581,8 @@ class AgentRuntime:
             permissions = resolve_agent_tool_permissions(agent.capabilities, agent.allowed_tools, agent.denied_tools)
             effective_tools = set(permissions["effective_tools"])
             project_task = bool(project_id and execution_job_id)
-            tool_manager = self._tool_manager(agent, project_id, project_task=project_task)
+            database_read = project_task and _task_declares_database_read(task_id)
+            tool_manager = self._tool_manager(agent, project_id, project_task=project_task, database_read=database_read, task_id=task_id)
             workspace = get_agent_workspace()
             state_dir = workspace / ".agent_state"
             settings_path = state_dir / "project_permissions.json"
@@ -290,15 +648,130 @@ class AgentRuntime:
                 )
 
             async with httpx.AsyncClient(timeout=httpx.Timeout(self.timeout_seconds, connect=10.0)) as client:
-                max_tool_rounds = _specialist_tool_round_limit()
+                is_qa = agent.agent_id == "qa_agent"
+                if is_qa:
+                    max_tool_rounds, time_budget, effort = _qa_tool_round_limit(), _qa_time_budget_seconds(), "qa"
+                elif project_task:
+                    max_tool_rounds, time_budget, effort = specialist_budget(task_id)
+                else:
+                    max_tool_rounds, time_budget, effort = _specialist_tool_round_limit(), _specialist_time_budget_seconds(), "medium"
+                # V2.22.1.0: progress decides, the clock is only a ceiling.
+                tracker = ProgressTracker.for_project(get_agent_workspace(), project_id) if project_task and not is_qa else None
+                continued = False
+                base_time_budget = time_budget
+                checkpoint_index: int | None = None
+                round_limit = max_tool_rounds
                 tool_calls_made = 0
                 nudged = False
                 empty_nudged = False
-                for _ in range(max_tool_rounds):
-                    body: dict[str, Any] = {"model": selected_model, "messages": messages, "stream": False}
+                broken_nudged = False
+                started_at = time.monotonic()
+                guard = DeliverableGuard.for_task(project_id, task_id) if project_task and not is_qa else None
+
+                async def forced_qa_verdict() -> AgentExecutionResult | None:
+                    """QA ran out of rounds/time: ask once, without tools, for a verdict
+                    from the evidence already gathered instead of discarding it."""
+                    messages.append({"role": "user", "content": NUDGE_QA_FINAL_VERDICT})
+                    if execution_job_id:
+                        self._persist_task_messages(execution_job_id, messages)
+                    final_content = ""
+                    for verdict_think in ((None, False) if step_thinking("qa_verdict") else (False,)):
+                        final_body = apply_step(
+                            {"model": selected_model, "messages": _compact_tool_history(messages), "stream": True},
+                            selected_model, "qa_verdict", think=verdict_think,
+                        )
+                        final_payload = await ollama_native_chat(
+                            client, self.base_url, final_body, num_ctx=int(runtime_profile["num_ctx"]),
+                        )
+                        final_choices = final_payload.get("choices") if isinstance(final_payload, dict) else None
+                        final_message = final_choices[0].get("message", {}) if isinstance(final_choices, list) and final_choices else {}
+                        final_content = str((final_message or {}).get("content") or "").strip()
+                        if final_content:
+                            break  # Thinking used its whole budget without an answer: retry once without it
+                    if not final_content:
+                        return None
+                    messages.append({"role": "assistant", "content": final_content})
+                    if execution_job_id:
+                        self._persist_task_messages(execution_job_id, messages)
+                    return AgentExecutionResult(True, agent.agent_id, final_content, selected_model, project_id=project_id, task_id=task_id)
+
+                def model_view() -> list[dict[str, Any]]:
+                    """After a checkpoint the model sees the task, the checkpoint and what came after."""
+                    view = messages if checkpoint_index is None else messages[:2] + messages[checkpoint_index:]
+                    return _compact_tool_history(view)
+
+                def save_checkpoint(kind: str) -> None:
+                    if not (execution_job_id and tracker):
+                        return
+                    try:
+                        with connect() as conn:
+                            conn.execute("INSERT INTO sys_task_execution_checkpoints(id,execution_job_id,checkpoint_type,state_json,created_at) VALUES(?,?,?,?,?)",
+                                         (__import__("uuid").uuid4().hex, execution_job_id, kind,
+                                          json.dumps({**tracker.summary(), "effort": effort, "tool_calls": tool_calls_made}, ensure_ascii=False, default=str), now_iso()))
+                    except Exception:
+                        logger.debug("Could not save progress checkpoint", exc_info=True)
+
+                def try_continue(reason: str) -> bool:
+                    """Budget used up while the work is still moving: checkpoint and continue once."""
+                    nonlocal continued, checkpoint_index, round_limit, started_at, time_budget
+                    if continued or tracker is None or not tracker.moving:
+                        return False
+                    continued = True
+                    save_checkpoint("progress")
+                    messages.append({"role": "user", "content": f"Budget note: {reason}. " + tracker.checkpoint_note()})
+                    checkpoint_index = len(messages) - 1
+                    round_limit = round_index + max(4, round(max_tool_rounds * CONTINUATION_SHARE))
+                    started_at = time.monotonic()
+                    time_budget = max(300, round(time_budget * CONTINUATION_SHARE))
+                    if execution_job_id:
+                        self._persist_task_messages(execution_job_id, messages)
+                    logger.info("[PROGRESS] task=%s %s while still moving; continuing from a checkpoint (%s rounds, %ss)",
+                                task_id, reason, round_limit - round_index, time_budget)
+                    return True
+
+                def ran_out(error: str) -> AgentExecutionResult:
+                    save_checkpoint("budget_exhausted")
+                    if tracker is not None and tracker.made_progress:
+                        error += " Progress so far is saved; the next attempt starts from it."
+                    return AgentExecutionResult(False, agent.agent_id, model=selected_model, error=error,
+                                                project_id=project_id, task_id=task_id, failure_kind="budget_exhausted",
+                                                progress=tracker.summary() if tracker else None)
+
+                last_tool_failed = False
+                plain_retry = False
+                for round_index in itertools.count():
+                    if round_index >= round_limit and not try_continue(f"the {max_tool_rounds}-round limit was reached"):
+                        break
+                    if tool_calls_made and time.monotonic() - started_at > time_budget:
+                        if is_qa:
+                            verdict = await forced_qa_verdict()
+                            if verdict is not None:
+                                return verdict
+                        if not try_continue(f"the {base_time_budget // 60}-minute time budget was used"):
+                            return ran_out(
+                                f"Specialist used its {base_time_budget // 60}-minute time budget without finishing "
+                                f"({tool_calls_made} tool calls{', after one continuation from a checkpoint' if continued else ''}). "
+                                + _next_attempt_hint(project_id, task_id))
+                    # Streamed: the HTTP read timeout then applies between chunks, not to
+                    # the whole answer. A Thinking round of qwen3:4b on an 8 GB M2 can take
+                    # longer than the 600 s timeout and was cut off as "ReadTimeout" twice in
+                    # a row, before the "Thinking produced no output" fallback could run.
+                    # The Specialist time budget still bounds the whole Task.
+                    body: dict[str, Any] = {"model": selected_model, "messages": model_view(), "stream": True}
                     schemas = tool_manager.schemas()
                     if schemas:
                         body["tools"] = schemas
+                    if is_qa:
+                        step = "qa_inspect"
+                    elif round_index == 0:
+                        step = "specialist_first"  # the main script is usually written here
+                    elif last_tool_failed:
+                        step = "specialist_after_error"  # reason about the error before retrying
+                    else:
+                        step = "specialist"
+                    apply_step(body, selected_model, step, think=False if plain_retry else None)
+                    thinking_requested = bool(body.get("think"))
+                    plain_retry = False
                     payload = await ollama_native_chat(
                         client, self.base_url, body,
                         num_ctx=int(runtime_profile["num_ctx"]),
@@ -314,8 +787,20 @@ class AgentRuntime:
                     if not isinstance(message, dict):
                         raise ValueError("Specialist model returned an invalid message.")
                     calls = message.get("tool_calls") or []
+                    if not calls and schemas:
+                        calls = self._text_tool_calls(message.get("content") or "", set(tool_manager.names()))
+                        if calls:
+                            logger.warning("[TOOL_CALL] model=%s wrote %s tool call(s) as text (%s); executing them as native calls",
+                                           selected_model, len(calls), ", ".join(c["function"]["name"] for c in calls))
+                            message = {**message, "content": ""}
                     if not calls:
                         content = message.get("content")
+                        if thinking_requested and (not isinstance(content, str) or not content.strip()):
+                            # Thinking consumed the output cap with nothing to show:
+                            # repeat this round once without Thinking.
+                            logger.warning("[GENERATION] step=%s thinking produced no output; retrying without thinking", step)
+                            plain_retry = True
+                            continue
                         if not isinstance(content, str) or not content.strip():
                             # Small models sometimes end a tool loop with an empty
                             # message (all output went to hidden thinking). Ask once
@@ -329,6 +814,24 @@ class AgentRuntime:
                         # A JSON-shaped tool request in message.content is not a
                         # native tool call. Never report it as successful execution.
                         candidate = content.strip()
+                        broken_call = self._broken_text_tool_call(candidate, set(tool_manager.names())) if schemas else ""
+                        if broken_call and execution_job_id and not broken_nudged:
+                            broken_nudged = True
+                            messages.append({"role": "assistant", "content": candidate})
+                            messages.append({"role": "user", "content": (
+                                f"Your {broken_call} call was not executed: its JSON is invalid (check the quotes inside the "
+                                "code string). Call the tool again using the tool-calling format, with valid JSON arguments.")})
+                            self._persist_task_messages(execution_job_id, messages)
+                            continue
+                        if broken_call:
+                            return AgentExecutionResult(
+                                False, agent.agent_id, content=candidate[:2000], model=selected_model,
+                                error=(f"Invalid tool-call JSON: model {selected_model} wrote a {broken_call} call as text, but the JSON "
+                                       "is broken (usually unescaped quotes inside the code), so nothing was executed. This model "
+                                       "cannot call tools reliably for this task: give the Agent a model with native tool calling "
+                                       "(e.g. qwen3.5:4b) in Agent Management, then retry."),
+                                project_id=project_id, task_id=task_id,
+                            )
                         if self._is_unexecuted_tool_request(candidate):
                             return AgentExecutionResult(
                                 False, agent.agent_id, content=candidate[:2000], model=selected_model,
@@ -351,16 +854,42 @@ class AgentRuntime:
                     messages.append({"role": "assistant", "content": message.get("content") or "", "tool_calls": calls})
                     if execution_job_id:
                         self._persist_task_messages(execution_job_id, messages)
+                    last_tool_failed = False
                     for call in calls:
                         tool_calls_made += 1
                         function = call.get("function", {}) if isinstance(call, dict) else {}
                         name = function.get("name", "")
                         arguments = self._parse_arguments(function.get("arguments", {}))
                         result = await tool_manager.execute_async(name, arguments)
-                        messages.append({"role": "tool", "tool_call_id": call.get("id", ""), "content": result})
+                        if str(result).lstrip().startswith(('{"success": false', '{"success":false')):
+                            last_tool_failed = True
+                        if guard is not None:
+                            restored = guard.restore_changes()
+                            if restored:
+                                logger.warning("[DELIVERABLE_GUARD] task=%s restored %s after %s", task_id, restored, name)
+                                result = str(result) + guard.note(restored)
+                        messages.append({"role": "tool", "tool_call_id": call.get("id", ""), "content": _cap_tool_result(result)})
                         if execution_job_id:
                             self._persist_task_messages(execution_job_id, messages)
-                return AgentExecutionResult(False, agent.agent_id, model=selected_model, error=f"Specialist reached the configured {max_tool_rounds}-round tool-call limit without a final answer.", project_id=project_id, task_id=task_id)
+                        if tracker is not None:
+                            tracker.record(name, arguments, result)
+                    if tracker is not None and tracker.stuck:
+                        save_checkpoint("stalled")
+                        avoid = tracker.avoid_lines()
+                        logger.warning("[PROGRESS] task=%s stuck: %s", task_id, tracker.stuck_reason)
+                        return AgentExecutionResult(
+                            False, agent.agent_id, model=selected_model,
+                            error=(f"Specialist is stuck: {tracker.stuck_reason}. Stopped early instead of using the rest of the budget. "
+                                   "Next attempt: change the approach"
+                                   + (" — avoid: " + "; ".join(avoid) if avoid else "") + ". " + _next_attempt_hint(project_id, task_id)),
+                            project_id=project_id, task_id=task_id, failure_kind="stalled", progress=tracker.summary())
+                if is_qa:
+                    verdict = await forced_qa_verdict()
+                    if verdict is not None:
+                        return verdict
+                    return AgentExecutionResult(False, agent.agent_id, model=selected_model, error=f"QA Agent used its {max_tool_rounds} inspection rounds and could not give a verdict.", project_id=project_id, task_id=task_id)
+                return ran_out(f"Specialist reached the configured {max_tool_rounds}-round tool-call limit without a final answer"
+                               f"{' (after one continuation from a checkpoint)' if continued else ''}. " + _next_attempt_hint(project_id, task_id))
         except (httpx.HTTPError, ValueError, KeyError, TypeError, RuntimeError, OSError) as exc:
             return AgentExecutionResult(
                 False, agent.agent_id, model=selected_model,

@@ -222,7 +222,7 @@ The architecture is local-first, but optional external services still receive da
 
 - [Prompt Architecture](PROMPT_ARCHITECTURE.md) — exact prompt order and layer responsibilities.
 - [Conversation History, Context and Memory](../CONVERSATION_MEMORY.md) — persistence, retrieval, summaries, compaction and token budgets.
-- [Work Modes and Main Agent Orchestration](V2_8_7_WORK_MODES_AND_ORCHESTRATION.md) — work-mode and sequential-dispatch design notes.
+- [Work Modes and Main Agent Orchestration](../releases/2.8.md) — work-mode and sequential-dispatch design notes.
 - [Configuration](../CONFIGURATION.md) — environment and Ollama runtime settings.
 - [Release Notes](../releases/README.md) and root [Changelog](../../CHANGELOG.md) — version-specific changes.
 

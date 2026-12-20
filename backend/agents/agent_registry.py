@@ -10,7 +10,22 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from ..capability_catalog import list_system_capabilities, resolve_agent_tool_permissions
+from ..prompts import prompt_store
+
+from ..capability_catalog import CAPABILITY_ALIASES, list_system_capabilities, normalize_capabilities, resolve_agent_tool_permissions
+
+# Merged Capabilities keep their meaning for Specialist matching as descriptive skills.
+_ALIAS_NOTES = {"data_cleaning": "Data Cleaning", "data_export": "Data Export"}
+
+
+def _capabilities_and_notes(capabilities, notes):
+    raw = [str(v) for v in capabilities if str(v).strip()]
+    notes = [str(v) for v in notes if str(v).strip()]
+    for value in raw:
+        label = _ALIAS_NOTES.get(value.strip()) if value.strip() in CAPABILITY_ALIASES else None
+        if label and label not in notes:
+            notes.append(label)
+    return tuple(normalize_capabilities(raw)), tuple(notes)
 from ..agent_config_paths import get_specialist_agents_path
 
 
@@ -27,6 +42,23 @@ class AgentDefinition:
     enabled: bool = True
     denied_tools: tuple[str, ...] = ()
     capability_notes: tuple[str, ...] = ()
+
+
+def _release_frozen_role_prompt(agent_id: str, config_prompt: str, base_prompt: str) -> bool:
+    """True when a role prompt copied into the Agent config can be dropped from it.
+
+    An identical copy is simply dropped; a modified one is first imported as a
+    Prompt Management version. Without a database (e.g. some unit tests) the
+    copy stays where it is.
+    """
+    if config_prompt.strip() == base_prompt.strip():
+        return True
+    try:
+        prompt_store.migrate_role_override(agent_id, config_prompt, base_prompt)
+        with prompt_store._connect() as conn:
+            return bool(conn.execute("SELECT 1 FROM sys_prompt_versions WHERE prompt_id=?", (f"role.{agent_id}",)).fetchone())
+    except Exception:
+        return False
 
 
 class AgentRegistry:
@@ -52,6 +84,7 @@ class AgentRegistry:
         config = self._purge_removed_predefined(config)
         config = self._remove_legacy_custom_name_conflicts(config)
         agents: dict[str, AgentDefinition] = {}
+        frozen_copies_removed = False
         for path in sorted(self.role_directory.glob("*.md")):
             if path.stem == "main_agent":
                 continue
@@ -59,7 +92,15 @@ class AgentRegistry:
             if not base_prompt:
                 continue
             item = config.get(path.stem, {})
-            prompt = str(item.get("role_prompt") or base_prompt).strip()
+            config_prompt = str(item.get("role_prompt") or "").strip()
+            if config_prompt and _release_frozen_role_prompt(path.stem, config_prompt, base_prompt):
+                # Saving an Agent used to copy its whole role prompt into this file,
+                # which froze it: later default updates never arrived. The copy now
+                # lives as a version in Prompt Management instead.
+                item.pop("role_prompt", None)
+                frozen_copies_removed = True
+                config_prompt = ""
+            prompt = prompt_store.role_prompt(path.stem, config_prompt or base_prompt).strip()
             heading = next((line.lstrip("# ").strip() for line in base_prompt.splitlines() if line.startswith("# ")), path.stem)
             display_name = str(item.get("display_name") or heading.split(" Role")[0].replace("P2 — ", "").strip())
             # Built-in Specialists inherit the app's configured local model by
@@ -72,7 +113,7 @@ class AgentRegistry:
             # need to manually grant the tools required by the standard team.
             # Explicit owner-managed config remains authoritative when present.
             default_capabilities = {
-                "data_analyst": ["data_analysis", "data_cleaning", "data_export", "python_execution"],
+                "data_analyst": ["data_analysis", "workspace_file_management", "python_execution"],
                 "excel_specialist": ["excel_processing", "python_execution"],
                 "qa_agent": ["quality_assurance"],
                 "file_manager": ["workspace_file_management"],
@@ -88,15 +129,16 @@ class AgentRegistry:
                 "sql_agent": ["database_analysis", "sql_query", "schema_review"],
                 "research_agent": ["research", "source_review"],
             }.get(path.stem, [])
+            caps, notes = _capabilities_and_notes(item.get("capabilities") or default_capabilities, item.get("capability_notes", []))
             agents[path.stem] = AgentDefinition(
                 path.stem, display_name, prompt, str(path),
                 str(item.get("model") or default_model or "").strip() or None,
-                tuple(str(v) for v in (item.get("capabilities") or default_capabilities) if str(v).strip()),
+                caps,
                 tuple(str(v) for v in (item.get("allowed_task_types") or default_task_types) if str(v).strip()),
                 tuple(str(v) for v in item.get("allowed_tools", []) if str(v).strip()),
                 bool(item.get("enabled", True)),
                 tuple(str(v) for v in item.get("denied_tools", []) if str(v).strip()),
-                tuple(str(v) for v in item.get("capability_notes", []) if str(v).strip()),
+                notes,
             )
         custom = config.get("__custom_agents__", {})
         if isinstance(custom, dict):
@@ -106,20 +148,24 @@ class AgentRegistry:
                 prompt = str(item.get("role_prompt") or "").strip()
                 if not prompt:
                     continue
+                prompt = prompt_store.role_prompt(agent_id, prompt).strip()
+                caps, notes = _capabilities_and_notes(item.get("capabilities", []), item.get("capability_notes", []))
                 agents[agent_id] = AgentDefinition(
                     agent_id=agent_id,
                     display_name=str(item.get("display_name") or agent_id),
                     role_prompt=prompt,
                     prompt_path="custom",
                     model=str(item.get("model") or "").strip() or None,
-                    capabilities=tuple(str(v) for v in item.get("capabilities", []) if str(v).strip()),
+                    capabilities=caps,
                     allowed_task_types=tuple(str(v) for v in item.get("allowed_task_types", []) if str(v).strip()),
                     allowed_tools=tuple(str(v) for v in item.get("allowed_tools", []) if str(v).strip()),
                     enabled=bool(item.get("enabled", True)),
                     denied_tools=tuple(str(v) for v in item.get("denied_tools", []) if str(v).strip()),
-                    capability_notes=tuple(str(v) for v in item.get("capability_notes", []) if str(v).strip()),
+                    capability_notes=notes,
                 )
         self._agents = agents
+        if frozen_copies_removed:
+            self._write_config(config)
 
     def _purge_removed_predefined(self, config: dict[str, Any]) -> dict[str, Any]:
         """Permanently remove predefined roles previously marked as removed.
@@ -233,16 +279,17 @@ class AgentRegistry:
             raise ValueError("Select an installed model for this Agent.")
         if any(not isinstance(value, list) for value in (capabilities, task_types, allowed_tools, denied_tools, capability_notes)):
             raise ValueError("Capabilities, capability_notes, allowed_task_types, allowed_tools and denied_tools must be lists.")
+        caps, notes = _capabilities_and_notes([str(v).strip()[:100] for v in capabilities], [str(v).strip()[:100] for v in capability_notes])
         return {
             "display_name": name,
             "description": str(payload.get("description") or "").strip()[:500],
             "category": str(payload.get("category") or "Other").strip()[:60],
             "model": model,
-            "capabilities": [str(v).strip()[:100] for v in capabilities if str(v).strip()][:30],
+            "capabilities": list(caps)[:30],
             "allowed_task_types": [str(v).strip()[:100] for v in task_types if str(v).strip()][:30],
             "allowed_tools": [str(v).strip()[:100] for v in allowed_tools if str(v).strip()][:100],
             "denied_tools": [str(v).strip()[:100] for v in denied_tools if str(v).strip()][:100],
-            "capability_notes": [str(v).strip()[:100] for v in capability_notes if str(v).strip()][:30],
+            "capability_notes": list(notes)[:30],
             "enabled": bool(payload.get("enabled", True)),
             "role_prompt": role_prompt,
             "updated_at": datetime.now(timezone.utc).isoformat(),
@@ -281,6 +328,9 @@ class AgentRegistry:
                 "role_prompt": item.get("role_prompt") or self.get(agent_id).role_prompt,
                 "model": item.get("model") or item.get("default_model") or os.getenv("OLLAMA_MODEL", "qwen3:1.7b"),
             })
+            # The role prompt is versioned in Prompt Management, never copied here.
+            self._save_role_prompt(agent_id, normalised.pop("role_prompt"),
+                                   (self.role_directory / f"{agent_id}.md").read_text(encoding="utf-8").strip())
             self._ensure_unique_display_name(normalised["display_name"], exclude_agent_id=agent_id)
             name_key = self._name_key(normalised["display_name"])
             if name_key in seen_names:
@@ -315,6 +365,10 @@ class AgentRegistry:
         item = self._normalise_agent_payload(payload)
         self._ensure_unique_display_name(item["display_name"], exclude_agent_id=agent_id)
         item["created_at"] = previous.get("created_at", datetime.now(timezone.utc).isoformat())
+        # The prompt given at creation stays this Agent's default; edits become versions.
+        default_prompt = str(previous.get("role_prompt") or item["role_prompt"]).strip()
+        self._save_role_prompt(agent_id, item["role_prompt"], default_prompt)
+        item["role_prompt"] = default_prompt
         custom[agent_id] = item
         self._write_config(current)
         self.reload()
@@ -336,6 +390,13 @@ class AgentRegistry:
             current.pop("__deleted_predefined_agents__", None)
         self._write_config(current)
         self.reload()
+
+    def _save_role_prompt(self, agent_id: str, text: str, default: str) -> None:
+        current = self.get(agent_id)
+        if current is not None and str(text).strip() == current.role_prompt.strip():
+            return
+        item = {"id": f"role.{agent_id}", "level": "role", "title": agent_id, "default_text": default}
+        prompt_store.save_version(f"role.{agent_id}", text, "Agent 管理页面", item=item)
 
     def get(self, agent_id: str) -> AgentDefinition | None:
         return self._agents.get(agent_id.strip().lower())

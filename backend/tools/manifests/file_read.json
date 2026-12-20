@@ -1,0 +1,22 @@
+{
+  "id": "file_read",
+  "order": 10,
+  "name": {
+    "zh": "文件读取",
+    "en": "File reading"
+  },
+  "description": {
+    "zh": "列出、读取工作区文件，检查 CSV 的列和样例行。每个 Agent 都有，不能停用。",
+    "en": "List and read workspace files and inspect CSV columns and sample rows. Every Agent has it; it cannot be disabled."
+  },
+  "functions": [
+    "workspace_list",
+    "workspace_read",
+    "workspace_inspect_csv",
+    "workspace_find_latest_csv"
+  ],
+  "permissions": [],
+  "baseline": true,
+  "can_disable": false,
+  "risk": "read_only"
+}

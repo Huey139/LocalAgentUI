@@ -1,0 +1,19 @@
+{
+  "id": "image",
+  "order": 100,
+  "planned": true,
+  "name": {
+    "zh": "图片",
+    "en": "Images"
+  },
+  "description": {
+    "zh": "查看、转换和压缩图片。计划中。",
+    "en": "Inspect, convert and compress images. Planned."
+  },
+  "functions": [
+    "image_inspect",
+    "image_convert"
+  ],
+  "permissions": [],
+  "risk": "workspace_write"
+}

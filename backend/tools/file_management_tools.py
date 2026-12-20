@@ -5,6 +5,7 @@ import os
 import csv
 import tempfile
 from datetime import datetime, timezone
+import re
 from pathlib import Path
 from typing import Any
 
@@ -20,11 +21,21 @@ class WorkspaceFileManager:
         # "workspaces/<pid>/artifacts" when the root IS that folder). Models
         # copy these from other tool outputs; strip them instead of failing.
         self.root_aliases = tuple(sorted({a.strip("/") for a in root_aliases if a and a.strip("/")}, key=len, reverse=True))
+        self._project_scoped = any(re.fullmatch(r"workspaces/[^/]+/artifacts", alias) for alias in self.root_aliases)
 
     def _strip_root_alias(self, relative: str) -> str:
         text = relative.strip().replace("\\", "/")
         while text.startswith("./"):
             text = text[2:]
+        if self._project_scoped:
+            # The root IS one project's artifacts folder, so no other project's
+            # folder is reachable anyway. Models copy shortened or mistyped
+            # project ids from earlier messages ("…e93102e5"); map any
+            # "workspaces/<id>/artifacts" prefix to the root instead of failing.
+            match = re.match(r"^workspaces/[^/]+/artifacts(?:/|$)", text)
+            if match:
+                rest = text[match.end():]
+                return rest or "."
         for alias in self.root_aliases:
             if text == alias or text == alias + "/":
                 return "."
@@ -54,7 +65,7 @@ class WorkspaceFileManager:
         if target != self.root and self.root not in target.parents:
             raise ValueError("Path is outside the authorised workspace.")
         if target == self.root and not allow_root:
-            raise ValueError("This operation cannot target the workspace root itself.")
+            raise ValueError("This path is the workspace root (artifacts/ itself), which already exists. Do not create it; read and write files by name, e.g. 'report.csv'.")
         if target == self.state_dir or self.state_dir in target.parents:
             raise PermissionError("Agent internal state is not accessible.")
         parts = target.relative_to(self.root).parts if target != self.root else ()
@@ -173,7 +184,7 @@ class WorkspaceFileManager:
         try:
             content = target.read_text(encoding="utf-8")
         except UnicodeDecodeError as exc:
-            raise ValueError("This file is not UTF-8 text. Binary/document parsing is not enabled yet.") from exc
+            raise ValueError("This file is not UTF-8 text." + (" Read PDFs with pdf_read_text and pdf_extract_tables." if target.suffix.lower() == ".pdf" else "")) from exc
         return {"path": path, "content": content}
 
     def write(self, path: str, content: str, *, overwrite: bool = False) -> dict[str, Any]:
@@ -263,8 +274,10 @@ def register_file_tools(manager: Any, file_manager: WorkspaceFileManager, *, all
     if allow_read:
         manager.register("workspace_list", "List files and directories within the user-authorised workspace. Hidden, secret and internal state paths are excluded.", {"type":"object","properties":{"directory":{"type":"string"}},"required":["directory"],"additionalProperties":False}, lambda a: file_manager.list(a["directory"]))
         manager.register("workspace_read", "Read a UTF-8 text or source file within the user-authorised workspace.", {"type":"object","properties":{"path":{"type":"string"}},"required":["path"],"additionalProperties":False}, lambda a: file_manager.read(a["path"]))
-        manager.register("workspace_find_latest_csv", "Deterministically find the most recently modified CSV under the authorised workspaces/ directory. Use this first for requests to analyse or forecast from the latest workspace CSV; do not search the SQLite database for CSV data.", {"type":"object","properties":{"directory":{"type":"string","default":"workspaces","description":"Workspace subtree to search; defaults to workspaces."}},"required":[],"additionalProperties":False}, lambda a: file_manager.find_latest_csv(a.get("directory") or "workspaces"))
+        manager.register("workspace_find_latest_csv", "Find the most recently modified CSV under the authorised workspaces/ directory. Use it ONLY when the user asks for the latest CSV without naming a file; when the user names a file, look for that name instead (workspace_list / workspace_inspect_csv). Do not search the SQLite database for CSV data.", {"type":"object","properties":{"directory":{"type":"string","default":"workspaces","description":"Workspace subtree to search; defaults to workspaces."}},"required":[],"additionalProperties":False}, lambda a: file_manager.find_latest_csv(a.get("directory") or "workspaces"))
         manager.register("workspace_inspect_csv", "Inspect a CSV inside the authorised workspace and return its headers plus a bounded sample. Use after workspace_find_latest_csv; this is file evidence, not SQLite data.", {"type":"object","properties":{"path":{"type":"string"},"sample_rows":{"type":"integer","minimum":1,"maximum":20}},"required":["path"],"additionalProperties":False}, lambda a: file_manager.inspect_csv(a["path"], a.get("sample_rows", 8)))
+        from .pdf_tools import register_pdf_tools
+        register_pdf_tools(manager, file_manager)
     if allow_write:
         manager.register("workspace_write", "Create or overwrite a supported text/source file inside the authorised workspace. Existing files are backed up before replacement.", {"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"},"overwrite":{"type":"boolean"}},"required":["path","content"],"additionalProperties":False}, lambda a: file_manager.write(a["path"], a["content"], overwrite=bool(a.get("overwrite", False))))
         manager.register("workspace_create_directory", "Create one directory inside the authorised workspace. Parent directory must already exist.", {"type":"object","properties":{"path":{"type":"string"}},"required":["path"],"additionalProperties":False}, lambda a: file_manager.create_directory(a["path"]))

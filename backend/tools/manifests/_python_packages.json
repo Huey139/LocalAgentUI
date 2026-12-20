@@ -1,0 +1,120 @@
+{
+  "bundles": [
+    {
+      "id": "analysis",
+      "name": {
+        "zh": "数据分析",
+        "en": "Data analysis"
+      },
+      "description": {
+        "zh": "表格处理、统计、回归、机器学习和画图。",
+        "en": "Tables, statistics, regression, machine learning and charts."
+      },
+      "packages": [
+        {
+          "name": "pandas",
+          "import": "pandas",
+          "spec": "pandas>=2.2,<4",
+          "about": {
+            "zh": "表格数据处理",
+            "en": "Tabular data"
+          }
+        },
+        {
+          "name": "numpy",
+          "import": "numpy",
+          "spec": "numpy>=1.26,<3",
+          "about": {
+            "zh": "数值计算",
+            "en": "Numerical arrays"
+          }
+        },
+        {
+          "name": "scipy",
+          "import": "scipy",
+          "spec": "scipy>=1.11,<2",
+          "about": {
+            "zh": "统计检验和优化",
+            "en": "Statistical tests and optimisation"
+          }
+        },
+        {
+          "name": "statsmodels",
+          "import": "statsmodels",
+          "spec": "statsmodels>=0.14,<1",
+          "about": {
+            "zh": "回归模型（带系数、p 值、R²）和时间序列",
+            "en": "Regression with coefficients, p-values and R²; time series"
+          }
+        },
+        {
+          "name": "scikit-learn",
+          "import": "sklearn",
+          "spec": "scikit-learn>=1.4,<2",
+          "about": {
+            "zh": "机器学习：回归、分类、聚类、交叉验证",
+            "en": "Machine learning: regression, classification, clustering, cross-validation"
+          }
+        },
+        {
+          "name": "matplotlib",
+          "import": "matplotlib",
+          "spec": "matplotlib>=3.8,<4",
+          "about": {
+            "zh": "画图，保存为 PNG",
+            "en": "Charts saved as PNG"
+          }
+        }
+      ]
+    },
+    {
+      "id": "documents",
+      "name": {
+        "zh": "文档处理",
+        "en": "Documents"
+      },
+      "description": {
+        "zh": "在 Python 脚本里读写 PDF 和 Word 文件。",
+        "en": "Read and write PDF and Word files in Python scripts."
+      },
+      "packages": [
+        {
+          "name": "pypdf",
+          "import": "pypdf",
+          "spec": "pypdf>=4,<7",
+          "about": {
+            "zh": "读取 PDF 文字",
+            "en": "PDF text"
+          }
+        },
+        {
+          "name": "pdfplumber",
+          "import": "pdfplumber",
+          "spec": "pdfplumber>=0.11,<1",
+          "about": {
+            "zh": "读取 PDF 表格",
+            "en": "PDF tables"
+          }
+        },
+        {
+          "name": "python-docx",
+          "import": "docx",
+          "spec": "python-docx>=1.1,<2",
+          "about": {
+            "zh": "读写 Word 文件",
+            "en": "Word files"
+          }
+        },
+        {
+          "name": "reportlab",
+          "import": "reportlab",
+          "spec": "reportlab>=4,<5",
+          "about": {
+            "zh": "生成 PDF 报告",
+            "en": "Write PDF reports"
+          }
+        }
+      ]
+    }
+  ]
+}
