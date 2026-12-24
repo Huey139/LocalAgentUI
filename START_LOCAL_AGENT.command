@@ -3,6 +3,7 @@ set -Eeuo pipefail
 
 ROOT="$(cd "$(dirname "$0")" && pwd)"
 RUN_DIR="$ROOT/.local-agent-run"
+. "$ROOT/scripts/ui_language.sh" 2>/dev/null || t() { printf "%s" "$2"; }
 mkdir -p "$RUN_DIR"
 
 # ============================================================
@@ -27,14 +28,14 @@ BACKEND_LOG="$RUN_DIR/backend-startup.stderr.log"
 FRONTEND_LOG="$RUN_DIR/frontend.log"
 
 say() { printf "\n[Local Agent] %s\n" "$1"; }
-fail() { say "错误：$1"; read -r -p "按回车关闭窗口..." _; exit 1; }
+fail() { say "$(t "错误：" "Error: ")$1"; read -r -p "$(t "按回车关闭窗口..." "Press Return to close this window...")" _; exit 1; }
 
 export NVM_DIR="${NVM_DIR:-$HOME/.nvm}"
 if [ -s "$NVM_DIR/nvm.sh" ]; then . "$NVM_DIR/nvm.sh"; fi
 
-command -v python3 >/dev/null 2>&1 || fail "找不到 python3。"
-command -v node >/dev/null 2>&1 || fail "找不到 Node.js。"
-command -v npm >/dev/null 2>&1 || fail "找不到 npm。"
+command -v python3 >/dev/null 2>&1 || fail "$(t "找不到 python3。" "python3 was not found.")"
+command -v node >/dev/null 2>&1 || fail "$(t "找不到 Node.js。" "Node.js was not found.")"
+command -v npm >/dev/null 2>&1 || fail "$(t "找不到 npm。" "npm was not found.")"
 
 port_is_listening() {
   lsof -nP -iTCP:"$1" -sTCP:LISTEN >/dev/null 2>&1
@@ -59,15 +60,15 @@ is_our_listener() {
   return 1
 }
 
-say "项目目录：$ROOT"
-say "检查并启动后端（端口 8000）..."
+say "$(t "项目目录：$ROOT" "Project folder: $ROOT")"
+say "$(t "检查并启动后端（端口 8000）..." "Checking and starting the backend (port 8000)...")"
 if port_is_listening 8000; then
-  is_our_listener 8000 "$ROOT" "backend.run" || fail "端口 8000 已被其他程序占用；为避免误操作，没有启动或关闭该进程。"
-  say "检测到本项目后端已经运行，不重复启动；日志配置变更需停止后重新启动才会生效。"
+  is_our_listener 8000 "$ROOT" "backend.run" || fail "$(t "端口 8000 已被其他程序占用；为避免误操作，没有启动或关闭该进程。" "Port 8000 is used by another program; to be safe, it was neither started nor stopped.")"
+  say "$(t "检测到本项目后端已经运行，不重复启动；日志配置变更需停止后重新启动才会生效。" "The backend of this project is already running, so it was not started again. Log setting changes apply after a stop and restart.")"
 else
   if [ ! -d "$ROOT/.venv" ]; then
-    say "首次运行：创建 Python 虚拟环境..."
-    python3 -m venv "$ROOT/.venv" || fail "创建 Python 虚拟环境失败。"
+    say "$(t "首次运行：创建 Python 虚拟环境..." "First run: creating the Python virtual environment...")"
+    python3 -m venv "$ROOT/.venv" || fail "$(t "创建 Python 虚拟环境失败。" "Could not create the Python virtual environment.")"
   fi
 
   # Reconcile the venv whenever requirements.txt changes. The previous
@@ -79,9 +80,9 @@ else
   INSTALLED_REQUIREMENTS_HASH="$(cat "$REQUIREMENTS_HASH_FILE" 2>/dev/null || true)"
   if [ "$REQUIREMENTS_HASH" != "$INSTALLED_REQUIREMENTS_HASH" ] || \
      ! "$ROOT/.venv/bin/python" -c "import uvicorn, fastapi, openpyxl" >/dev/null 2>&1; then
-    say "检查到后端依赖需要同步，正在安装 requirements.txt..."
-    "$ROOT/.venv/bin/python" -m pip install --quiet -r "$REQUIREMENTS_FILE" || fail "安装后端依赖失败。"
-    "$ROOT/.venv/bin/python" -c "import uvicorn, fastapi, openpyxl" >/dev/null 2>&1 || fail "后端依赖验证失败。"
+    say "$(t "检查到后端依赖需要同步，正在安装 requirements.txt..." "Backend dependencies changed; installing requirements.txt...")"
+    "$ROOT/.venv/bin/python" -m pip install --quiet -r "$REQUIREMENTS_FILE" || fail "$(t "安装后端依赖失败。" "Installing the backend dependencies failed.")"
+    "$ROOT/.venv/bin/python" -c "import uvicorn, fastapi, openpyxl" >/dev/null 2>&1 || fail "$(t "后端依赖验证失败。" "The backend dependencies could not be verified.")"
     printf '%s\n' "$REQUIREMENTS_HASH" > "$REQUIREMENTS_HASH_FILE"
   fi
   (
@@ -91,14 +92,14 @@ else
   )
 fi
 
-say "检查并启动前端（端口 5173）..."
+say "$(t "检查并启动前端（端口 5173）..." "Checking and starting the frontend (port 5173)...")"
 if port_is_listening 5173; then
-  is_our_listener 5173 "$ROOT/frontend" "vite" || fail "端口 5173 已被其他程序占用；为避免误操作，没有启动或关闭该进程。"
-  say "检测到本项目前端已经运行，不重复启动。"
+  is_our_listener 5173 "$ROOT/frontend" "vite" || fail "$(t "端口 5173 已被其他程序占用；为避免误操作，没有启动或关闭该进程。" "Port 5173 is used by another program; to be safe, it was neither started nor stopped.")"
+  say "$(t "检测到本项目前端已经运行，不重复启动。" "The frontend of this project is already running, so it was not started again.")"
 else
   if [ ! -d "$ROOT/frontend/node_modules" ]; then
-    say "首次运行：安装前端依赖（可能需要几分钟）..."
-    (cd "$ROOT/frontend" && npm install) || fail "前端依赖安装失败。"
+    say "$(t "首次运行：安装前端依赖（可能需要几分钟）..." "First run: installing frontend dependencies (this can take a few minutes)...")"
+    (cd "$ROOT/frontend" && npm install) || fail "$(t "前端依赖安装失败。" "Installing the frontend dependencies failed.")"
   fi
   (
     cd "$ROOT/frontend"
@@ -116,19 +117,19 @@ wait_for_port() {
   done
   return 1
 }
-say "等待服务就绪（最多 60 秒）..."
-wait_for_port 8000 || { say "后端未能启动。最近日志："; tail -n 35 "$BACKEND_LOG" 2>/dev/null || true; fail "后端启动失败。"; }
-wait_for_port 5173 || { say "前端未能启动。最近日志："; tail -n 35 "$FRONTEND_LOG" 2>/dev/null || true; fail "前端启动失败。"; }
+say "$(t "等待服务就绪（最多 60 秒）..." "Waiting for the services (up to 60 seconds)...")"
+wait_for_port 8000 || { say "$(t "后端未能启动。最近日志：" "The backend did not start. Latest log:")"; tail -n 35 "$BACKEND_LOG" 2>/dev/null || true; fail "$(t "后端启动失败。" "The backend failed to start.")"; }
+wait_for_port 5173 || { say "$(t "前端未能启动。最近日志：" "The frontend did not start. Latest log:")"; tail -n 35 "$FRONTEND_LOG" 2>/dev/null || true; fail "$(t "前端启动失败。" "The frontend failed to start.")"; }
 
-say "日志模式：$([ "${LOG_ENABLED:-false}" = "true" ] && echo "${LOG_MODE:-NORMAL}" || echo "DISABLED")；Payload Trace：${LOG_PAYLOAD_ENABLED:-false}；日志目录：$RUN_DIR/logs"
-say "Local Agent 已启动。"
-say "前端：http://127.0.0.1:5173"
-say "后端：http://127.0.0.1:8000"
+say "$(t "日志模式" "Log mode"): $([ "${LOG_ENABLED:-false}" = "true" ] && echo "${LOG_MODE:-NORMAL}" || echo "DISABLED"); Payload Trace: ${LOG_PAYLOAD_ENABLED:-false}; $(t "日志目录" "log folder"): $RUN_DIR/logs"
+say "$(t "Local Agent 已启动。" "Local Agent is running.")"
+say "$(t "前端" "Frontend"): http://127.0.0.1:5173"
+say "$(t "后端" "Backend"): http://127.0.0.1:8000"
 if ! curl -fsS http://127.0.0.1:11434/api/tags >/dev/null 2>&1; then
-  say "提醒：暂未检测到 Ollama 服务。聊天模型可能无法响应，请先启动 Ollama。"
+  say "$(t "提醒：暂未检测到 Ollama 服务。聊天模型可能无法响应，请先启动 Ollama。" "Note: Ollama was not found. Models may not answer; start Ollama first.")"
 else
-  say "Ollama 服务可访问。"
+  say "$(t "Ollama 服务可访问。" "Ollama is reachable.")"
 fi
 open "http://127.0.0.1:5173" >/dev/null 2>&1 || true
-say "关闭服务请双击同级目录中的 STOP_LOCAL_AGENT.command。"
-read -r -p "启动完成。按回车关闭此窗口（服务会继续运行）..." _
+say "$(t "关闭服务请双击同级目录中的 STOP_LOCAL_AGENT.command。" "To stop the services, double-click STOP_LOCAL_AGENT.command in the same folder.")"
+read -r -p "$(t "启动完成。按回车关闭此窗口（服务会继续运行）..." "Started. Press Return to close this window (the services keep running)...")" _

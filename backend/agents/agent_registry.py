@@ -83,6 +83,7 @@ class AgentRegistry:
         config = self._read_config()
         config = self._purge_removed_predefined(config)
         config = self._remove_legacy_custom_name_conflicts(config)
+        config = self._grant_new_default_capabilities(config)
         agents: dict[str, AgentDefinition] = {}
         frozen_copies_removed = False
         for path in sorted(self.role_directory.glob("*.md")):
@@ -113,10 +114,11 @@ class AgentRegistry:
             # need to manually grant the tools required by the standard team.
             # Explicit owner-managed config remains authoritative when present.
             default_capabilities = {
-                "data_analyst": ["data_analysis", "workspace_file_management", "python_execution"],
-                "excel_specialist": ["excel_processing", "python_execution"],
-                "qa_agent": ["quality_assurance"],
-                "file_manager": ["workspace_file_management"],
+                "data_analyst": ["data_analysis", "workspace_file_management", "python_execution", "ocr", "image_processing"],
+                "excel_specialist": ["excel_processing", "python_execution", "ocr", "image_processing"],
+                "qa_agent": ["quality_assurance", "ocr"],
+                "research_agent": ["ocr", "image_processing"],
+                "file_manager": ["workspace_file_management", "image_processing"],
                 "developer": ["workspace_file_management", "data_analysis"],
                 "sql_agent": ["data_analysis"],
             }.get(path.stem, [])
@@ -166,6 +168,37 @@ class AgentRegistry:
         self._agents = agents
         if frozen_copies_removed:
             self._write_config(config)
+
+    # Capabilities added to built-in Agents after a release. An owner who already saved an
+    # Agent has an explicit capability list, so a new default would never reach them; each
+    # entry is granted once (recorded in __granted_defaults__) and can be removed again in
+    # Agent Management without coming back.
+    NEW_DEFAULT_CAPABILITIES = {
+        "ocr": ("data_analyst", "excel_specialist", "research_agent", "qa_agent"),  # V2.22.8.0
+        "image_processing": ("data_analyst", "excel_specialist", "research_agent", "file_manager"),  # V2.22.12.0
+    }
+
+    def _grant_new_default_capabilities(self, config: dict[str, Any]) -> dict[str, Any]:
+        granted = config.get("__granted_defaults__", [])
+        granted = list(granted) if isinstance(granted, list) else []
+        changed = False
+        for capability, agent_ids in self.NEW_DEFAULT_CAPABILITIES.items():
+            if capability in granted:
+                continue
+            for agent_id in agent_ids:
+                item = config.get(agent_id)
+                if isinstance(item, dict) and isinstance(item.get("capabilities"), list) and item["capabilities"] \
+                        and capability not in item["capabilities"]:
+                    item["capabilities"] = [*item["capabilities"], capability]
+            granted.append(capability)
+            changed = True
+        if changed:
+            config["__granted_defaults__"] = granted
+            try:
+                self._write_config(config)
+            except OSError:
+                pass
+        return config
 
     def _purge_removed_predefined(self, config: dict[str, Any]) -> dict[str, Any]:
         """Permanently remove predefined roles previously marked as removed.

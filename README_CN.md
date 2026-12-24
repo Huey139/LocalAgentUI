@@ -4,7 +4,7 @@
 
 [English](README.md) · [更新日志](CHANGELOG.md) · [文档](docs/README.md)
 
-> **状态：实验性，持续开发中（当前版本 2.22.7.2）。** 主要在 macOS（Apple Silicon，8 GB）上，用 `qwen3.5:4b`、`qwen3:1.7b` 等小模型开发和测试。不同版本之间 API 和数据库结构可能变化。
+> **状态：实验性，持续开发中（当前版本 2.22.12.1）。** 主要在 macOS（Apple Silicon，8 GB）上，用 `qwen3.5:4b`、`qwen3:1.7b` 等小模型开发和测试。不同版本之间 API 和数据库结构可能变化。
 
 ![带需求清单的立项卡片](docs/images/chat.png)
 
@@ -43,13 +43,14 @@ QA 拿到契约检查结果、带行号的 Specialist 脚本和固定选择，�
 
 | 模块 | 内容 |
 |---|---|
-| 对话 | 分类（`Project`、`Chat` 和自定义分类）、置顶、重命名、附件、公式显示（KaTeX）、上下文预算查看与压缩、打开时回到上次的对话 |
+| 对话 | 分类（`Project`、`Chat` 和自定义分类）、置顶、重命名、公式显示（KaTeX）、显示上下文窗口被什么占用的 Context 面板、上下文压缩、重新打开上次的对话 |
+| 文件输入与输出 | 可附加各种常见文件：Word、Excel、CSV、PDF（文字、表格，扫描页走 OCR）、PowerPoint、图片、文本和代码、ZIP 压缩包，完整读取，按原文语言展示。结果可要求任意格式（Word、Excel、CSV、PDF、PowerPoint、Markdown、HTML、JSON、文本），每个文件都有下载按钮；一次要多个格式时，内容来自同一份。可打包和解压 ZIP，可把整个项目下载成一个 ZIP。图片可缩放、裁剪、旋转、转换格式、拼接，也可以问图里是什么 |
 | 项目 | 带需求清单和输入文件核对的确认卡片；概览、执行（计划、任务契约、QA、运行监控、停止/继续）、团队、项目 Prompt、知识库等页签 |
 | Agent | Main Agent，内置 Specialist（Data Analyst、Developer、Excel Specialist、File Manager、Research Agent、SQL Agent）和 QA Agent；每个都有自己的模型、能力和工具；可新增、编辑、移除和恢复；不同 Agent 可以用不同模型 |
-| 工具 | 内置工具组（文件读写、Excel、Python、数据库查询与修改、联网搜索、PDF 读取）、自定义 HTTPS API 工具、存放在仓库之外的密钥、能力总览、Python 库管理（批准清单、一键安装、Agent 申请安装） |
+| 工具 | 内置工具组（文件、文件导出、压缩包、图片、Excel、Python、数据库查询与修改、联网搜索、PDF 读取、OCR）、自定义 HTTPS API 工具、存放在仓库之外的密钥、能力总览、Python 库管理（批准清单、一键安装、Agent 申请安装） |
 | Prompts | 项目层以上的所有 prompt 集中在一个页面：编辑、版本历史、恢复默认、按输入预算检查；还包括 Playbook 和按步骤的模型设置页签 |
-| 设置 | 语言（默认英文，可选中文）、时区与位置、QA 分歧的处理方式、模型与上下文预算、按步骤的思考模式 |
-| 工作区 | 浏览、上传、整理本地工作区里的文件 |
+| 设置 | 语言（中文、英文或跟随系统；页面、提示信息、启动脚本和模型自己说的话都跟着它，专有名词和原文内容保持原样）、时区与位置、QA 分歧的处理方式、模型与上下文预算、按步骤的思考模式 |
+| 工作区 | 浏览、上传、整理本地工作区里的文件；项目文件夹按项目名称显示 |
 | 治理 | 后端强制的工具权限、明确的执行授权、受限的 `python_run`、由系统执行的任务契约、保存的 QA 证据、审计事件 |
 | 持久化 | SQLite 加版本化迁移：对话、摘要、项目、任务、执行记录和产出物都留在本机 |
 
@@ -60,9 +61,12 @@ QA 拿到契约检查结果、带行号的 Specialist 脚本和固定选择，�
 ## 已知局限
 
 - 检查对结构性错误（文件缺失、列不对、合计对不上）很可靠，对分析本身的错误还不够：项目可能通过所有检查，模型或报告里的数字仍然是错的。关键结果请自己核对。
-- 书面报告和图表里的数字还没有和数据文件核对，目前只核对项目对话里的回答。
+- 书面报告里的数字会和项目的数据文件核对，但找不到出处的数字目前只作为警告交给 QA，不会判失败；图表还不核对。
+- 小模型的任务尝试失败率仍然不低（工具轮次用完、工具调用格式错误），一个项目通常要按一次或几次「继续执行」。见[故障排查](docs/TROUBLESHOOTING.md)。
 - 在 8 GB 的 Mac 上用 4B 模型，多步骤的分析项目可能要跑好几个小时。
 - 目前只支持一个 Ollama 服务地址，所有 Agent 用同一个。
+- 还没有定时任务、通知和邮件功能，见[路线图](ROADMAP.md)。
+- 本地 API 没有登录，只应从同一台 Mac 访问。
 
 ## 环境要求
 
@@ -135,9 +139,9 @@ backend/
   services/              立项、输入文件解析、规划器、任务规格、需求清单、Playbook、结果问答
   orchestration/         后台执行、任务契约与检查、QA 分派与复核、通知
   agents/                Agent 注册表、Specialist 运行时、进展与卡住检测
-  tools/                 文件、Excel、Python 沙箱、SQL、PDF、联网搜索、API 工具及其清单
+  tools/                 文件读取与导出、ZIP、图片、OCR、Excel、Python 沙箱、SQL、联网搜索、API 工具、清单
   prompts/               分层 prompt：系统、角色、流程指引、参考卡片
-  core/                  Ollama 客户端、语言层、按步骤的生成设置、日志
+  core/                  Ollama 客户端、语言层与消息目录、按步骤的生成设置、日志
   db/                    版本化 SQLite 迁移
   evals/                 轨迹评估
   tests/                 pytest 测试
@@ -145,7 +149,7 @@ docs/                    安装、配置、架构、版本说明
 examples/                带预期结果的 Excel 示例项目
 ```
 
-更多内容：[架构概览](docs/architecture/README.md) · [Prompt 架构](docs/architecture/PROMPT_ARCHITECTURE.md) · [对话记忆](docs/CONVERSATION_MEMORY.md)。
+更多内容（英文）：[架构概览](docs/architecture/README.md) · [项目执行](docs/architecture/PROJECT_EXECUTION.md) · [Agent 与工具](docs/architecture/AGENTS_AND_TOOLS.md) · [Prompt 架构](docs/architecture/PROMPT_ARCHITECTURE.md) · [上下文与文件](docs/architecture/CONTEXT_AND_FILES.md) · [数据库](docs/architecture/DATABASE.md) · [对话记忆](docs/CONVERSATION_MEMORY.md)。下一步计划见[路线图](ROADMAP.md)（英文）。
 
 ## 开发
 

@@ -143,7 +143,8 @@ def test_completed_project_posts_deliverables_to_chat(env):
     assert notice["metadata"]["project_folder"] in notice["content"]
     actions = notice["metadata"]["ui_actions"]
     assert actions[0] == {"type": "project.save_playbook", "project_id": PROJECT_ID, "label": "保存为 Playbook"}
-    folders = actions[1:]
+    assert {"type": "project.download_zip", "project_id": PROJECT_ID, "label": "全部下载（ZIP）"} in actions
+    folders = [a for a in actions[1:] if a["type"] != "project.download_zip"]
     assert [a["target"] for a in folders] == ["artifacts", "workspace"]
     assert all(a["type"] == "project.open_folder" and a["project_id"] == PROJECT_ID for a in folders)
 

@@ -97,6 +97,15 @@
           }
         },
         {
+          "name": "pypdfium2",
+          "import": "pypdfium2",
+          "spec": "pypdfium2>=4,<6",
+          "about": {
+            "zh": "把扫描版 PDF 页面转成图片，供 OCR 识别",
+            "en": "Renders scanned PDF pages for OCR"
+          }
+        },
+        {
           "name": "python-docx",
           "import": "docx",
           "spec": "python-docx>=1.1,<2",
@@ -112,6 +121,24 @@
           "about": {
             "zh": "生成 PDF 报告",
             "en": "Write PDF reports"
+          }
+        },
+        {
+          "name": "python-pptx",
+          "import": "pptx",
+          "spec": "python-pptx>=1,<2",
+          "about": {
+            "zh": "生成 PowerPoint 演示文稿",
+            "en": "Write PowerPoint presentations"
+          }
+        },
+        {
+          "name": "pillow-heif",
+          "import": "pillow_heif",
+          "spec": "pillow-heif>=0.18,<2",
+          "about": {
+            "zh": "读取 iPhone 的 HEIC 照片（不装时 macOS 用系统自带的 sips）",
+            "en": "Read iPhone HEIC photos (without it, macOS uses its own sips)"
           }
         }
       ]

@@ -29,6 +29,16 @@ from . import task_spec
 
 CallModel = Callable[..., Awaitable[str]]   # (messages, *, schema=None, think=False, num_predict=...) -> content
 
+
+def _in_project_language(system: str) -> str:
+    """V2.22.11.0: the plan and the briefs are shown to the user, so they follow the project text language
+    (Settings → Language unless LOCAL_AGENT_PROJECT_TEXT_LANGUAGE says otherwise)."""
+    from .quick_project import project_text_language_name
+    name = project_text_language_name() or "the user's language"
+    if name == "English":
+        return system
+    return system.replace("plain English prose", f"plain prose in {name}").replace("Write in English;", f"Write in {name};")
+
 THINK_SYSTEM = (
     "You plan a project for small local Specialist agents. Think it through, then write the plan in plain English prose "
     "(no JSON). Cover:\n"
@@ -132,7 +142,7 @@ def think_messages(objective: str, requirements: list[dict[str, Any]], data: str
     checklist = "\n".join(f"{item['code']}. {item['text']}" for item in requirements) or "(none)"
     user = (f"OBJECTIVE:\n{objective}\n\nREQUIREMENTS:\n{checklist}\n\nDATA:\n{data}\n\n"
             f"CAPABILITIES of the available Specialists: {', '.join(capabilities)}")
-    return [{"role": "system", "content": THINK_SYSTEM}, {"role": "user", "content": user}]
+    return [{"role": "system", "content": _in_project_language(THINK_SYSTEM)}, {"role": "user", "content": user}]
 
 
 def interface_messages(plan_text: str, capabilities: list[str]) -> list[dict[str, str]]:
@@ -150,7 +160,7 @@ def brief_messages(task: dict[str, Any], interface: dict[str, Any], plan_text: s
     visible = {key: value for key, value in task.items() if not key.startswith("_")}
     user = (f"PLAN (prose):\n{plan_text[:3500]}\n\nINTERFACE (all Tasks):\n{shared}\n\nDATA:\n{data}\n\n"
             f"THIS TASK: {json.dumps(visible, ensure_ascii=False)}\nRequirements it delivers (user's words):\n{wording}")
-    return [{"role": "system", "content": BRIEF_SYSTEM}, {"role": "user", "content": user}]
+    return [{"role": "system", "content": _in_project_language(BRIEF_SYSTEM)}, {"role": "user", "content": user}]
 
 
 def task_payload(task: dict[str, Any], brief: dict[str, Any] | None) -> dict[str, Any]:

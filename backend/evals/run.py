@@ -6,12 +6,22 @@ Exit code 1 when any defect is missed or any correct deliverable is rejected.
 from __future__ import annotations
 
 import argparse
+import atexit
 import json
+import os
 import shutil
 import sys
 import tempfile
 from pathlib import Path
 from typing import Any
+
+# V2.22.8.0: evals never write into the real workspace or database, and never reach the real
+# Ollama (the same isolation as the tests). Set before any backend module reads them.
+_EVAL_ROOT = tempfile.mkdtemp(prefix="local-agent-evals-")
+os.environ["AGENT_WORKSPACE"] = os.path.join(_EVAL_ROOT, "AgentWorkspace")
+os.environ["LOCAL_AGENT_DB_PATH"] = os.path.join(_EVAL_ROOT, "local_agent.db")
+os.environ["OLLAMA_BASE_URL"] = os.environ.get("LOCAL_AGENT_TEST_OLLAMA_URL", "http://127.0.0.1:9/v1")
+atexit.register(shutil.rmtree, _EVAL_ROOT, True)
 
 from .cases import CASES, QA_CASES
 from .data import write_base

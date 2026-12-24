@@ -19,6 +19,6 @@ The root [CHANGELOG](../../CHANGELOG.md) is the authoritative list of changes fo
 
 From 2.16 on, design notes are written directly into the CHANGELOG entry ("Why" / "Changed" sections) instead of separate files.
 
-[archive/](archive/) holds older material that is no longer current: the full unmerged changelog for 2.6 – 2.22 (`CHANGELOG_DETAILED_2.6-2.22.md`), the superseded database schema v2 description, and early upgrade notes.
+[archive/](archive/) holds older material that is no longer current: the full unmerged changelog for 2.6 – 2.22 (`CHANGELOG_DETAILED_2.6-2.22.md`), early upgrade notes, and in [archive/superseded/](archive/superseded/README.md) the design documents that the current [architecture documents](../architecture/README.md) replaced.
 
 These notes describe the design at the time they were written. Check the current source code before relying on them.

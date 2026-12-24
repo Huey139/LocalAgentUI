@@ -1,53 +1,52 @@
 # Troubleshooting
 
-## Python or Node.js command not found
+Logs are in `.local-agent-run/` in the repository: `backend-startup.stderr.log` and `frontend.log` for start-up, and `logs/` for the running backend (`app.jsonl`, `error.jsonl`, `model_runtime.jsonl` for every model call, `access.jsonl`). How to read them: [Structured logging](architecture/STRUCTURED_LOGGING.md).
 
-Verify installation and PATH configuration:
+## Starting
 
-```bash
-python3 --version
-node --version
-npm --version
-```
+**The start script stops with an error.** It prints which check failed (Python, Node.js, npm, packages, a port). Python must be 3.10 or newer, Node.js 20.19+ or 22.13+. If packages failed to install, run `.venv/bin/python -m pip install -r backend/requirements.txt` and read pip's error.
 
-Install Python and a supported Node.js version, then open a new terminal and retry.
+**Port 8000 or 5173 is in use.** The scripts do not stop programs they did not start. `lsof -i :8000` shows what holds the port; stop that program yourself, or set `LOCAL_AGENT_PORT`.
 
-## Backend does not start
+**The page opens but nothing loads.** The backend is not answering. Check `backend-startup.stderr.log`; open <http://127.0.0.1:8000/docs> to see whether the backend is up.
 
-- Confirm Python is 3.10 or newer.
-- Confirm `PYTHON_BIN` in `.env` points to the intended global interpreter. Reinstall dependencies with `"$PYTHON_BIN" -m pip install -r backend/requirements.txt` (or use `python3` if `PYTHON_BIN` is not set).
-- Check whether port `8000` is already in use.
-- Review `.local-agent-run/backend.log` when using the launch script.
+**A database migration fails.** Do not delete the database first. Copy `data/local_agent.db` somewhere safe, then read the error at the end of `backend-startup.stderr.log`. Migrations are in `backend/db/migrations/` and are never edited after release; see [Database](architecture/DATABASE.md).
 
-## Frontend does not start
+## Ollama and models
 
-- Confirm the installed Node.js version satisfies the current Vite dependency tree.
-- From `frontend/`, run `npm ci`.
-- Check whether port `5173` is already in use.
-- Review `.local-agent-run/frontend.log` when using the launch script.
+**"Ollama is not reachable"**, or no models are listed: start the Ollama app, then check `curl http://localhost:11434/api/tags`. If Ollama runs elsewhere, set `OLLAMA_BASE_URL`.
 
-## Ollama is unavailable or no model is listed
+**"Model not installed".** The model chosen for an Agent must be in `ollama list`. Run `ollama pull <model>` or choose another model on the Agents page.
 
-```bash
-ollama --version
-ollama list
-curl http://localhost:11434/api/tags
-```
+**Answers stop, or calls fail with a connection error during a project.** Usually the Mac ran out of memory and Ollama unloaded or restarted the model. Close large applications, use a smaller model or a smaller context window (Settings), and press **Continue execution** on the project.
 
-Start the Ollama application/service. If no model is installed, download one, for example `ollama pull qwen3:1.7b`. Check `OLLAMA_BASE_URL` and `OLLAMA_MODEL` in `.env`, and restart LocalAgentUI after changing them.
+**A model's answer is cut off, or the Context panel shows nearly full.** Lower the application budget or raise `num_ctx` in Settings, for that model; the panel shows what takes the space (system, project, summary, chat).
 
-## Selected model is not installed
+## Projects
 
-The model assigned to Main Agent or a Specialist Agent must appear in `ollama list`. Download it or select a model that is already installed.
+**A project paused.** The project page says why and what to do. The common causes:
 
-## Web search is unavailable
+- *Out of tool rounds* (a Task used its 12 rounds, more for large Tasks). Pressing Continue execution starts a new attempt that is told what the last one did. If one Task keeps running out, the Task is too big for the model: edit it into smaller Tasks or use a larger model. `LOCAL_AGENT_SPECIALIST_MAX_TOOL_ROUNDS` raises the limit (up to 24).
+- *Three failed attempts.* Retries are counted in windows of three; Continue execution opens a new window. Read the last attempt's error on the Task first.
+- *The model returned an empty or malformed tool call.* Small models do this now and then; Continue execution normally gets past it. If it repeats, use a 4B model or larger.
+- *Time budget used up* (3 hours per run). Continue execution resumes.
 
-The web-search command is optional and requires `SERPAPI_API_KEY`. Add a valid key to `.env` and restart the backend. Local Ollama chat does not require this key.
+**A Task says a Python library is missing.** Approve the request in the chat or on the Tool page (Tools → Built-in tools → Python → Libraries), or install it with `.venv/bin/python -m pip install <name>`, then continue.
 
-## Database initialisation or migration fails
+**The report's numbers look wrong.** Reports are checked against the computed results, and a mismatch is shown as a warning on the project. Open the Task outputs to see the computed values.
 
-Do not delete the database as a first troubleshooting step. Back up the configured database file and inspect the backend error. Database migrations are stored in `backend/db/migrations/`; previously applied migrations should not be edited in place. If you need to reset a disposable development database, understand the reset script before running it because it removes local application data.
+## Files
 
-## Ports are already in use
+**An export says a format needs a library** (Word, PDF, PowerPoint): install `python-docx`, `reportlab` or `python-pptx`. The message names the library.
 
-The launch script intentionally avoids stopping unrelated processes. Identify the process using ports `8000` or `5173`, then stop or reconfigure that process yourself. Do not terminate a process solely by port number if you do not know what it is.
+**A scanned PDF or a photo gives no text.** OCR uses macOS Vision through `pyobjc-framework-Vision` (installed by the start script on macOS) and `pypdfium2` for PDF pages. Long documents are read in full up to a budget; the answer says when it stopped early and how to read the rest.
+
+**A ZIP is refused.** Encrypted archives, paths that would leave the target folder, and archives that unpack to more than the size limit are refused on purpose; the message says which.
+
+**A HEIC photo cannot be opened.** Install `pillow-heif`, or let macOS convert it (the app uses `sips` when the library is missing).
+
+**Web search says "Needs setup".** Add a SerpApi key under Tools → Keys & connections. Chat and projects work without it.
+
+## Reporting a problem
+
+Open an issue with the version (sidebar), what you did, what you expected, and the relevant lines from `logs/error.jsonl`. Remove file names, paths and data you do not want public.

@@ -8,7 +8,7 @@ import itertools
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterable
 
 import httpx
 
@@ -276,14 +276,35 @@ class DeliverableGuard:
                 "Write your own deliverables under their own names instead.")
 
 
-def _next_attempt_hint(project_id: str | None, task_id: str | None) -> str:
-    """What the next attempt should do: fix the saved script when there is one."""
+def _next_attempt_hint(project_id: str | None, task_id: str | None, tool_names: Iterable[str] | None = None) -> str:
+    """What the next attempt should do, naming only tools this Agent has in this scope (V2.22.9.0: a Chat
+    delegation without python_run was told to "write one complete python_run script")."""
+    names = set(tool_names) if tool_names is not None else {"python_run", "python_patch_run"}
     from ..tools.python_tools import load_saved_script
     saved = load_saved_script(get_agent_workspace(), project_id, task_id) if project_id and task_id else None
-    if saved:
+    if saved and "python_patch_run" in names:
         return ("Next attempt: the last script is saved; fix it with python_patch_run (only the failing lines), "
                 "check its output once, then answer.")
-    return "Next attempt: write the deliverables in one complete python_run script, check its output once, then answer."
+    if "python_run" in names:
+        return "Next attempt: write the deliverables in one complete python_run script, check its output once, then answer."
+    if "export_file" in names:
+        return "Next attempt: write the complete content once and save it with one export_file call per file, then answer."
+    return "Next attempt: answer with what you found; this Agent has no tool that writes files here."
+
+
+# Tools that exist only inside a Project (their register functions return without a project_id).
+PROJECT_ONLY_TOOLS = frozenset({"excel_create_workbook", "excel_inspect_workbook", "python_run"})
+
+
+def tools_in_scope(agent_id: str, effective_tools: Iterable[str], *, has_project: bool) -> list[str]:
+    """The tools a Specialist really gets when delegated from this Chat. The delegate schema used to list
+    the configured tools, so the Main Agent sent an Excel job to a Specialist that had no Excel tool here."""
+    tools = set(effective_tools)
+    if not has_project:
+        tools -= PROJECT_ONLY_TOOLS
+    if agent_id == "qa_agent":
+        tools.discard("export_file")
+    return sorted(tools)
 
 
 def _specialist_time_budget_seconds() -> int:
@@ -359,7 +380,8 @@ class AgentRuntime:
         self.timeout_seconds = max(60.0, timeout_seconds)
 
     def _tool_manager(self, agent: AgentDefinition, project_id: str | None = None, *, project_task: bool = False,
-                      database_read: bool = False, task_id: str | None = None) -> ToolManager:
+                      database_read: bool = False, task_id: str | None = None,
+                      chat_id: str | None = None) -> ToolManager:
         manager = ToolManager()
         permissions = resolve_agent_tool_permissions(agent.capabilities, agent.allowed_tools, agent.denied_tools)
         effective_tools = set(permissions["effective_tools"])
@@ -407,6 +429,10 @@ class AgentRuntime:
             allow_file_write = write_enabled and "workspace_modify" in effective_tools
             allow_file_read = not ({"workspace_list", "workspace_read"} & denied_tools)
             register_file_tools(manager, file_manager, allow_write=allow_file_write, allow_read=allow_file_read, allow_delete=False)
+            if allow_file_read and {"ocr_extract_text", "image_describe"} & effective_tools:
+                # V2.22.8.0: images and scans, through the OCR capability.
+                from ..tools.ocr_tools import register_ocr_tools
+                register_ocr_tools(manager, file_manager, model=agent.model, effective_tools=effective_tools)
 
         if "excel_create_workbook" in effective_tools or "excel_inspect_workbook" in effective_tools:
             register_excel_tools(
@@ -426,6 +452,35 @@ class AgentRuntime:
                 # V2.22.0.1: reports with charts are built by a tool, not hand-written PDF code.
                 from ..tools.report_tools import register_report_tools
                 register_report_tools(manager, lambda: _safe_project_dir(workspace, project_id))
+
+        # V2.22.10.0: one FileScope per scope says what the Agent may read and where its files go.
+        from ..tools import file_access
+        fallback = file_manager.resolve if read_enabled else None
+        scope = (file_access.project_scope(workspace, project_id, fallback) if project_task and project_id
+                 else file_access.chat_scope(chat_id, fallback) if chat_id else None)
+        if read_enabled and allow_file_read:
+            # Any common file type as text, in parts (Word, Excel, PowerPoint, PDF, images, ZIP listings…).
+            from ..tools import attachment_readers
+            attachment_readers.register_read_tool(
+                manager, scope or file_access.FileScope([], None, file_manager.resolve))
+
+        if "export_file" in effective_tools and agent.agent_id != "qa_agent" and scope is not None:
+            # V2.22.9.0: any common file format, in every scope. Inside a Project Task the file goes to the
+            # Project's artifacts directory; a Specialist delegated from a Chat writes into that Chat's
+            # temporary workspace, where the file gets a Download button. Before, a Chat delegation had no
+            # write tool at all (excel_create_workbook and python_run need a Project).
+            from ..tools import file_export
+            file_export.register_export_tool(manager, scope.sink)
+
+        if {"archive_create", "archive_extract"} & effective_tools and agent.agent_id != "qa_agent" and scope is not None:
+            from ..tools import archive_tools
+            archive_tools.register_archive_tools(manager, scope)
+
+        if {"image_inspect", "image_convert"} & effective_tools and scope is not None:
+            # V2.22.12.0: image files (QA may inspect, never write).
+            from ..tools import image_tools
+            image_tools.register_image_tools(
+                manager, scope, allow_convert="image_convert" in effective_tools and agent.agent_id != "qa_agent")
 
         if project_task and project_id and task_id and agent.agent_id != "qa_agent":
             # V2.22.0.0: the Specialist can run its Task's contract checks before finishing.
@@ -582,7 +637,8 @@ class AgentRuntime:
             effective_tools = set(permissions["effective_tools"])
             project_task = bool(project_id and execution_job_id)
             database_read = project_task and _task_declares_database_read(task_id)
-            tool_manager = self._tool_manager(agent, project_id, project_task=project_task, database_read=database_read, task_id=task_id)
+            tool_manager = self._tool_manager(agent, project_id, project_task=project_task, database_read=database_read,
+                                              task_id=task_id, chat_id=None if project_task else conversation_id)
             workspace = get_agent_workspace()
             state_dir = workspace / ".agent_state"
             settings_path = state_dir / "project_permissions.json"
@@ -751,7 +807,7 @@ class AgentRuntime:
                             return ran_out(
                                 f"Specialist used its {base_time_budget // 60}-minute time budget without finishing "
                                 f"({tool_calls_made} tool calls{', after one continuation from a checkpoint' if continued else ''}). "
-                                + _next_attempt_hint(project_id, task_id))
+                                + _next_attempt_hint(project_id, task_id, tool_manager.names()))
                     # Streamed: the HTTP read timeout then applies between chunks, not to
                     # the whole answer. A Thinking round of qwen3:4b on an 8 GB M2 can take
                     # longer than the 600 s timeout and was cut off as "ReadTimeout" twice in
@@ -881,7 +937,7 @@ class AgentRuntime:
                             False, agent.agent_id, model=selected_model,
                             error=(f"Specialist is stuck: {tracker.stuck_reason}. Stopped early instead of using the rest of the budget. "
                                    "Next attempt: change the approach"
-                                   + (" — avoid: " + "; ".join(avoid) if avoid else "") + ". " + _next_attempt_hint(project_id, task_id)),
+                                   + (" — avoid: " + "; ".join(avoid) if avoid else "") + ". " + _next_attempt_hint(project_id, task_id, tool_manager.names())),
                             project_id=project_id, task_id=task_id, failure_kind="stalled", progress=tracker.summary())
                 if is_qa:
                     verdict = await forced_qa_verdict()
@@ -889,7 +945,7 @@ class AgentRuntime:
                         return verdict
                     return AgentExecutionResult(False, agent.agent_id, model=selected_model, error=f"QA Agent used its {max_tool_rounds} inspection rounds and could not give a verdict.", project_id=project_id, task_id=task_id)
                 return ran_out(f"Specialist reached the configured {max_tool_rounds}-round tool-call limit without a final answer"
-                               f"{' (after one continuation from a checkpoint)' if continued else ''}. " + _next_attempt_hint(project_id, task_id))
+                               f"{' (after one continuation from a checkpoint)' if continued else ''}. " + _next_attempt_hint(project_id, task_id, tool_manager.names()))
         except (httpx.HTTPError, ValueError, KeyError, TypeError, RuntimeError, OSError) as exc:
             return AgentExecutionResult(
                 False, agent.agent_id, model=selected_model,

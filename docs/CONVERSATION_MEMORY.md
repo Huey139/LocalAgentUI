@@ -1,6 +1,6 @@
-# Conversation History, Context and Memory (V2.8.8)
+# Conversation History, Context and Memory
 
-This document describes the storage and runtime behaviour verified in the V2.8.8 codebase. It separates four concepts that serve different purposes.
+This document describes the storage and runtime behaviour of version 2.22.12 (first written for V2.8.8; the model below is unchanged since, with the additions marked). It separates four concepts that serve different purposes.
 
 - **Conversation History:** the durable, ordered source record of messages and tool interactions in a Chat.
 - **Summary:** a compressed factual representation of older messages, used to preserve continuity while limiting prompt size.
@@ -9,7 +9,7 @@ This document describes the storage and runtime behaviour verified in the V2.8.8
 
 ## 1. Storage model
 
-| Table | Purpose | V2.8.8 status |
+| Table | Purpose | Status |
 |---|---|---|
 | `sys_chats` | Chat record, including title/category and optional Project association | Runtime storage |
 | `sys_chat_messages` | Ordered Chat messages and tool-call/result records | Runtime storage |
@@ -26,7 +26,7 @@ Assistant tool calls are retained with their associated tool responses so the in
 
 ## 2. Request context assembly
 
-The V2.8.8 request path broadly performs these steps:
+A chat turn broadly performs these steps:
 
 1. Persist the incoming user message and identify the Chat's ordered history.
 2. Load the Chat's rolling summary, if one exists.
@@ -37,7 +37,9 @@ The V2.8.8 request path broadly performs these steps:
 7. Assemble the system message, selected history and current request for the Ollama-compatible chat endpoint.
 8. Persist the assistant result and context/token usage report.
 
-The responsibilities are distributed across `main.py`, `prompt_manager.py`, `runtime_environment.py`, `context_manager.py` and `conversation_manager.py`. V2.8.8 does not have one fully unified Context Manager that owns every retrieval, prioritisation, budget and assembly step.
+Attached files enter step 5 as text: all files of a turn share one budget (30,000 characters, 3,000–12,000 per file), each with an overview line and its beginning; what is left out is stated and read on demand with `read_document` (V2.22.10). Attachments stay with the next three turns of a Chat until other files are attached. Large tool results are compacted before they re-enter the history (`context/tool_result_compactor.py`). See [Context and files](architecture/CONTEXT_AND_FILES.md).
+
+The responsibilities are distributed across `main.py`, `prompt_manager.py`, `runtime_environment.py`, `context_manager.py` and `conversation_manager.py`. There is no single unified Context Manager that owns every retrieval, prioritisation, budget and assembly step.
 
 ## 3. Rolling summaries and compaction
 
@@ -69,7 +71,7 @@ The retrieval implementation uses lexical/keyword matching and recency/importanc
 
 ## 5. Memory: implemented versus schema-only
 
-### Implemented in V2.8.8
+### Implemented
 
 - `sys_memory_items` supports explicitly curated Global and Project-scoped Memory.
 - Local API endpoints support listing, creating and archiving Memory items.
@@ -82,11 +84,11 @@ The retrieval implementation uses lexical/keyword matching and recency/importanc
 - `sys_memory_versions`: version-history table; no runtime versioning workflow was found.
 - `sys_memory_consolidation_jobs`: job table; no runtime consolidation worker or lifecycle was found.
 
-Therefore, V2.8.8 should not be described as having automatic Chat Memory extraction, full Memory versioning, or automatic Memory consolidation.
+Therefore the system should not be described as having automatic Chat Memory extraction, full Memory versioning, or automatic Memory consolidation. Project Knowledge (Project → Knowledge, `sys_project_knowledge`) is a separate, user-confirmed store of facts per Project; Playbooks (`sys_playbooks`) keep the method of a successful project.
 
 ## 6. Token budget and runtime context
 
-The Ollama Runtime settings are persisted per model. The default values in the V2.8.8 code are:
+The Ollama Runtime settings are persisted per model (Settings → Model & Context). The defaults are:
 
 | Setting | Default | Meaning |
 |---|---:|---|
@@ -104,7 +106,7 @@ Token usage is persisted to `sys_context_usage`. If Ollama returns usage fields,
 
 If the unsummarised history does not fit the available request budget, the selector raises an overflow rather than silently dropping older unsummarised messages. The API reports the context overflow (HTTP 413) when safe summarisation cannot make the request fit.
 
-V2.8.8 does **not** implement a separate staged Context Recovery Controller. The presence of a `recovery_threshold_percent` setting does not mean that a complete recovery workflow exists. Current behaviour consists of rolling-summary refresh, manual compaction, budget checks and explicit overflow reporting.
+When normal assembly overflows, the Chat is compacted at once and assembly is retried; if it still does not fit, a minimal recovery profile (compact P1–P6, earlier history left out, flagged in the context report) is used before the request is refused. There is no separate staged Context Recovery Controller. The presence of a `recovery_threshold_percent` setting does not mean that a complete recovery workflow exists. Current behaviour consists of rolling-summary refresh, manual compaction, budget checks and explicit overflow reporting.
 
 ## 8. Related implementation files
 
@@ -129,3 +131,7 @@ The legacy summary-related environment variables remain relevant to rolling-summ
 | `LOCAL_AGENT_SUMMARY_KEEP_RECENT_MESSAGES` | `8` | Recent messages retained verbatim by the summary routine |
 
 The primary request input/output envelope is configured per model in Ollama Runtime Settings, not solely by these legacy environment variables. See [Configuration](CONFIGURATION.md).
+
+## 10. The Context panel
+
+The Context panel of a Chat and of a Project chat shows the context of the last model call: each prompt layer, the history, the summary, estimated and actual tokens. A Chat whose recent turns made no model call (system notices, buttons such as Continue execution) has no such record; the panel then asks `GET /api/chats/{id}/context-size`, which assembles the same layers as an ordinary turn with the stored summary and returns the estimate without calling the model (V2.22.11.3). Actual input and output tokens appear only after a model call.

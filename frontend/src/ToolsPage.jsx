@@ -170,7 +170,7 @@ function GroupModal({ group, catalog, request, onClose, onSaved, initialTab }) {
       <div className="tool-facts">
         <div><span>{tx("状态", "Status")}</span><StatusPill status={group.status} /></div>
         <div><span>{tx("风险", "Risk")}</span><strong>{RISK()[group.risk] || group.risk}</strong></div>
-        <div><span>Provider</span><strong>{group.providers.find(item => item.id === group.config.provider)?.name || tx("本机", "This computer")}</strong></div>
+        <div><span>{tx("提供方", "Provider")}</span><strong>{group.providers.find(item => item.id === group.config.provider)?.name || tx("本机", "This computer")}</strong></div>
       </div>
       <Problems items={group.status === "needs_setup" ? group.problems : []} />
       <h3>{tx("包含的工具", "Tools in this group")}</h3>
@@ -179,7 +179,7 @@ function GroupModal({ group, catalog, request, onClose, onSaved, initialTab }) {
     </div>}
     {tab === "config" && <div className="tool-modal-body tool-editor-grid">
       {group.can_disable && <label className="settings-field tool-field-wide tool-check"><input type="checkbox" checked={enabled} onChange={e => setEnabled(e.target.checked)} />{tx("启用这一组工具", "Enable this tool group")}</label>}
-      {group.providers.length > 0 && <label className="settings-field tool-field-wide">Provider<select value={provider} onChange={e => setProvider(e.target.value)}>{group.providers.map(item => <option key={item.id} value={item.id}>{item.name}</option>)}</select>
+      {group.providers.length > 0 && <label className="settings-field tool-field-wide">{tx("提供方", "Provider")}<select value={provider} onChange={e => setProvider(e.target.value)}>{group.providers.map(item => <option key={item.id} value={item.id}>{item.name}</option>)}</select>
         {group.providers.filter(item => item.id === provider).map(item => <small key={item.id}>{item.note}{item.credential && <> {tx("需要的凭据：", "Credential: ")}<code>{item.credential}</code>{tx("（在「密钥与连接」里填写）", " (set it under Keys & connections)")}</>}{item.missing?.length ? <> {tx("缺少：", "Missing: ")}{item.missing.join(", ")}</> : null}</small>)}
       </label>}
       {group.settings.map(setting => <label className="settings-field" key={setting.key}>{setting.label}<input type="number" min={setting.min} max={setting.max} value={settings[setting.key] ?? setting.default} onChange={e => setSettings({ ...settings, [setting.key]: e.target.value === "" ? "" : Number(e.target.value) })} /><small>{tx("默认", "Default")} {setting.default}</small></label>)}
@@ -360,7 +360,7 @@ export default function ToolManagementPage({ request }) {
   const tabs = [["builtin", tx("内置工具", "Built-in tools")], ["api", tx("API 工具", "API tools")], ["keys", tx("密钥与连接", "Keys & connections")], ["capabilities", "Capability"], ["system", tx("系统工具", "System tools")]].map(([key, label]) => [key, catalog ? `${label} ${counts[key]}` : label]);
   const duplicateSearch = catalog?.api.filter(item => item.category === "search" || /serpapi|google/i.test(`${item.endpoint} ${item.name}`)) || [];
   return <div className="standard-page tool-page">
-    <div className="page-heading"><div><div className="eyebrow">TOOL REGISTRY</div><h1>Tool Management</h1><p>{tx("Agent 能调用的所有工具都在这里：内置工具可以配置，API 工具可以自己添加；Capability 决定哪些 Agent 能用。", "Every tool an Agent can call lives here: configure built-in tools, add your own API tools; Capabilities decide which Agents may use them.")}</p></div>
+    <div className="page-heading"><div><div className="eyebrow">{tx("工具注册表", "TOOL REGISTRY")}</div><h1>{tx("工具管理", "Tool Management")}</h1><p>{tx("Agent 能调用的所有工具都在这里：内置工具可以配置，API 工具可以自己添加；Capability 决定哪些 Agent 能用。", "Every tool an Agent can call lives here: configure built-in tools, add your own API tools; Capabilities decide which Agents may use them.")}</p></div>
       {tab === "api" && <button className="primary-action" onClick={() => setModal({ kind: "api", tool: EMPTY_API })}>＋ {tx("新建 API 工具", "New API tool")}</button>}
       {tab === "keys" && <button className="primary-action" onClick={() => setModal({ kind: "key", credential: { type: "api_key" } })}>＋ {tx("新建凭据", "New credential")}</button>}
     </div>

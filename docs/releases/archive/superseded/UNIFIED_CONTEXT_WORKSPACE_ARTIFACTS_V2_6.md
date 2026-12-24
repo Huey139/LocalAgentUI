@@ -1,3 +1,5 @@
+> **Superseded.** This describes an earlier design and is kept for history. The current description is [CONTEXT_AND_FILES.md](../../../architecture/CONTEXT_AND_FILES.md).
+
 # Unified Context, Workspace & Artifact Management — V2.6
 
 ## Context layers

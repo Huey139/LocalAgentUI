@@ -15,6 +15,19 @@ import os
 # point it at a closed port before any backend module is imported.
 os.environ["OLLAMA_BASE_URL"] = os.environ.get("LOCAL_AGENT_TEST_OLLAMA_URL", "http://127.0.0.1:9/v1")
 
+# V2.22.8.0: tests must never write into the developer's real workspace or database. Before, every
+# run left project folders in ~/AgentWorkspace/.agent_state/project_prompts (1,165 of them by
+# 2026-12-21). The workspace, the database and the OCR cache now live in one temp folder per run;
+# tests that need their own still patch them as before.
+import atexit  # noqa: E402
+import shutil  # noqa: E402
+import tempfile  # noqa: E402
+
+_TEST_ROOT = tempfile.mkdtemp(prefix="local-agent-tests-")
+os.environ["AGENT_WORKSPACE"] = os.path.join(_TEST_ROOT, "AgentWorkspace")
+os.environ["LOCAL_AGENT_DB_PATH"] = os.path.join(_TEST_ROOT, "local_agent.db")
+atexit.register(shutil.rmtree, _TEST_ROOT, True)
+
 import pytest  # noqa: E402
 
 from backend.core import language

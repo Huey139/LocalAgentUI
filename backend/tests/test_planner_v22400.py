@@ -62,7 +62,9 @@ class Model:
         self.fail_brief = fail_brief
 
     async def __call__(self, messages, *, schema=None, think=False, num_predict=4096):
-        system = messages[0]["content"]
+        # V2.22.11.0: with a Chinese interface the planner asks for Chinese text; compare the English base prompt.
+        system = {planner._in_project_language(p): p for p in (planner.THINK_SYSTEM, planner.BRIEF_SYSTEM)}.get(
+            messages[0]["content"], messages[0]["content"])
         self.calls.append({"system": system, "user": messages[1]["content"], "schema": schema, "think": think, "num_predict": num_predict})
         if system == planner.THINK_SYSTEM:
             if self.think_empty_first and sum(1 for c in self.calls if c["system"] == planner.THINK_SYSTEM) == 1:

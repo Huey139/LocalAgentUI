@@ -2,6 +2,7 @@
 # set -u disabled for macOS compatibility
 
 ROOT="$(cd "$(dirname "$0")" && pwd)"
+. "$ROOT/scripts/ui_language.sh" 2>/dev/null || t() { printf "%s" "$2"; }
 RUN_DIR="$ROOT/.local-agent-run"
 
 say() { printf "[Local Agent] %s\n" "$1"; }
@@ -38,19 +39,19 @@ stop_pid() {
 
   if ! is_our_process "$pid" "$service"; then return 1; fi
 
-  say "正在停止 ${3:-${2:-service}}（PID $pid）..."
+  say "$(t "正在停止 ${3:-${2:-service}}（PID $pid）..." "Stopping ${3:-${2:-service}} (PID $pid)...")"
   kill -TERM "$pid" 2>/dev/null || true
 
   for i in {1..8}; do
     if ! kill -0 "$pid" 2>/dev/null || ! is_our_process "$pid" "$service"; then
-      say "${3:-${2:-service}} 已停止。"
+      say "$(t "${3:-${2:-service}} 已停止。" "${3:-${2:-service}} stopped.")"
       return 0
     fi
     sleep 1
   done
 
   if is_our_process "$pid" "$service"; then
-    say "${3:-${2:-service}} 未能正常退出，正在强制结束..."
+    say "$(t "${3:-${2:-service}} 未能正常退出，正在强制结束..." "${3:-${2:-service}} did not exit; forcing it to stop...")"
     kill -KILL "$pid" 2>/dev/null || true
     sleep 1
   fi
@@ -85,27 +86,27 @@ stop_service() {
   fi
 
   if lsof -nP -iTCP:"$port" -sTCP:LISTEN >/dev/null 2>&1; then
-    say "警告：端口 $port 仍被占用，但进程未通过项目身份校验；为安全起见没有终止它。"
+    say "$(t "警告：端口 $port 仍被占用，但进程未通过项目身份校验；为安全起见没有终止它。" "Warning: port $port is still in use by a process that is not this project's; to be safe it was not stopped.")"
   elif [ "$found" -eq 0 ]; then
-    say "$service 当前未运行。"
+    say "$(t "$service 当前未运行。" "$service is not running.")"
   fi
 }
 
-printf "\n[Local Agent] 正在自动关闭本项目服务...\n"
+printf "\n[Local Agent] %s\n" "$(t "正在自动关闭本项目服务..." "Stopping this project's services...")"
 stop_service backend 8000
 stop_service frontend 5173
 
 rm -f "$RUN_DIR/backend.pid" "$RUN_DIR/frontend.pid"
 
 if lsof -nP -iTCP:8000 -sTCP:LISTEN >/dev/null 2>&1; then
-  say "后端端口 8000 仍被占用，请检查上方警告。"
+  say "$(t "后端端口 8000 仍被占用，请检查上方警告。" "Backend port 8000 is still in use; see the warning above.")"
 else
-  say "Backend :8000 已关闭。"
+  say "$(t "后端 :8000 已关闭。" "Backend :8000 stopped.")"
 fi
 if lsof -nP -iTCP:5173 -sTCP:LISTEN >/dev/null 2>&1; then
-  say "前端端口 5173 仍被占用，请检查上方警告。"
+  say "$(t "前端端口 5173 仍被占用，请检查上方警告。" "Frontend port 5173 is still in use; see the warning above.")"
 else
-  say "Frontend :5173 已关闭。"
+  say "$(t "前端 :5173 已关闭。" "Frontend :5173 stopped.")"
 fi
-say "Ollama :11434 保持运行，不会被关闭。"
-read -r -p "按回车关闭此窗口..." _
+say "$(t "Ollama :11434 保持运行，不会被关闭。" "Ollama :11434 keeps running; it is not stopped.")"
+read -r -p "$(t "按回车关闭此窗口..." "Press Return to close this window...")" _

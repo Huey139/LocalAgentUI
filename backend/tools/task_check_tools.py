@@ -17,6 +17,45 @@ import json
 from typing import Any
 
 
+def store_acceptance(project_id: str, task_id: str, criteria: list[str], raw_checks: Any,
+                     *, source: str) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Validate proposed checks against the real files and save criteria and checks in the Task's spec.
+    source: 'specialist' (propose_acceptance) or 'system' (drafted before the work, V2.22.8.0)."""
+    from ..database import connect, now_iso
+    from ..orchestration.checks import normalize_check, validate_check
+    from ..orchestration.project_orchestrator import _project_artifact_dir
+    from ..services import task_spec
+    with connect() as conn:
+        row = conn.execute("SELECT spec_json FROM sys_tasks WHERE id=? AND project_id=?", (task_id, project_id)).fetchone()
+        spec = task_spec.load_spec(row["spec_json"]) if row else {}
+        folder = _project_artifact_dir(project_id)
+        existing = {path.name for path in folder.iterdir() if path.is_file()} if folder.is_dir() else set()
+        outputs = {str(item.get("file")) for item in spec.get("outputs") or [] if item.get("file")}
+        columns_of = {name: fact.get("columns") or [] for name, fact in task_spec.data_facts(
+            [folder / name for name in existing if name.lower().endswith(".csv") and name not in outputs]).items()}
+        accepted, dropped = [], []
+        for item in raw_checks if isinstance(raw_checks, list) else []:
+            check = normalize_check(item)
+            if not check:
+                dropped.append({"check": item, "reason": "not a check object with a type"})
+                continue
+            problems = validate_check(check, outputs=outputs, readable=existing - outputs, columns_of=columns_of)
+            if problems:
+                dropped.append({"check": check, "reason": "; ".join(problems)})
+            else:
+                accepted.append(check)
+        if criteria:
+            spec["acceptance"] = criteria
+            spec["acceptance_source"] = source
+        spec["acceptance_checks"] = accepted
+        if dropped:
+            notes = [f"proposed check dropped ({entry['reason']})" for entry in dropped]
+            spec["planning_notes"] = list(dict.fromkeys([*(spec.get("planning_notes") or []), *notes]))[:12]
+        conn.execute("UPDATE sys_tasks SET spec_json=?, updated_at=? WHERE id=? AND project_id=?",
+                     (json.dumps(spec, ensure_ascii=False), now_iso(), task_id, project_id))
+    return accepted, dropped
+
+
 def register_task_check_tools(manager: Any, project_id: str, task_id: str) -> None:
     def run_task_checks(args: dict[str, Any]) -> dict[str, Any]:
         from ..database import connect
@@ -67,9 +106,6 @@ def register_task_check_tools(manager: Any, project_id: str, task_id: str) -> No
                 "unverified": summary["unverified"], "checks": lines, "next_step": next_step}
 
     def propose_acceptance(args: dict[str, Any]) -> dict[str, Any]:
-        from ..database import connect, now_iso
-        from ..orchestration.checks import describe, normalize_check, validate_check
-        from ..orchestration.project_orchestrator import _project_artifact_dir
         from ..services import task_spec
         criteria = [str(item).strip()[:400] for item in (args.get("criteria") or []) if str(item).strip()][:8]
         if isinstance(args.get("criteria"), str):
@@ -77,33 +113,8 @@ def register_task_check_tools(manager: Any, project_id: str, task_id: str) -> No
         raw_checks = args.get("checks") or []
         if isinstance(raw_checks, dict):
             raw_checks = [raw_checks]
-        with connect() as conn:
-            row = conn.execute("SELECT spec_json FROM sys_tasks WHERE id=? AND project_id=?", (task_id, project_id)).fetchone()
-            spec = task_spec.load_spec(row["spec_json"]) if row else {}
-            folder = _project_artifact_dir(project_id)
-            existing = {path.name for path in folder.iterdir() if path.is_file()} if folder.is_dir() else set()
-            outputs = {str(item.get("file")) for item in spec.get("outputs") or [] if item.get("file")}
-            columns_of = {name: fact.get("columns") or [] for name, fact in task_spec.data_facts(
-                [folder / name for name in existing if name.lower().endswith(".csv") and name not in outputs]).items()}
-            accepted, dropped = [], []
-            for item in raw_checks if isinstance(raw_checks, list) else []:
-                check = normalize_check(item)
-                if not check:
-                    dropped.append({"check": item, "reason": "not a check object with a type"})
-                    continue
-                problems = validate_check(check, outputs=outputs, readable=existing - outputs, columns_of=columns_of)
-                if problems:
-                    dropped.append({"check": check, "reason": "; ".join(problems)})
-                else:
-                    accepted.append(check)
-            if criteria:
-                spec["acceptance"] = criteria
-            spec["acceptance_checks"] = accepted
-            if dropped:
-                notes = [f"proposed check dropped ({entry['reason']})" for entry in dropped]
-                spec["planning_notes"] = list(dict.fromkeys([*(spec.get("planning_notes") or []), *notes]))[:12]
-            conn.execute("UPDATE sys_tasks SET spec_json=?, updated_at=? WHERE id=? AND project_id=?",
-                         (json.dumps(spec, ensure_ascii=False), now_iso(), task_id, project_id))
+        from ..orchestration.checks import describe
+        accepted, dropped = store_acceptance(project_id, task_id, criteria, raw_checks, source="specialist")
         return {"success": True, "criteria": criteria, "accepted_checks": [describe(check) for check in accepted],
                 "dropped_checks": dropped,
                 "next_step": "Do the work. Before finishing, call run_task_checks; QA will judge the result against your criteria."

@@ -61,7 +61,7 @@ function PromptEditor({ request, promptId, onChanged }) {
     catch (err) { setError(err.message); }
   }
 
-  if (!detail) return <section className="settings-card">{error ? <div className="error-banner">{error}</div> : "Loading…"}</section>;
+  if (!detail) return <section className="settings-card">{error ? <div className="error-banner">{error}</div> : tx("正在加载…", "Loading…")}</section>;
   const dirty = draft.trim() !== (detail.effective || "").trim();
   return <section className="settings-card prompt-editor">
     <div className="service-line"><div><h2>{detail.title}</h2><small>{detail.description}</small></div>
@@ -173,7 +173,7 @@ function PromptList({ request }) {
     {checkResult && <section className="settings-card"><div className="service-line"><h2>{tx("检查结果", "Check results")}</h2><button className="quiet-button" onClick={() => setCheckResult(null)}>{tx("关闭", "Close")}</button></div>
       {checkResult.ok ? <div className="settings-success">{tx("所有 prompt 结构完整，大小在合理范围内。", "Every prompt is structurally complete and within a reasonable size.")}</div> : checkResult.problems.map((item, index) => <div className="error-banner" key={index}><b>{item.title}</b>：{item.problem}</div>)}
       <small>{tx(`输入预算 ${checkResult.context_window} tokens（与对话页右上角显示的一致；总上下文 ${checkResult.num_ctx}，其余留给模型回答）。各类调用的固定 prompt 占输入预算的比例：`, `Input budget ${checkResult.context_window} tokens (the same as shown at the top right of the chat page; total context ${checkResult.num_ctx}, the rest is left for the answer). Share of the input budget taken by each call type's fixed prompt:`)}</small>
-      {checkResult.sizes.map(item => <div className="tool-list-row" key={item.key}><div className="tool-list-main"><strong>{item.title}</strong></div><span>{item.tokens} tokens · {(item.share_of_context * 100).toFixed(0)}%</span></div>)}
+      {checkResult.sizes.map(item => <div className="tool-list-row" key={item.key}><div className="tool-list-main"><strong>{item.title}</strong></div><span>{item.tokens} {tx("Token ·", "tokens ·")} {(item.share_of_context * 100).toFixed(0)}%</span></div>)}
       <p className="prototype-note">{tx("这里检查的是结构和大小。措辞改动会不会让模型表现更好，只能在真实项目里跑一次才能看出来；改完后建议跑一个之前成功过的项目对比。", "This checks structure and size only. Whether a wording change makes the model do better shows only in a real run; after a change, rerun a project that succeeded before and compare.")}</p></section>}
     {preview && <section className="settings-card"><div className="service-line"><h2>{tx("拼好的 prompt", "Assembled prompt")}</h2><button className="quiet-button" onClick={() => setPreview(null)}>{tx("关闭", "Close")}</button></div>
       <div className="prompt-actions">
@@ -208,7 +208,7 @@ function PlaybookList({ request }) {
     try { await request(`/v1/playbooks/${item.id}`, { method: "DELETE" }); await load(); } catch (err) { setError(err.message); }
   }
   if (error) return <div className="error-banner">{error}</div>;
-  if (!items) return <div className="settings-info">Loading…</div>;
+  if (!items) return <div className="settings-info">{tx("正在加载…", "Loading…")}</div>;
   if (!items.length) return <div className="settings-info">{tx("还没有 Playbook。项目全部完成后，在完成通知上点「保存为 Playbook」即可保存。", "No Playbooks yet. When a project is fully done, click \"Save as Playbook\" on the completion notice.")}</div>;
   return items.map(item => <section className="settings-card" key={item.id}>
     <div className="service-line"><div><h2>{item.name}</h2><small>{tx(`${(item.plan?.tasks || []).length} 个任务 · 用过 ${item.use_count} 次 · 成功 ${item.success_count} 次 · 保存于 `, `${(item.plan?.tasks || []).length} task(s) · used ${item.use_count} time(s) · succeeded ${item.success_count} · saved `)}{formatLocalTime(item.created_at)}</small></div>
@@ -229,12 +229,12 @@ function GenerationSettings({ request }) {
   const [error, setError] = useState("");
   useEffect(() => { request("/v1/generation-settings").then(setData).catch(err => setError(err.message)); }, [request]);
   if (error) return <div className="error-banner">{error}</div>;
-  if (!data) return <div className="settings-info">Loading…</div>;
+  if (!data) return <div className="settings-info">{tx("正在加载…", "Loading…")}</div>;
   return <section className="settings-card"><h2>{tx("模型调用设置", "Model call settings")}</h2><p>{tx("每一步是否开启思考，以及采样参数和种子。这里只显示，修改用启动后端前的环境变量。", "Whether each step uses thinking, plus sampling settings and the seed. Shown here only; change them with environment variables before starting the backend.")}</p>
     {Object.entries(data.steps).map(([step, on]) => <div className="tool-list-row" key={step}><div className="tool-list-main"><strong>{STEP_LABELS()[step] || step}</strong><small><code>LOCAL_AGENT_THINK_{step.toUpperCase()}</code></small></div><span className={`status-pill ${on ? "status-done" : "status-pending"}`}>{on ? tx("思考开启", "Thinking on") : tx("思考关闭", "Thinking off")}</span></div>)}
     <div className="tool-list-row"><div className="tool-list-main"><strong>{tx("Main Agent 普通对话", "Main Agent chat")}</strong><small><code>LOCAL_AGENT_MAIN_THINK_MODE</code></small></div><span className="status-pill status-pending">{tx("按原有设置", "unchanged setting")}</span></div>
     <div className="tool-list-row"><div className="tool-list-main"><strong>{tx("固定种子", "Fixed seed")}</strong><small><code>LOCAL_AGENT_SEED</code>{tx("（数字或 off）", " (a number or off)")}</small></div><span>{data.seed ?? tx("关闭", "off")}</span></div>
-    <div className="tool-list-row"><div className="tool-list-main"><strong>{tx("思考时的输出上限", "Output limit while thinking")}</strong><small><code>LOCAL_AGENT_THINK_NUM_PREDICT</code>{tx("；用完还没有结果时，会关掉思考重试一次", "; if it runs out before an answer, the call is retried once without thinking")}</small></div><span>{data.thinking_num_predict} tokens</span></div>
+    <div className="tool-list-row"><div className="tool-list-main"><strong>{tx("思考时的输出上限", "Output limit while thinking")}</strong><small><code>LOCAL_AGENT_THINK_NUM_PREDICT</code>{tx("；用完还没有结果时，会关掉思考重试一次", "; if it runs out before an answer, the call is retried once without thinking")}</small></div><span>{data.thinking_num_predict} {tx("Token", "tokens")}</span></div>
     <div className="tool-list-row"><div className="tool-list-main"><strong>{tx("采样参数", "Sampling")}</strong><small><code>LOCAL_AGENT_SAMPLING</code>{tx("；Qwen3 系列使用模型官方推荐值", "; Qwen3 models use the values recommended on their model card")}</small></div><span>{data.sampling === "qwen3_model_card" ? tx("官方推荐值", "model card values") : tx("运行时默认", "runtime default")}</span></div>
   </section>;
 }
@@ -242,7 +242,7 @@ function GenerationSettings({ request }) {
 export default function PromptsPage({ request }) {
   const [tab, setTab] = useState("prompts");
   return <div className="standard-page prompts-page">
-    <div className="page-heading"><div><div className="eyebrow">PROMPT MANAGEMENT</div><h1>Prompts</h1>
+    <div className="page-heading"><div><div className="eyebrow">{tx("提示词管理", "PROMPT MANAGEMENT")}</div><h1>{tx("提示词", "Prompts")}</h1>
       <p>{tx("管理项目以上级别的 prompt：系统级、角色级和流程级。每次保存都是一个新版本，可以对比、回滚、恢复默认。项目级 prompt 在各自的项目页面里管理。", "Manage prompts above project level: system, role and process. Every save is a new version you can compare, roll back or reset to default. Project prompts are managed on each project page.")}</p></div></div>
     <div className="prompt-tabs">{[["prompts", "Prompt"], ["playbooks", "Playbook"], ["generation", tx("模型设置", "Model settings")]].map(([key, label]) =>
       <button key={key} className={`prompt-tab ${tab === key ? "active" : ""}`} onClick={() => setTab(key)}>{label}</button>)}</div>

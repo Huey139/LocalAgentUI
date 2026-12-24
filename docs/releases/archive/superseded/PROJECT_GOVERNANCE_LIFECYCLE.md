@@ -1,3 +1,5 @@
+> **Superseded.** This describes an earlier design and is kept for history. The current description is [PROJECT_EXECUTION.md](../../../architecture/PROJECT_EXECUTION.md).
+
 # Project Governance Lifecycle
 
 ## Authority boundaries

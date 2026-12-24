@@ -79,7 +79,29 @@ def test_project_overview_aggregates_persisted_workspace_state(tmp_path, monkeyp
     result = project_api.get_project_overview("overview-project")
     assert result["project"]["name"] == "Overview Project"
     assert result["lifecycle"]["lifecycle_status"] == "formal_project_approved"
-    assert result["tasks"] == {"total": 2, "by_status": {"completed": 1, "blocked": 1}}
+    assert result["tasks"] == {"total": 2, "cancelled": 0, "by_status": {"completed": 1, "blocked": 1}}
     assert result["project"]["task_progress"] == 50.0
     assert result["execution_runs"] == {"active": 1}
     assert result["recent_events"][0]["action"] == "task.reviewed"
+
+
+def test_cancelled_tasks_are_left_out_of_totals_and_progress(tmp_path, monkeypatch):
+    """A Task superseded by a replan must not make a finished Project look half done."""
+    monkeypatch.setattr(database, "DB_PATH", tmp_path / "cancelled.db")
+    database.initialize_database()
+    stamp = database.now_iso()
+    with database.connect() as conn:
+        conn.execute("INSERT INTO sys_projects(id,name,status,created_at,updated_at) VALUES(?,?,?,?,?)",
+                     ("p-cancel", "Replanned", "completed", stamp, stamp))
+        for index, status in enumerate(["cancelled", "cancelled", "completed", "completed", "completed"]):
+            conn.execute("INSERT INTO sys_tasks(id,project_id,name,status,priority,created_at,updated_at) VALUES(?,?,?,?,?,?,?)",
+                         (f"t{index}", "p-cancel", f"Task {index}", status, "medium", stamp, stamp))
+
+    overview = project_api.get_project_overview("p-cancel")
+    assert overview["tasks"]["total"] == 3 and overview["tasks"]["cancelled"] == 2
+    assert overview["tasks"]["by_status"]["cancelled"] == 2
+    assert overview["project"]["task_progress"] == 100.0
+    detail = project_api.get_project("p-cancel")
+    assert detail["task_count"] == 3 and detail["cancelled_task_count"] == 2 and detail["task_progress"] == 100.0
+    listed = next(item for item in project_api.list_projects() if item["id"] == "p-cancel")
+    assert listed["task_count"] == 3 and listed["completed_task_count"] == 3

@@ -31,7 +31,7 @@ def test_project_team_uses_persisted_task_assignments_without_manual_team_plan_a
     assert "Refresh Team" in source
     assert "Approve Team Plan" not in source
     assert '"tasks","Tasks"' not in source
-    assert '"execution","Execution"' in source
+    assert '"execution",tx("执行", "Execution")' in source  # V2.22.11.0: tab labels follow the language setting
     prompt_initializer = _function_source(
         source,
         "  async function initializeProjectPrompt() {",

@@ -1,19 +1,22 @@
 {
   "id": "archive",
   "order": 110,
-  "planned": true,
   "name": {
     "zh": "压缩包",
     "en": "Archives"
   },
   "description": {
-    "zh": "创建和解压 ZIP。计划中。",
-    "en": "Create and extract ZIP archives. Planned."
+    "zh": "解压 ZIP（防路径穿越、压缩炸弹、符号链接，跳过加密和 __MACOSX，正确处理中文文件名），把文件打包成 ZIP 供下载。聊天里上传的 ZIP 会自动安全解压并列出内容。",
+    "en": "Unpack ZIP files safely (no paths leaving the folder, no zip bombs or links; password-protected entries and __MACOSX are skipped; Chinese file names are decoded) and pack files into a ZIP for download. A ZIP attached in a Chat is unpacked safely and listed automatically."
   },
   "functions": [
     "archive_create",
     "archive_extract"
   ],
-  "permissions": [],
+  "permissions": [
+    "archive_create",
+    "archive_extract"
+  ],
+  "can_disable": false,
   "risk": "workspace_write"
 }

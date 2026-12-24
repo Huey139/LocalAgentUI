@@ -241,6 +241,15 @@ def _request_main_agent_recovery(project_id: str, kind: str, reason: str, detail
         return False
 
 
+def _localized_execution(item: dict[str, Any]) -> dict[str, Any]:
+    """Failure reasons and review comments as the Execution page shows them (Settings → Language)."""
+    from ..core.messages import localize
+    for key in ("error_message", "result_summary", "review_comment"):
+        if isinstance(item.get(key), str):
+            item[key] = localize(item[key])
+    return item
+
+
 def _post_project_chat_notice(project_id: str, kind: str, reason: str = "", details: dict[str, Any] | None = None) -> bool:
     """Write the execution outcome back into the Project's Chat.
 
@@ -250,6 +259,8 @@ def _post_project_chat_notice(project_id: str, kind: str, reason: str = "", deta
     | blocked | failed. Each (execution run, kind) pair is posted at most once.
     Best-effort: a notice failure must never break project execution.
     """
+    from ..core.messages import localize
+    reason = localize(reason) if reason else reason  # V2.22.11.0: runtime reasons in the interface language
     try:
         with connect() as conn:
             chat_id = _project_chat_id(conn, project_id)
@@ -388,6 +399,7 @@ def _post_project_chat_notice(project_id: str, kind: str, reason: str = "", deta
             if kind not in {"resumed", "qa_started", "nothing_to_run", "qa_arbitrated", "dispute_waiting"}:
                 actions += [
                     {"type": "project.open_folder", "target": "artifacts", "project_id": project_id, "label": "打开交付物文件夹" if zh else "Open deliverables folder"},
+                    {"type": "project.download_zip", "project_id": project_id, "label": "全部下载（ZIP）" if zh else "Download all (ZIP)"},
                     {"type": "project.open_folder", "target": "workspace", "project_id": project_id, "label": "打开项目 Workspace" if zh else "Open project workspace"},
                 ]
             if actions:
@@ -1040,9 +1052,14 @@ def _parse_qa_decision(content: str) -> dict[str, Any]:
     results = []
     for item in parsed.get("requirement_results") or []:
         if isinstance(item, dict) and str(item.get("code") or "").strip():
-            results.append({"code": str(item.get("code")).strip()[:10],
-                            "result": "fail" if str(item.get("result") or "").strip().lower() == "fail" else "pass",
-                            "note": str(item.get("note") or "")[:300]})
+            entry = {"code": str(item.get("code")).strip()[:10],
+                     "result": "fail" if str(item.get("result") or "").strip().lower() == "fail" else "pass",
+                     "note": str(item.get("note") or "")[:300]}
+            # V2.22.8.0: final acceptance cites a file and a place for each requirement.
+            for key in ("evidence_file", "location"):
+                if str(item.get(key) or "").strip():
+                    entry[key] = str(item[key]).strip()[:200]
+            results.append(entry)
     failed_items = [item for item in results if item["result"] == "fail"]
     if decision == "pass" and failed_items:
         # The verdict must agree with the item-by-item check; a "pass" that marks
@@ -1062,7 +1079,7 @@ def _parse_qa_decision(content: str) -> dict[str, Any]:
 QA_FORMAT_SYSTEM = (
     "You rewrite a QA verdict into the exact format a program reads. Do not change the verdict, do not add facts, "
     "do not invent numbers: copy them from the text. Return ONLY one JSON object, no code fences: "
-    '{"decision": "pass" | "fail" | "blocked", "summary": "...", "requirement_results": [{"code": "R1", "result": "pass" | "fail", "note": "..."}], '
+    '{"decision": "pass" | "fail" | "blocked", "summary": "...", "requirement_results": [{"code": "R1", "result": "pass" | "fail", "note": "...", "evidence_file": "...", "location": "..."}], '
     '"findings": ["..."], "evidence": ["..."], "review_results": [{"point": "...", "result": "pass" | "fail" | "unknown", "evidence": "..."}]}. '
     "If the text gives no verdict at all, use blocked."
 )
@@ -1264,7 +1281,7 @@ async def _run_independent_task_qa(task_id: str | None, specialist_execution: di
             "requirements": [{"code": item["code"], "text": item["text"]} for item in task_requirements(task_id, conn)],
             "system_checks": _system_check_facts(project_id, task),
             "system_facts": _project_data_facts(project_id),
-            "instructions": "Inspect actual deliverables using read-only workspace/Excel inspection tools. Your file tools are rooted at this Project's artifacts directory: pass the names in files_to_check directly (e.g. excel_inspect_workbook filename='sales_report.xlsx', workspace_read path='summary.md'). Do not modify files. Do not trust the Specialist's claims without checking evidence. Read a PDF with pdf_read_text (text and images per page) and pdf_extract_tables; do not write scripts to open PDFs." + QA_EVIDENCE_RULES,
+            "instructions": "Inspect actual deliverables using read-only workspace/Excel inspection tools. Your file tools are rooted at this Project's artifacts directory: pass the names in files_to_check directly (e.g. excel_inspect_workbook filename='sales_report.xlsx', workspace_read path='summary.md'). Do not modify files. Do not trust the Specialist's claims without checking evidence. Read a PDF with pdf_read_text (text and images per page) and pdf_extract_tables; do not write scripts to open PDFs. Read an image or a scanned page with ocr_extract_text when you have it." + QA_EVIDENCE_RULES,
         }
         try:
             from ..services import task_spec
@@ -1312,6 +1329,21 @@ async def _run_independent_task_qa(task_id: str | None, specialist_execution: di
         if script:
             qa_context["specialist_script"] = script
         qa_context["instructions"] += QA_REVIEW_RULES
+        # V2.22.8.0: numbers in a report are checked against the data files (a warning for QA).
+        try:
+            from .completion_checks import REPORT_NUMBERS_RULE, report_numbers_not_in_data
+            unmatched = report_numbers_not_in_data(_project_artifact_dir(project_id), files_to_check,
+                                                   qa_context.get("system_facts") or [], deliverable_text)
+        except Exception:
+            logger.exception("Report number check failed for task %s", task_id)
+            unmatched = {}
+        if unmatched:
+            qa_context["report_numbers_not_in_data"] = unmatched
+            qa_context["instructions"] += REPORT_NUMBERS_RULE
+        final_acceptance = _is_final_qa_task(dict(task)) and bool(qa_context["requirements"])
+        if final_acceptance:
+            from .completion_checks import FINAL_QA_EVIDENCE_RULE
+            qa_context["instructions"] += FINAL_QA_EVIDENCE_RULE
         conn.execute("INSERT INTO sys_task_execution_contexts(id,project_id,task_id,execution_id,context_version,context_payload_json,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?)",
                      (qa_context_id, project_id, task_id, qa_execution_id, context_version, json.dumps(qa_context, ensure_ascii=False, default=str), stamp, stamp))
         conn.execute("INSERT INTO sys_task_execution_jobs(id,project_id,task_id,execution_id,context_id,assigned_agent_id,status,execution_mode,attempt_number,created_at,started_at) VALUES(?,?,?,?,?,?,'running','serial',1,?,?)",
@@ -1367,6 +1399,11 @@ async def _run_independent_task_qa(task_id: str | None, specialist_execution: di
                     deliverable_texts=deliverable_texts,
                 )
                 qa = apply_review_results(qa, qa_context.get("review_points") or [], zh=_project_is_chinese(project_id))
+                if final_acceptance:
+                    from .completion_checks import enforce_requirement_evidence
+                    known = [path.name for path in folder.iterdir() if path.is_file()] if folder.is_dir() else []
+                    qa = enforce_requirement_evidence(qa, [*known, *(qa_context.get("input_files") or [])],
+                                                      zh=_project_is_chinese(project_id))
                 verification = qa.get("verification") or {}
                 verification["review_results"] = qa.get("review_results") or []
                 if before != qa.get("decision") or verification.get("evidence_voided"):
@@ -1480,6 +1517,35 @@ ACCEPTANCE_NOTE = (
     "If the Task produces a model or a forecast, the statements must say how its accuracy is measured, on which data it was "
     "not fitted on, and, when several models are compared, that they are scored on the same data with the same metrics:\n"
 )
+
+
+async def _call_acceptance_draft(model: str, system: str, user: str) -> str:
+    """One call without tools that drafts acceptance criteria. Patched in tests."""
+    return await _call_model_once(model, system, user)
+
+
+async def _system_drafted_acceptance(project_id: str, task_id: str, model: str, task_text: str,
+                                     facts: list[str]) -> str:
+    """V2.22.8.0: the system agrees on done before the work (it no longer waits for the Specialist
+    to call propose_acceptance; 2 of 6 did in the last project). Never blocks: '' on any failure."""
+    from .checks import catalogue_text
+    from .completion_checks import draft_acceptance, drafted_acceptance_note
+    from ..tools.task_check_tools import store_acceptance
+    try:
+        drafted = await asyncio.wait_for(draft_acceptance(
+            lambda system, user: _call_acceptance_draft(model, system, user), task_text, facts, catalogue_text()), 240)
+    except Exception as exc:
+        logger.info("[ACCEPTANCE] task=%s draft failed (%s); the Specialist proposes it", task_id, type(exc).__name__)
+        return ""
+    if not drafted:
+        return ""
+    try:
+        store_acceptance(project_id, task_id, drafted["criteria"], drafted.get("checks") or [], source="system")
+    except Exception:
+        logger.exception("Drafted acceptance could not be saved for task %s", task_id)
+        return ""
+    logger.info("[ACCEPTANCE] task=%s drafted by the system: %s", task_id, drafted["criteria"])
+    return drafted_acceptance_note(drafted["criteria"], _project_is_chinese(project_id))
 
 
 SELF_CHECK_NOTE = (
@@ -2174,7 +2240,8 @@ def execution_overview(project_id: str) -> dict[str, Any]:
         project = _require_project(conn, project_id)
         lifecycle = conn.execute("SELECT lifecycle_status FROM sys_project_lifecycle WHERE project_id=?", (project_id,)).fetchone()
         counts = {row["status"]: row["n"] for row in conn.execute("SELECT status,COUNT(*) AS n FROM sys_tasks WHERE project_id=? GROUP BY status", (project_id,)).fetchall()}
-        total = sum(counts.values())
+        cancelled = counts.get("cancelled", 0)
+        total = sum(counts.values()) - cancelled
         completed = counts.get("completed", 0)
         active_run = conn.execute("SELECT * FROM sys_project_execution_runs WHERE project_id=? AND status='active' ORDER BY started_at DESC LIMIT 1", (project_id,)).fetchone()
         latest_run = conn.execute("SELECT * FROM sys_project_execution_runs WHERE project_id=? ORDER BY started_at DESC LIMIT 1", (project_id,)).fetchone()
@@ -2196,9 +2263,9 @@ def execution_overview(project_id: str) -> dict[str, Any]:
         "execution_authorized": bool(lifecycle and lifecycle["lifecycle_status"] in {"execution_authorized", "in_progress"}) and prompt_active,
         "active_project_prompt": prompt_active, "active_run": dict(active_run) if active_run else None,
         "latest_run": dict(latest_run) if latest_run else None,
-        "task_counts": counts, "task_total": total, "completed_tasks": completed,
+        "task_counts": counts, "task_total": total, "cancelled_tasks": cancelled, "completed_tasks": completed,
         "progress_percent": round(completed / total * 100, 1) if total else 0,
-        "ready_tasks": ready, "recent_executions": [dict(row) for row in recent],
+        "ready_tasks": ready, "recent_executions": [_localized_execution(dict(row)) for row in recent],
         "qa_reviews": [{**dict(row), "findings": json.loads(row["findings_json"] or "[]"), "evidence": json.loads(row["evidence_json"] or "[]")} for row in qa_reviews], "qa_counts": qa_counts,
         "task_checks": task_checks,
         "execution_mode": "single_model_serial",
@@ -2976,7 +3043,12 @@ async def execute_project_task(task_id: str):
                 from .checks import catalogue_text
                 from ..services import task_spec as spec_module
                 current_spec = spec_module.load_spec(task_snapshot.get("spec_json"))
+                drafted = None
                 if not current_spec.get("acceptance"):
+                    drafted = await _system_drafted_acceptance(project_id, task_id, agent.model, instruction, facts)
+                if drafted:
+                    instruction += "\n\n" + drafted
+                elif not current_spec.get("acceptance"):
                     instruction += "\n\n" + ACCEPTANCE_NOTE + catalogue_text()
                 if spec_module.is_modelling_spec(current_spec, str(task_snapshot.get("name") or ""),
                                                  str(task_snapshot.get("description") or "")):
@@ -3183,6 +3255,34 @@ def review_task_result(task_id: str, payload: ReviewPayload):
         if wf:
             _workflow_event(conn, wf["id"], "specialist.result_reviewed", {"task_id": task_id, "decision": payload.decision, "task_status": new_status}, "main_agent")
     return {"success": True, "task_id": task_id, "task_status": new_status, "review_status": review_status}
+
+
+@router.get("/projects/{project_id}/artifacts.zip")
+def download_project_artifacts(project_id: str):
+    """V2.22.10.0: every deliverable of the Project in one ZIP (hidden files and unpacked inputs left out).
+    The path comes from the Project id only; the ZIP is built in a temporary file and removed after sending."""
+    import tempfile
+    from fastapi.responses import FileResponse
+    from starlette.background import BackgroundTask
+    from ..tools.archive_tools import create_zip
+    with connect() as conn:
+        row = _require_project(conn, project_id)
+    folder = _project_artifact_dir(project_id)
+    sources = [p for p in sorted(folder.iterdir()) if not p.name.startswith(".") and p.name != "extracted"] \
+        if folder.is_dir() else []
+    if not sources:
+        raise HTTPException(404, "This Project has no deliverables yet.")
+    handle = tempfile.NamedTemporaryFile(prefix="project-", suffix=".zip", delete=False)
+    handle.close()
+    try:
+        create_zip(sources, Path(handle.name))
+    except ValueError as exc:
+        os.unlink(handle.name)
+        raise HTTPException(400, str(exc)) from exc
+    name = str((dict(row).get("name") if row is not None else "") or "project")
+    name = re.sub(r"[^\w\u3400-\u9fff\- .()]+", "_", name).strip(" ._")[:60] or "project"
+    return FileResponse(handle.name, media_type="application/zip", filename=f"{name}_deliverables.zip",
+                        background=BackgroundTask(os.unlink, handle.name))
 
 
 class OpenFolderPayload(BaseModel):

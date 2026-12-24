@@ -6,14 +6,15 @@
     "en": "File reading"
   },
   "description": {
-    "zh": "列出、读取工作区文件，检查 CSV 的列和样例行。每个 Agent 都有，不能停用。",
-    "en": "List and read workspace files and inspect CSV columns and sample rows. Every Agent has it; it cannot be disabled."
+    "zh": "列出、读取工作区文件，检查 CSV 的列和样例行；read_document 把 Word、Excel、PowerPoint、PDF、图片（OCR）、网页和 ZIP 清单读成文本，长文件分段读。每个 Agent 都有，不能停用。",
+    "en": "List and read workspace files and inspect CSV columns and sample rows; read_document reads Word, Excel, PowerPoint, PDF, images (OCR), web pages and ZIP listings as text, long files in parts. Every Agent has it; it cannot be disabled."
   },
   "functions": [
     "workspace_list",
     "workspace_read",
     "workspace_inspect_csv",
-    "workspace_find_latest_csv"
+    "workspace_find_latest_csv",
+    "read_document"
   ],
   "permissions": [],
   "baseline": true,

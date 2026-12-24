@@ -25,6 +25,7 @@ from dotenv import load_dotenv
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.middleware.cors import CORSMiddleware
+from starlette.exceptions import HTTPException as StarletteHTTPException
 from pydantic import BaseModel, Field
 from backend.core.ollama_native import ollama_native_chat
 from backend.prompts.compact_profiles import (
@@ -103,6 +104,8 @@ from .tools import catalog as tool_catalog
 from .tools import credentials as tool_credentials
 from .tools import web_search as web_search_tool
 from .tools import python_packages
+from .tools import ocr_tools
+from .tools import file_export, file_access, attachment_readers, archive_tools
 from .prompts.prompt_manager import assemble_main_agent_prompt, assemble_minimal_recovery_prompt
 from .core import language as language_settings
 from .context.context_manager import build_session_context, build_discovery_context
@@ -115,6 +118,7 @@ from .context.token_budget import calculate_num_predict
 from .context.tool_result_compactor import compact_tool_result_content
 from .project_prompts import initialise_project_prompt, get_project_prompt, update_project_prompt, activate_initial_project_prompt
 from .agents import AgentRegistry, AgentRuntime, AgentDispatcher
+from .agents.agent_runtime import tools_in_scope
 from .agent_config_paths import (get_agent_workspace, get_agent_state_dir, get_specialist_agents_path, get_main_agent_config_path, get_tool_registry_path)
 
 WORKSPACE = get_agent_workspace()
@@ -140,6 +144,14 @@ STATE_DIR.mkdir(parents=True, exist_ok=True)
 OLLAMA_BASE_URL = os.getenv("OLLAMA_BASE_URL", "http://localhost:11434/v1").rstrip("/")
 OLLAMA_MODEL = os.getenv("OLLAMA_MODEL", "qwen3:1.7b")
 TEXT_EXTENSIONS = {".txt", ".md", ".py", ".json", ".csv", ".yaml", ".yml", ".toml"}
+
+
+def _context_eligible(path: Path) -> bool:
+    """Text files go into a chat turn as they are; images and PDFs (V2.22.8.0) as their recognised text;
+    Word, Excel, PowerPoint, web pages and ZIP archives (V2.22.10.0) through attachment_readers."""
+    suffix = path.suffix.lower()
+    return (suffix in TEXT_EXTENSIONS or (ocr_tools.is_visual(path) and ocr_tools.available())
+            or attachment_readers.readable(path))
 MAX_CONTEXT_CHARS_PER_FILE = 12000
 CSV_CONTEXT_SAMPLE_ROWS = 8
 CSV_CONTEXT_MAX_COLUMNS = 80
@@ -185,6 +197,16 @@ app.add_middleware(
     allow_headers=["*"],
     expose_headers=["X-Request-ID", "X-Correlation-ID"],
 )
+
+
+@app.exception_handler(StarletteHTTPException)
+async def _localized_http_error(request, exc: StarletteHTTPException):
+    """V2.22.11.0: error messages the interface shows follow Settings → Language (core/messages.py). The
+    code keeps raising English messages; only text detail is translated, structured detail passes as it is."""
+    from fastapi.responses import JSONResponse
+    from .core.messages import localize
+    detail = localize(exc.detail) if isinstance(exc.detail, str) else exc.detail
+    return JSONResponse({"detail": detail}, status_code=exc.status_code, headers=getattr(exc, "headers", None))
 
 
 class NewChat(BaseModel):
@@ -3118,6 +3140,12 @@ def _needs_workspace_file_tools(user_text: str) -> bool:
 
 
 def _tool_activity_label(name: str, arguments: dict[str, Any], envelope_json: str) -> str:
+    """The line shown under a reply's activity list, in the interface language (V2.22.11.0)."""
+    from .core.messages import localize
+    return localize(_tool_activity_label_en(name, arguments, envelope_json))
+
+
+def _tool_activity_label_en(name: str, arguments: dict[str, Any], envelope_json: str) -> str:
     path = arguments.get("path", arguments.get("directory", "."))
     try:
         envelope = json.loads(envelope_json)
@@ -3136,10 +3164,23 @@ def _tool_activity_label(name: str, arguments: dict[str, Any], envelope_json: st
         return f"Updated project file: {path}" if result.get("updated") else f"File update not completed: {path}"
     if name == "create_task_workspace":
         return f"Created managed workspace: {result.get('workspace_id', 'unknown')}" if result.get("workspace_id") else "Workspace creation not confirmed"
+    if name == "export_file":
+        names = [str(item.get("artifact_name") or item.get("filename") or "") for item in result.get("files") or []]
+        return f"File written: {', '.join(n for n in names if n) or 'unknown'}" if names else "File not written"
     if name == "write_workspace_output":
         return f"Created and registered Artifact: {result.get('artifact_name', 'unknown')}" if result.get("artifact_id") else "Artifact registration not confirmed"
     if name == "bind_business_context":
         return f"Bound current business context: {result.get('object_type', 'object')} {result.get('object_id', '')}"
+    if name == "read_document":
+        return f"Read file: {result.get('path') or path}"
+    if name == "archive_create":
+        return f"ZIP written: {(result.get('archive') or {}).get('artifact_name') or arguments.get('filename') or 'unknown'}"
+    if name == "archive_extract":
+        return f"Unpacked: {result.get('folder') or path}"
+    if name == "image_convert":
+        return f"Images written: {', '.join(str(item.get('file')) for item in result.get('converted') or []) or 'none'}"
+    if name == "image_inspect":
+        return f"Inspected image: {result.get('path') or path}"
     return "Operation executed"
 
 
@@ -3970,19 +4011,36 @@ FINAL_ANSWER_NOTE = (
 RESULT_TOOLS = {"find_project_results", "read_project_deliverable"}
 
 
+def _specialist_finished_note(dispatch_result: dict[str, Any], task_scope: str) -> str:
+    """V2.22.8.1: a delegated Specialist has finished when its result comes back. The Main Agent had
+    answered "the task is assigned, I will deliver the file when it is done" after the Specialist had
+    already replied that it could not do the work."""
+    files = [str(item) for item in (dispatch_result.get("artifacts") or dispatch_result.get("files_written") or []) if item]
+    written = ("Files it wrote: " + ", ".join(files) + ".") if files else "It wrote no file."
+    outcome = "It finished." if dispatch_result.get("success") else "It failed: " + str(dispatch_result.get("error") or "")[:300]
+    note = (f"The Specialist has stopped; this is its final result and nothing is still running or pending. {outcome} "
+            f"{written} Tell the user plainly what it did, or that it could not do it and why. Never say the work is "
+            "assigned, in progress or will be delivered later.")
+    if task_scope == "temporary" and not files:
+        note += " If the user asked for a file, write it yourself with export_file, if you have that tool."
+    return note
+
+
 async def _ground_project_answer(last_request: dict[str, Any] | None,
                                  model_messages: list[dict[str, Any]], answer: str, user_text: str,
-                                 full_tool_results: list[str] | None = None) -> str:
+                                 full_tool_results: list[str] | None = None,
+                                 recognised_texts: list[str] | None = None) -> str:
     """V2.22.7.0: in a turn that answered from the Project's files, every number in the answer must
     appear in the tool results or the user's message. Otherwise one rewrite without tools; numbers
     still unsupported are flagged to the user (in the configured language)."""
     from .services import answer_grounding
     tool_texts = [str(message.get("content") or "") for message in model_messages if message.get("role") == "tool"]
     used_results = any(message.get("role") == "tool" and message.get("name") in RESULT_TOOLS for message in model_messages)
-    if not used_results:
+    # V2.22.8.0: a summary of an attached image must quote numbers from its recognised text.
+    if not used_results and not recognised_texts:
         return answer
     # The model saw compacted tool results; the stored ones are complete.
-    evidence = [*tool_texts, *(full_tool_results or []), user_text]
+    evidence = [*tool_texts, *(full_tool_results or []), *(recognised_texts or []), user_text]
     missing = answer_grounding.unsupported_numbers(answer, evidence)
     if not missing:
         return answer
@@ -4505,6 +4563,18 @@ def _chat_attachment_names(chat: dict[str, Any]) -> list[str]:
     return names
 
 
+RECENT_ATTACHMENT_TURNS = 3
+
+
+def _recent_attachments(chat: dict[str, Any]) -> list[str]:
+    """Attachments of one of the last RECENT_ATTACHMENT_TURNS earlier user turns (the newest ones)."""
+    users = [message for message in reversed(chat.get('messages') or []) if message.get('role') == 'user']
+    for message in users[1:1 + RECENT_ATTACHMENT_TURNS]:  # users[0] is the turn being answered
+        if message.get('context_files'):
+            return list(message['context_files'])
+    return []
+
+
 def _resolve_chat_context_files(chat: dict[str, Any], user_text: str, current_paths: list[str] | None = None) -> list[str]:
     """Resolve current or explicitly referenced prior Chat attachments safely.
 
@@ -4515,10 +4585,14 @@ def _resolve_chat_context_files(chat: dict[str, Any], user_text: str, current_pa
     paths = list(current_paths or [])
     if paths:
         candidates = paths
+    elif (recent := _recent_attachments(chat)):
+        # V2.22.8.1: the latest attachments stay with the next turns ("整理成word文档" after
+        # attaching three images), until the user attaches others or they are three turns old.
+        candidates = recent
     else:
         text = (user_text or '').strip().lower()
         refers_to_file = bool(re.search(
-            r'(这个文件|该文件|此文件|刚才的文件|之前的文件|上一个文件|附件|这个 csv|该 csv|this file|the file|that file|attached file|\.(csv|txt|md|json|yaml|yml|toml)\b)',
+            r'(这个文件|该文件|此文件|刚才的文件|之前的文件|上一个文件|附件|这个 csv|该 csv|this file|the file|that file|attached file|这张图|图片|截图|扫描件|this image|the image|picture|screenshot|\.(csv|txt|md|json|yaml|yml|toml|png|jpe?g|heic|pdf|tiff?|webp)\b)',
             text, re.IGNORECASE,
         ))
         if not refers_to_file:
@@ -4537,7 +4611,7 @@ def _resolve_chat_context_files(chat: dict[str, Any], user_text: str, current_pa
             path = _workspace_path(str(relative))
         except HTTPException:
             continue
-        if path.is_file() and path.suffix.lower() in TEXT_EXTENSIONS and str(relative) not in resolved:
+        if path.is_file() and _context_eligible(path) and str(relative) not in resolved:
             resolved.append(str(relative))
     return resolved
 
@@ -4870,10 +4944,10 @@ async def _send_message_impl(chat_id: str, payload: SendMessage, event_callback=
                     "No task records or Agent assignments were created, and execution is not authorised."
                 )
             except HTTPException as exc:
-                answer = f"Formal project approval could not be completed (HTTP {exc.status_code}): {exc.detail}. No successful transition is claimed."
+                answer = _t(f"正式批准项目没有完成（HTTP {exc.status_code}）：{exc.detail}。状态没有改变。", f"Formal project approval could not be completed (HTTP {exc.status_code}): {exc.detail}. No successful transition is claimed.")
             except Exception as exc:
                 logger.exception("Natural-language formal approval failed. proposal_id=%s", proposal_id)
-                answer = f"Formal project approval failed due to a backend error ({type(exc).__name__}). No successful transition is claimed."
+                answer = _t(f"后端出错，正式批准项目失败（{type(exc).__name__}）。状态没有改变。", f"Formal project approval failed due to a backend error ({type(exc).__name__}). No successful transition is claimed.")
         else:
             workflow = get_conversation_workflow(chat_id) or {}
             workflow_context = workflow.get("context") or {}
@@ -4972,7 +5046,7 @@ async def _send_message_impl(chat_id: str, payload: SendMessage, event_callback=
                 "Proposal team planning was rejected. proposal_id=%s status_code=%s detail=%s",
                 proposal_id, exc.status_code, exc.detail,
             )
-            answer = f"Team planning action could not be completed (HTTP {exc.status_code}): {exc.detail}"
+            answer = _t(f"团队规划操作没有完成（HTTP {exc.status_code}）：{exc.detail}", f"Team planning action could not be completed (HTTP {exc.status_code}): {exc.detail}")
         except Exception as exc:
             # Keep an unexpected planner/registry/database error inside the chat response.
             # Without this guard, the chat request escapes as an unhandled 500 and the
@@ -5011,9 +5085,9 @@ async def _send_message_impl(chat_id: str, payload: SendMessage, event_callback=
                     )
                 else:
                     result = authorize_project_execution(entity_id)
-                    answer = "Execution is explicitly authorised. This command is reserved for the execution release and does not create or assign tasks."
+                    answer = _t("已明确授权执行。这条命令只用于开始执行，不会创建或分配任务。", "Execution is explicitly authorised. This command is reserved for the execution release and does not create or assign tasks.")
             except HTTPException as exc:
-                answer = f"Governance action could not be completed: {exc.detail}"
+                answer = _t(f"审批操作没有完成：{exc.detail}", f"Governance action could not be completed: {exc.detail}")
         else:
             decision_match = re.fullmatch(r"\s*(approve proposal|reject proposal|request changes for proposal|resubmit proposal)\s+([0-9a-fA-F-]{36})(?:\s*[:—-]\s*(.*))?\s*", text, re.IGNORECASE)
             if decision_match:
@@ -5028,13 +5102,13 @@ async def _send_message_impl(chat_id: str, payload: SendMessage, event_callback=
                                   f"Project ID: {result['project']['id']}")
                     elif command.lower().startswith("resubmit"):
                         result = resubmit_proposal(proposal_id)
-                        answer = f"Proposal {proposal_id} returned to discussion. Regenerate the Team Plan after changes."
+                        answer = _t(f"提案 {proposal_id} 已回到讨论状态。修改后请重新生成团队计划。", f"Proposal {proposal_id} returned to discussion. Regenerate the Team Plan after changes.")
                     else:
                         action = "reject" if command.lower().startswith("reject") else "request_changes"
                         result = decide_proposal(proposal_id, ProposalDecision(action=action, comment=comment or ""))
-                        answer = f"Proposal status updated: {result['status']}."
+                        answer = _t(f"提案状态已更新：{result['status']}。", f"Proposal status updated: {result['status']}.")
                 except HTTPException as exc:
-                    answer = f"Proposal decision could not be completed: {exc.detail}"
+                    answer = _t(f"提案决定没有完成：{exc.detail}", f"Proposal decision could not be completed: {exc.detail}")
             elif chat.get("project_id") and _is_stop_request(text):
                 # "停止" / "stop" in a project chat stops at once; it must not depend
                 # on the model picking the right tool while a Specialist is running.
@@ -5050,7 +5124,7 @@ async def _send_message_impl(chat_id: str, payload: SendMessage, event_callback=
                 command = "/search" if text.startswith("/search") else "/搜索"
                 query = text.removeprefix(command).strip()
                 tool_result = await _search_web(query) if query else "Please provide a search query after /search."
-                answer = f"Search results:\n\n{tool_result}"
+                answer = _t(f"搜索结果：\n\n{tool_result}", f"Search results:\n\n{tool_result}")
             else:
                 selected_model = _main_agent_config()["model"]
                 project_settings = _project_settings()
@@ -5263,6 +5337,21 @@ async def _send_message_impl(chat_id: str, payload: SendMessage, event_callback=
                     )
                 if workspace_output_mode or workspace_file_mode:
                     register_workspace_tools(tool_manager, chat_id=chat_id, project_id=chat.get("project_id"))
+                # V2.22.9.0: a Chat can always hand over a file in any common format. The tool used to be
+                # offered only when a regex saw "Word" or "导出" in the message, and only for .docx/.md.
+                file_export.register_export_tool(
+                    tool_manager, file_export.ChatSink(chat_id), user_text=text,
+                    note="When you already have the content (for example attached files), write the file yourself "
+                         "instead of delegating.")
+                # V2.22.10.0: reading files of any type and packing/unpacking ZIPs, once the Chat has files
+                # (attachments, or files made or unpacked in earlier turns).
+                chat_files = file_access.chat_scope(chat_id)
+                if effective_context_files or chat_files.sink.existing_root() is not None:
+                    attachment_readers.register_read_tool(tool_manager, chat_files)
+                    archive_tools.register_archive_tools(tool_manager, chat_files)
+                    if tool_catalog.is_ready("image"):
+                        from .tools import image_tools
+                        image_tools.register_image_tools(tool_manager, chat_files)
                 agent_registry = AgentRegistry(config_path=SPECIALIST_AGENTS_FILE)
                 agent_dispatcher = AgentDispatcher(
                     agent_registry,
@@ -5276,7 +5365,7 @@ async def _send_message_impl(chat_id: str, payload: SendMessage, event_callback=
                         "parameters": {
                             "type": "object",
                             "properties": {
-                                "agent_id": {"type": "string", "enum": [a["agent_id"] for a in agent_registry.list_agents() if a["enabled"] and a.get("model")], "description": "Choose an enabled Specialist Agent with an assigned model. Available profiles: " + "; ".join(f"{a['agent_id']}: capabilities={', '.join(a.get('capability_labels', a['capabilities'])) or 'role-defined'}; tools={', '.join(a.get('effective_tools', [])) or 'none'}; task types={', '.join(a['allowed_task_types']) or 'role-defined'}" for a in agent_registry.list_agents() if a["enabled"] and a.get("model"))},
+                                "agent_id": {"type": "string", "enum": [a["agent_id"] for a in agent_registry.list_agents() if a["enabled"] and a.get("model")], "description": "Choose an enabled Specialist Agent with an assigned model. Available profiles: " + "; ".join(f"{a['agent_id']}: capabilities={', '.join(a.get('capability_labels', a['capabilities'])) or 'role-defined'}; tools={', '.join(tools_in_scope(a['agent_id'], a.get('effective_tools', []), has_project=bool(chat.get('project_id')))) or 'none'}; task types={', '.join(a['allowed_task_types']) or 'role-defined'}" for a in agent_registry.list_agents() if a["enabled"] and a.get("model"))},
                                 "task": {"type": "string", "description": "A specific, actionable task with an expected output."},
                                 "context": {"type": "string", "description": "Relevant context and constraints to pass to the specialist."},
                                 "task_scope": {"type": "string", "enum": ["temporary", "project"], "description": "Use temporary for ad-hoc work (default); use project only to execute an existing authorised Project Task."},
@@ -5594,18 +5683,34 @@ async def _send_message_impl(chat_id: str, payload: SendMessage, event_callback=
                     tool_manager.register_schema(schema, handler)
 
                 context_parts = []
-                for relative in effective_context_files:
+                visual_context: list[str] = []
+                # V2.22.10.0: all attached files share one budget; each shows an overview and its beginning, and
+                # says what was left out and how to read it (read_document), instead of a silent cut.
+                eligible_files = [relative for relative in effective_context_files
+                                  if _workspace_path(relative).is_file() and _context_eligible(_workspace_path(relative))]
+                file_budget = attachment_readers.context_budget(len(eligible_files))
+                for relative in eligible_files:
                     path = _workspace_path(relative)
-                    if not path.is_file() or path.suffix.lower() not in TEXT_EXTENSIONS:
+                    if ocr_tools.is_visual(path) and ocr_tools.available():
+                        # V2.22.8.0: an image or a scan enters the turn as its recognised text
+                        # (and, for a photo, the model's description of it).
+                        visual_text = await ocr_tools.context_text(
+                            path, relative, _main_agent_config()["model"],
+                            language="zh" if language_settings.is_zh() else "en", budget=file_budget)
+                        visual_context.append(visual_text)
+                        context_parts.append(f"\n\n--- File: {relative} ---\n{visual_text}")
                         continue
                     try:
                         if path.suffix.lower() == ".csv":
                             file_text = _build_csv_context_summary(path, relative)
                         else:
-                            file_text = path.read_text(encoding="utf-8", errors="replace")[:MAX_CONTEXT_CHARS_PER_FILE]
+                            file_text = await asyncio.to_thread(
+                                attachment_readers.context_for_file, path, relative, file_budget,
+                                extract=lambda archive: archive_tools.safe_extract(archive, chat_files.extract_dir()),
+                                display_of=chat_files.display)
                         context_parts.append(f"\n\n--- File: {relative} ---\n{file_text}")
-                    except OSError:
-                        continue
+                    except (OSError, ValueError) as read_error:
+                        context_parts.append(f"\n\n--- File: {relative} ---\n[The file could not be read: {read_error}]")
 
                 prompt_content = text
                 if context_parts:
@@ -5613,6 +5718,15 @@ async def _send_message_impl(chat_id: str, payload: SendMessage, event_callback=
                     user_message["context_files"] = list(effective_context_files)
                     _write_chats(chats)
                     prompt_content += "\n\nThe following files were added to the context for this turn:" + "".join(context_parts)
+                    if "export_file" in tool_manager.names() and file_export.wants_file(text):
+                        # V2.22.8.1: the 4B model offered "shall I make the Word file?" instead of making it.
+                        prompt_content += ("\n\nThe user asked for a file. Write the complete content from the material "
+                                           "above and call export_file in this turn; do not ask whether to start.")
+                    elif visual_context and payload.context_files:
+                        prompt_content += ocr_tools.ATTACHMENT_NOTE
+                    elif not payload.context_files:
+                        prompt_content += ("\n\nThese files were attached earlier in this conversation; they are given again "
+                                           "for this request. Work from their content above.")
                 prompt_content = "# P6 — Current User Request\n\n" + prompt_content
 
                 linked_project_id = chat.get("project_id")
@@ -6338,6 +6452,12 @@ async def _send_message_impl(chat_id: str, payload: SendMessage, event_callback=
                                             result = json.dumps({"success": False, "error": "Project Task execution requires Product Owner execution authorisation and an Active Project Prompt (P4)."}, ensure_ascii=False)
                                         else:
                                             specialist_context = str(arguments.get("context", ""))
+                                            turn_files = "".join(locals().get("context_parts") or [])
+                                            if turn_files:
+                                                # V2.22.8.1: the Specialist cannot see the Chat's attachments; give it
+                                                # their content (recognised text for images) instead of a mention.
+                                                specialist_context += ("\n\nTHE USER'S ATTACHED FILES (content already read by the system; "
+                                                                       "work from it, do not search for the files):" + turn_files[:12000])
                                             if dispatch_project_id:
                                                 try:
                                                     project_snapshot = get_project(dispatch_project_id)
@@ -6403,6 +6523,11 @@ async def _send_message_impl(chat_id: str, payload: SendMessage, event_callback=
                                                     "result_preview": str(dispatch_result.get("content") or "")[:3000],
                                                 },
                                             )
+                                            if not (dispatch_result.get("artifacts") or dispatch_result.get("files_written")):
+                                                exported = [str(item.get("artifact_name") or "") for item in file_export.peek_published(chat_id)]
+                                                if any(exported):
+                                                    dispatch_result["artifacts"] = [name for name in exported if name]
+                                            dispatch_result["status_note"] = _specialist_finished_note(dispatch_result, task_scope)
                                             result = json.dumps(dispatch_result, ensure_ascii=False)
                                     else:
                                         tool_timeout_seconds = max(10, int(os.getenv("LOCAL_AGENT_TOOL_TIMEOUT_SECONDS", "120")))
@@ -6449,6 +6574,9 @@ async def _send_message_impl(chat_id: str, payload: SendMessage, event_callback=
                                         artifact_data = parsed_tool_result.get("result", {})
                                         if artifact_data.get("artifact_id") and artifact_data.get("download_url"):
                                             created_artifacts.append({key: artifact_data.get(key) for key in ("artifact_id", "workspace_id", "artifact_name", "artifact_type", "file_size", "status", "download_url")})
+                                    # V2.22.9.0: files written by export_file — the Main Agent's own or a delegated
+                                    # Specialist's — get their Download buttons, whichever tool call produced them.
+                                    created_artifacts.extend(file_export.take_published(chat_id))
                                     if not tool_success:
                                         tool_failure_counts[name] = tool_failure_counts.get(name, 0) + 1
                                     logger.info(
@@ -6480,8 +6608,8 @@ async def _send_message_impl(chat_id: str, payload: SendMessage, event_callback=
                                         answer = (f"Proposal {arguments.get('proposal_id')} has been updated and saved. "
                                                   "Its previous Team Plan approval is now stale; regenerate and re-review the Team Plan when staffing planning resumes. Formal Project Approval remains independent.") if update_result.get("success") else f"Proposal update failed: {update_result.get('error', 'Unknown error')}"
                                     except json.JSONDecodeError:
-                                        answer = "Proposal update result could not be confirmed. Check the proposal record before proceeding."
-                                if name in {"write_project_file", "replace_project_text", "read_project_file", "list_project_files", "workspace_list", "workspace_read", "workspace_write", "workspace_create_directory", "workspace_move", "workspace_rename", "workspace_delete", "create_task_workspace", "write_workspace_output", "bind_business_context", "create_project", "list_project_proposals", "sqlite_query", "sqlite_modify", "list_recent_chats", "search_chat_history", "get_chat_history", "google_search"}:
+                                        answer = _t("无法确认提案是否已更新，请先查看提案记录再继续。", "Proposal update result could not be confirmed. Check the proposal record before proceeding.")
+                                if name in {"write_project_file", "replace_project_text", "read_project_file", "list_project_files", "workspace_list", "workspace_read", "workspace_write", "workspace_create_directory", "workspace_move", "workspace_rename", "workspace_delete", "create_task_workspace", "write_workspace_output", "export_file", "read_document", "archive_create", "archive_extract", "image_convert", "image_inspect", "bind_business_context", "create_project", "list_project_proposals", "sqlite_query", "sqlite_modify", "list_recent_chats", "search_chat_history", "get_chat_history", "google_search"}:
                                     tool_activity.append(_tool_activity_label(name, arguments, result))
                                 if name == "delegate_to_specialist":
                                     tool_activity.append(f"Specialist dispatch: {arguments.get('agent_id', 'unknown')}")
@@ -6644,16 +6772,17 @@ async def _send_message_impl(chat_id: str, payload: SendMessage, event_callback=
                         "Please check the database connection and backend log."
                     )
 
-                if chat.get("project_id") and answer and locals().get("model_messages"):
+                if answer and locals().get("model_messages") and (chat.get("project_id") or locals().get("visual_context")):
                     answer = await _ground_project_answer(
                         locals().get("request_body"), locals()["model_messages"], answer, text,
                         full_tool_results=[str(item.get("content") or "") for item in chat.get("messages", [])[-60:]
-                                           if item.get("role") == "tool"])
+                                           if item.get("role") == "tool"],
+                        recognised_texts=locals().get("visual_context") or [])
 
                 completed_writes = [item for item in tool_activity if "Project file written:" in item]
                 if completed_writes and any(phrase in answer for phrase in ("need more tools", "reached the 6-call limit", "no text was returned")):
                     changed_paths = [item.split(" — ", 1)[0].split(": ", 1)[-1] for item in completed_writes]
-                    answer = "Changes completed: " + ", ".join(dict.fromkeys(changed_paths)) + ". Original files were backed up automatically."
+                    answer = _t("修改完成：" + "、".join(dict.fromkeys(changed_paths)) + "。原文件已自动备份。", "Changes completed: " + ", ".join(dict.fromkeys(changed_paths)) + ". Original files were backed up automatically.")
 
     if (not quick_card.get("draft") and quick_project_answer is None and not quick_created_project
             and not chat.get("project_id") and quick_project.quick_project_enabled()):
@@ -6765,6 +6894,7 @@ async def _send_message_impl(chat_id: str, payload: SendMessage, event_callback=
                                             "label": _t("继续执行", "Continue execution", text)}]
     if not (text.startswith("/search") or text.startswith("/搜索")) and tool_activity:
         assistant_message["actions"] = tool_activity
+    created_artifacts.extend(file_export.take_published(chat_id))
     if created_artifacts:
         assistant_message["artifacts"] = created_artifacts
 
@@ -7099,9 +7229,112 @@ async def execute_chat_action(chat_id: str, payload: ChatActionRequest) -> dict[
     return {"chat": chat, "result": result if payload.action in {"proposal.formal_approve", "initiation.validate", "initiation.submit", "initiation.approve", "initiation.request_changes"} else {"success": True}}
 
 
+@app.get("/api/chats/{chat_id}/context-size")
+async def get_chat_context_snapshot(chat_id: str) -> dict[str, Any]:
+    """V2.22.11.3: the context of this Chat as the next request would carry it, without calling the model.
+
+    The Context panel showed only what the last model call had recorded, and every turn cleared it first, so a
+    Chat whose recent turns were system notices or buttons (Continue execution, confirming a project) showed
+    "—" everywhere although its Project prompt, history and summary have a real size. The same layers are
+    assembled here as for an ordinary turn, with the stored summary (none is generated)."""
+    chats, chat = _get_chat(chat_id)
+    chat = dict(chat)
+    chat["project_id"] = _resolve_persisted_chat_project(chat)
+    project_id = chat.get("project_id")
+    selected_model = _main_agent_config()["model"]
+    project_settings = _project_settings()
+    runtime_environment = build_runtime_environment(
+        agent_id="main_agent", model=selected_model, available_tools=[], allowed_tools=[],
+        workspace_root=WORKSPACE, project_root=project_settings["project_root"],
+        read_enabled=project_settings["read_enabled"], write_enabled=project_settings["write_enabled"],
+        ollama_base_url=OLLAMA_BASE_URL,
+    )
+    agent_registry = AgentRegistry(config_path=SPECIALIST_AGENTS_FILE)
+    system_prompt = assemble_main_agent_prompt(
+        compact_task_planning=False,
+        project_context=({"project_root": project_settings["project_root"], "read_enabled": project_settings["read_enabled"],
+                          "write_enabled": project_settings["write_enabled"]} if project_id else None),
+        session_context=build_session_context(conversation_id=chat_id, model=selected_model, context_files=[],
+                                              project_id=project_id, work_mode="chat"),
+        agent_catalog=agent_registry.list_agents() if project_id else None,
+        project_id=project_id, project_catalog=None, runtime_environment=runtime_environment,
+    ) + "\n\n" + prompt_store.get("process.main_capabilities") + "\n\n" + prompt_store.get("process.main_evidence")
+    if project_id:
+        try:
+            from .services import project_results as _project_results
+            system_prompt += _project_results.prompt_block(str(project_id))
+        except Exception:
+            logger.debug("Project results block unavailable for the context snapshot", exc_info=True)
+    history = [({**message, "content": compact_tool_result_content(message.get("content", ""))}
+                if message.get("role") == "tool" else message) for message in (chat.get("messages") or [])]
+    summary = _load_chat_summary(chat_id) or {}
+    context_settings = await get_context_settings()
+    application_budget = int(context_settings["application_budget_tokens"])
+    reserve = int(context_settings["output_reserve_tokens"])
+    try:
+        model_messages, report = assemble_llm_messages(
+            system_prompt, history, "", summary_text=str(summary.get("summary_text") or ""),
+            covered_through_sequence=int(summary.get("covered_through_sequence") or 0),
+            context_budget_tokens=application_budget + reserve, response_reserve_tokens=reserve)
+    except (OverflowError, ValueError):
+        model_messages, report = assemble_llm_messages(
+            system_prompt, history[-4:], "", context_budget_tokens=application_budget + reserve,
+            response_reserve_tokens=reserve)
+        report["history_degraded"] = True
+    report.update({
+        "estimated_request_tokens": estimate_messages_tokens(model_messages),
+        "context_categories": _context_category_breakdown(system_prompt, "", model_messages),
+        "summary_included": bool(summary.get("summary_text")),
+        "cross_chat_context_included": False,
+        "model": selected_model,
+        "configured_context_budget_tokens": application_budget,
+        "available_input_budget_tokens": application_budget,
+        "response_reserve_tokens": reserve,
+        "snapshot": True,
+    })
+    return report
+
+
 @app.get("/api/files")
 async def list_files() -> dict[str, Any]:
-    return {"workspace": str(WORKSPACE), "children": _tree(WORKSPACE)}
+    children = _tree(WORKSPACE)
+    _annotate_project_folders(children)
+    return {"workspace": str(WORKSPACE), "children": children}
+
+
+def _annotate_project_folders(children: list[dict[str, Any]]) -> None:
+    """V2.22.11.2: a Project's folder is named by its id (workspaces/<uuid>), which the Workspace page showed
+    as is. The folders keep their names (execution, deliverable paths and history use them); each one that
+    belongs to a Project gets that Project's name, status and creation time for display, and the folders are
+    listed newest first. Folders of no Project are marked so they can be told apart."""
+    workspaces = next((entry for entry in children if entry.get("kind") == "folder" and entry.get("path") == "workspaces"), None)
+    if not workspaces:
+        return
+    try:
+        with connect() as conn:
+            rows = conn.execute("SELECT id,name,status,created_at FROM sys_projects").fetchall()
+    except Exception:
+        logger.exception("Could not read Projects for the Workspace page")
+        return
+    projects = {row["id"]: dict(row) for row in rows}
+    name_counts: dict[str, int] = {}
+    for project in projects.values():
+        key = str(project["name"] or "").strip().casefold()
+        name_counts[key] = name_counts.get(key, 0) + 1
+    for entry in workspaces.get("children") or []:
+        if entry.get("kind") != "folder":
+            continue
+        project = projects.get(entry["name"])
+        entry["project"] = ({"id": project["id"], "name": project["name"] or "", "status": project["status"] or "",
+                             "created_at": project["created_at"] or "",
+                             # Same name more than once: a short id tells them apart.
+                             "short_id": project["id"][:6] if name_counts.get(str(project["name"] or "").strip().casefold(), 0) > 1 else ""}
+                            if project else None)
+    # Newest Project first, then folders of no Project, then loose files (each in its existing order).
+    entries = workspaces.get("children") or []
+    with_project = sorted((item for item in entries if item.get("project")),
+                          key=lambda item: str(item["project"]["created_at"]), reverse=True)
+    workspaces["children"] = with_project + [item for item in entries if not item.get("project")]
 
 
 @app.post("/api/folders")
@@ -7170,7 +7403,10 @@ async def upload_chat_attachment(chat_id: str, file: UploadFile = File(...)) -> 
     except Exception as exc:
         logger.exception("Chat attachment received but global resource registration failed")
         raise HTTPException(status_code=500, detail=f"File was received but could not be registered: {exc}") from exc
-    context_eligible = target.suffix.lower() in TEXT_EXTENSIONS
+    context_eligible = _context_eligible(target)
+    if context_eligible and ocr_tools.is_visual(target) and ocr_tools.available():
+        # V2.22.8.0: recognise the text now, so the first question about the image is answered at once.
+        asyncio.get_running_loop().run_in_executor(None, _warm_ocr_cache, target)
     return {
         "path": relative_path,
         "name": target.name,
@@ -7184,6 +7420,13 @@ async def upload_chat_attachment(chat_id: str, file: UploadFile = File(...)) -> 
     }
 
 
+
+
+def _warm_ocr_cache(path: Path) -> None:
+    try:
+        ocr_tools.recognise_file(path)
+    except Exception:
+        logger.info("OCR warm-up failed for %s", path.name, exc_info=True)
 
 
 @app.get("/api/attachments/download")

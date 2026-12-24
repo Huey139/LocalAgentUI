@@ -1,3 +1,5 @@
+> **Superseded.** This describes an earlier design and is kept for history. The current description is [AGENTS_AND_TOOLS.md](../../../architecture/AGENTS_AND_TOOLS.md).
+
 # Agent Capability and Tool Permission Model — V2.6.1
 
 ## Concepts

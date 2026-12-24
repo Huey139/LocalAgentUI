@@ -1,229 +1,85 @@
-# LocalAgentUI Architecture Overview (V2.14.2.0)
+# Architecture overview
 
-This document combines the current V2.8.8 responsibility model with the implemented code boundaries. Diagrams show logical relationships; they do not imply that every box is a separate service or that every planned workflow is complete.
+This describes LocalAgentUI as it is in version 2.22.12. Where a document and the code differ, the code is right. Older designs are kept in [releases/archive/superseded](../releases/archive/superseded/).
 
-## Logging and runtime diagnostics
+## What the system is
 
-The backend uses a centralized Structured JSON Logging layer. See [Structured Logging Architecture](STRUCTURED_LOGGING.md) for logger routing, request/Agent context propagation, launcher controls, rotation and retention.
-
-## 1. Overall system architecture
+A local web app (React + FastAPI) in which a **Main Agent** talks with the user, and **Specialist Agents** carry out project Tasks one at a time, checked by a **QA Agent**. Every model runs on the user's own Ollama. The design goal is that small models (1.7B–4B parameters) can finish real work. The system does the parts such models do not do reliably: it plans in small steps, keeps each step's context short, checks results with code instead of trusting the model's account, and recovers from failures without starting over.
 
 ```mermaid
-flowchart TB
-  U[Product Owner / User]
-  subgraph UI[Presentation Layer]
-    CHAT[Chat & Work Modes]
-    AM[Agent Management]
-    CM[Capability & Tool Management]
-    PM[Projects & Workspaces]
-    SET[Settings / Context Monitor]
-  end
-  subgraph APP[Application and Governance]
-    API[FastAPI APIs]
-    WF[Proposal / Project Workflows]
-    GOV[Approval and Permission Checks]
-    PROMPT[Prompt Builder]
-    REQ[Conversation Request Assembly]
-  end
-  subgraph ORCH[Orchestration]
-    MAIN[Main Agent]
-    ROUTER[Per-turn Work Mode / Intent Routing]
-    DISP[Agent Dispatcher]
-  end
-  subgraph EXEC[Execution]
-    SPEC[Specialist Agent Runtime]
-    TOOL[Registered Tools]
-    OLLAMA[Ollama-compatible Runtime]
-  end
-  subgraph CTX[Context and Memory Sources]
-    ENV[P0.5 Runtime Snapshot]
-    SESSION[P5 Session / Task Metadata]
-    HISTORY[Chat History and Rolling Summary]
-    MEMORY[Curated Global / Project Memory]
-  end
-  subgraph DATA[Local Persistence]
-    DB[(SQLite)]
-    FS[Workspace / Artifact Files]
-    LOG[Execution Evidence and Logs]
-  end
-  U --> UI --> API
-  API --> ROUTER --> MAIN
-  MAIN --> PROMPT
-  MAIN --> REQ
-  MAIN --> DISP --> SPEC
-  SPEC --> TOOL
-  MAIN --> OLLAMA
-  SPEC --> OLLAMA
-  ENV --> PROMPT
-  SESSION --> PROMPT
-  HISTORY --> REQ
-  MEMORY --> REQ
-  REQ --> OLLAMA
-  API <--> DB
-  TOOL --> FS
-  API --> FS
-  API --> LOG
-  GOV --> DISP
+flowchart LR
+  U[User] --> FE[Frontend<br/>React + Vite :5173]
+  FE --> API[FastAPI backend :8000]
+  API --> MA[Main Agent loop<br/>main.py]
+  MA -->|tools| T[Tool registry]
+  MA -->|delegate| SR[Specialist runtime]
+  API --> W[Background execution worker<br/>orchestration/]
+  W --> SR
+  W --> QA[QA review + system checks]
+  SR -->|tools| T
+  MA --> O[(Ollama)]
+  SR --> O
+  QA --> O
+  API --> DB[(SQLite<br/>data/local_agent.db)]
+  T --> FS[Files<br/>~/AgentWorkspace, workspaces/]
 ```
 
-## 2. Work modes
+## What happens with a message
 
-V2.8.8 supports per-turn classification across three work modes in one Chat:
+The Main Agent decides per turn which of three paths fits; the chat can change paths from turn to turn.
 
-1. **Chat** — ordinary conversation, explanation, brainstorming and confirmation; no Project binding is required.
-2. **Temporary Task** — a bounded lookup or operation such as SQL, file inspection, calculation or web search. It can use a registered Tool or temporary Specialist delegation without creating formal Project records by default.
-3. **Project** — Proposal/initiation, planning, formal Project governance, task management and authorised Project-scoped execution.
+| Path | When | What runs |
+|---|---|---|
+| Chat | questions, explanations | the Main Agent answers; it may read files, search the web or query the database with read-only tools |
+| Temporary task | a bounded job without a project ("turn these images into Excel") | the Main Agent works with its own tools (`export_file`, `read_document`, ZIP and image tools) or delegates once to a Specialist; nothing is created as a Project |
+| Project | deliverables that need several steps ("analyse this sales data and forecast next month") | a project card is drafted for confirmation; after it the project is planned and executed in the background (see [Project execution](PROJECT_EXECUTION.md)) |
 
-A Chat can move between modes from turn to turn. An existing Project binding is context, not an instruction to route every turn through Project governance. Intent classification does not itself grant permission to execute an operation.
+A turn goes: routing (intent and work mode) → tools offered for this turn → prompt assembly → model loop (model call, tool calls, results) → checks on the answer (numbers against the evidence) → the reply, its activity lines and download buttons. Turns stream to the UI and are idempotent by `request_id`, so a reloaded page picks up the same turn.
 
-## 3. Main Agent and Specialist responsibilities
+## Main parts
 
-The Main Agent is the coordinator and supervisor. It can answer directly, use permitted tools, prepare project proposals and delegate bounded work to Specialists.
-
-Specialist Agents execute assigned work using the tools and permissions made available to their runtime. The backend enforces effective permissions; a role prompt or P0.5 environment fact does not grant additional access.
-
-Specialist execution is currently serial. Project execution is queued by a persisted workflow and dispatched by a background worker; the current dispatch lock is still process-local. Durable Task Execution Jobs, Context IDs, transcripts and checkpoints are stored per Task attempt. Cross-process leases and parallel workers are not yet implemented.
-
-## 4. Project initiation and governance
-
-The intended Project lifecycle is:
-
-```mermaid
-flowchart TD
-  R[User Goal / Project Request] --> I[Initiation and Requirements]
-  I --> P[Proposal and Planning]
-  P --> A{Product Owner approval}
-  A -->|Revise / reject| P
-  A -->|Approve| S[Formal Project Setup]
-  S --> T[Milestones, Tasks and Assignments]
-  T --> E{Execution authorised}
-  E -->|No| W[Wait for authorisation]
-  E -->|Yes| X[Authorised task execution]
-  X --> Q[Main Agent review]
-  Q --> F[User acceptance / closure]
-```
-
-Proposal approval, Project creation and execution authorisation are distinct governance gates. Planning or proposing a team does not by itself authorise Specialist execution. V2.8.8 improves routing into Proposal planning for project-initiation requests; it does not claim that a durable end-to-end Project execution queue is implemented.
-
-## 5. Prompt and context architecture
-
-Prompt instruction layers and runtime context sources are separate. The actual prompt order is P0 → P0.5 → P1 → P2 → P3 → P4 → P5 → optional P6.
-
-```mermaid
-flowchart TB
-  subgraph LAYERS[Prompt Assembly]
-    P0[P0 Safety]
-    P05[P0.5 Verified Runtime Snapshot]
-    P1[P1 System Core]
-    P2[P2 Agent Role]
-    P3[P3 Approved Global Rules]
-    P4[P4 Project Prompt]
-    P5[P5 Session / Task Metadata]
-    P6[P6 Current Instruction - optional]
-  end
-  subgraph OTHER[Separately assembled context]
-    H[Chat History]
-    S[Rolling Summary]
-    M[Conditional Cross-Chat Retrieval]
-    B[Token Budget / Context Report]
-  end
-  PB[Prompt and Request Assembly]
-  OUT[Ollama Chat Request]
-  P0 --> PB
-  P05 --> PB
-  P1 --> PB
-  P2 --> PB
-  P3 --> PB
-  P4 --> PB
-  P5 --> PB
-  P6 --> PB
-  H --> PB
-  S --> PB
-  M --> PB
-  B --> PB
-  PB --> OUT
-```
-
-Implementation is distributed across `prompt_manager.py`, `runtime_environment.py`, `context_manager.py`, `conversation_manager.py` and `main.py`. See [Prompt Architecture](PROMPT_ARCHITECTURE.md) and [Conversation History, Context and Memory](../CONVERSATION_MEMORY.md).
-
-
-## 7. Main Agent-Centric Orchestration and isolated Task execution (V2.14.2.0)
-
-The Main Agent is the only project-level business decision and orchestration authority. It interprets the current user instruction, reads authoritative Project state, formulates structured Tool arguments, reviews returned facts and determines the next operation. Backend APIs and Tools perform bounded persistence/operations; they do not independently interpret the user's raw request or compose the user-facing answer.
-
-The Project Orchestration Context is separate from Specialist Task contexts. It contains bounded project-level state (plan version, task/dependency/assignment status, decisions and progress summaries). It does not need to absorb every Specialist transcript.
-
-Each formal Task attempt creates its own durable Execution Job and Context ID:
-
-- `sys_task_execution_jobs` — lifecycle, assigned Agent, attempt, execution mode and artifact references.
-- `sys_task_execution_contexts` — Task-only context payload and version.
-- `sys_task_execution_messages` — the isolated system/user/assistant/tool transcript for that Job.
-- `sys_task_execution_checkpoints` — result and interruption checkpoints.
-- `sys_project_orchestration_contexts` — Main Agent's separate Project-level orchestration snapshot.
-
-A Specialist Task does not receive the Project Chat transcript or another Task's transcript. Its prompt contains its own Task instruction, role/system rules, the shared read-only Project Prompt, its task-specific resource bindings and artifacts explicitly handed off by completed prerequisite Tasks. The scheduler currently runs one Task at a time; Task contexts are independent so dependency-independent jobs can be scheduled in parallel in a future release without changing the isolation model.
-
-Task-to-Task handoff is explicit: dependency edges determine which prerequisite outputs are eligible, and registered artifacts in validated/approved/delivered states are recorded in the downstream Job's `input_artifacts_json`. Outputs registered against a Task are recorded in its `output_artifacts_json`.
-
-**Current limitations:** the current worker is serial and process-local; an interrupted in-flight model request is checkpointed and marked interrupted, but exact continuation of the same Ollama request is not implemented. A retry creates a new Task Context version and preserves the prior attempt transcript for audit/replanning. Distributed workers and parallel scheduling are future work.
-
-## 6. Capability, Tool and Permission model
-
-```mermaid
-flowchart TB
-  AR[Agent Registry]
-  CR[Capability Registry]
-  TR[Tool Registry]
-  PM[Backend Permission Resolution]
-  RT[Tool Runtime]
-  AR --> PM
-  CR --> PM
-  TR --> PM
-  PM --> RT
-```
-
-The effective permission model combines capability-derived and direct Tool grants, while explicit denials take precedence. The runtime receives only the tools made available for that invocation. Tool registration and permission checks are backend enforcement boundaries.
-
-## 7. Context and Memory implementation status
-
-| Capability | V2.8.8 status |
+| Part | Document |
 |---|---|
-| P0–P6 prompt assembly | Implemented |
-| P0.5 verified runtime snapshot | Implemented |
-| P5 session/task metadata builder | Implemented |
-| SQLite Chat history and rolling summaries | Implemented |
-| Conditional keyword-based cross-Chat retrieval | Implemented; not vector/semantic search |
-| Curated Global and Project Memory | Implemented |
-| Chat-scoped Memory capture/retrieval | Schema exists; runtime workflow not implemented |
-| Memory version history | Schema exists; runtime workflow not implemented |
-| Automatic Memory consolidation | Schema exists; runtime worker not implemented |
-| Standalone Context Recovery Controller | Not implemented |
-| Durable restart-safe Specialist queue | Not implemented; concurrency lock is process-local |
+| Project start, planning, Task contracts, execution, QA, delivery, Playbooks | [Project execution](PROJECT_EXECUTION.md) |
+| Agents, the Specialist runtime, capabilities, tool groups and permissions, file scopes | [Agents and tools](AGENTS_AND_TOOLS.md) |
+| Prompt layers, versions and the language rule | [Prompt architecture](PROMPT_ARCHITECTURE.md) |
+| Chat context, budgets and summaries; attachments, readers, exporters; workspaces and artifacts | [Context and files](CONTEXT_AND_FILES.md) |
+| Tables and migrations | [Database](DATABASE.md) |
+| JSONL logs, request and Agent context | [Structured logging](STRUCTURED_LOGGING.md) |
 
-## 8. Main implementation map
+## Design rules that run through the code
 
-| Area | Main code location |
+- **The system checks, the model proposes.** Task contracts are run by code (`orchestration/checks.py`); QA verdicts are checked against what QA's tools really returned (`qa_verification.py`); numbers in answers and reports are checked against the data (`answer_grounding.py`, `completion_checks.py`); every exported file is opened again before it is reported.
+- **Small steps, short contexts.** The planner works in four steps; each Specialist sees only its own Task, its inputs and the outputs of earlier Tasks, never the chat or another Task's transcript.
+- **Files and the database are the truth.** Answers about results are read from the Project's files; whether something is running is read from the execution state, not from the model's memory.
+- **Progress decides, not the clock.** A stuck attempt is stopped early; one that is still making progress continues from a checkpoint (`agents/progress.py`).
+- **One rule for every project.** Fixes are judged by whether every project would hit the problem; no project-specific special cases.
+- **One interface language.** Settings → Language decides everything the user reads; source content keeps its own language unless a translation is asked for (`core/language.py`, `core/messages.py`).
+- **Local first.** Models run on Ollama; data stays in SQLite and local folders; web search (SerpApi) is the only optional outside service.
+
+## Code map
+
+| Folder / file | Responsibility |
 |---|---|
-| Prompt layer assembly | `backend/prompts/prompt_manager.py` |
-| Runtime environment snapshot | `backend/context/runtime_environment.py` |
-| Session/task context | `backend/context/context_manager.py` |
-| History selection and token estimation | `backend/context/conversation_manager.py` |
-| Request orchestration, retrieval and summary lifecycle | `backend/main.py` |
-| Specialist dispatch | `backend/agents/agent_dispatcher.py` |
-| Database migrations | `backend/db/migrations/` |
+| `frontend/src/` | `App.jsx` (Chat, Projects, Workspace, Agents, Settings), `ToolsPage.jsx`, `PromptsPage.jsx`, `i18n.js` (interface language), `timeFormat.js` |
+| `backend/main.py` | FastAPI app, chat endpoint and Main Agent loop, chats and categories, files, settings, model runtime |
+| `backend/services/` | project start (`quick_project.py`), input files (`input_resolver.py`), requirements (`requirements.py`), planner (`planner.py`), Task specifications (`task_spec.py`), Playbooks, answers about results (`project_results.py`), answer grounding |
+| `backend/orchestration/` | background worker and project lifecycle (`project_orchestrator.py`), contract checks (`checks.py`, `contracts.py`), deliverable checks, system-made checks (`completion_checks.py`), QA verification |
+| `backend/agents/` | Agent registry, dispatcher, Specialist runtime (`agent_runtime.py`), progress and stuck detection |
+| `backend/tools/` | every tool and its manifest (`manifests/`), the tool catalog, file scopes, exporters and readers, Python sandbox, credentials |
+| `backend/prompts/` | prompt files (`system/`, `roles/`, `process/`, `reference/`), assembly (`prompt_manager.py`), versions (`prompt_store.py`) |
+| `backend/context/` | runtime snapshot (P0.5), session context (P5), history assembly and token estimates, tool-result compaction |
+| `backend/core/` | Ollama client, language and settings, message catalogue, per-step generation settings, logging |
+| `backend/db/migrations/` | versioned SQLite migrations (schema v28) |
+| `backend/tests/`, `backend/evals/` | pytest suite with a scripted model (no Ollama needed); trajectory evaluations |
+| `scripts/` | helper scripts (`ui_language.sh` for the start/stop scripts) |
 
-## 9. Data and security boundary
+Some modules from the older proposal-and-discovery path (`proposal_api.py`, `discovery_api.py`, `services/discovery_*.py`, `governance/`) are still loaded for existing records and explicit commands; new projects start through the project card.
 
-SQLite stores application records and conversation history. Workspace and Artifact files are stored on the local filesystem. Runtime environment snapshots exclude secrets and user business records. File access, database operations and tool execution must pass through registered tools and backend permission/path checks.
+## Current limits
 
-The architecture is local-first, but optional external services still receive data sent to them: Ollama receives model requests at its configured endpoint, and SerpApi receives queries when optional web search is enabled.
-
-## 10. Reading the documentation
-
-- [Prompt Architecture](PROMPT_ARCHITECTURE.md) — exact prompt order and layer responsibilities.
-- [Conversation History, Context and Memory](../CONVERSATION_MEMORY.md) — persistence, retrieval, summaries, compaction and token budgets.
-- [Work Modes and Main Agent Orchestration](../releases/2.8.md) — work-mode and sequential-dispatch design notes.
-- [Configuration](../CONFIGURATION.md) — environment and Ollama runtime settings.
-- [Release Notes](../releases/README.md) and root [Changelog](../../CHANGELOG.md) — version-specific changes.
-
-Architecture diagrams are descriptive models. For a feature's exact availability, use the status table above and the V2.8.8 source code.
+- One Specialist works at a time (serial worker); the dispatch lock is process-local.
+- One Ollama endpoint for all Agents.
+- No scheduled tasks, email connection or notifications outside the app yet (see the [roadmap](../../ROADMAP.md)).
+- Developed and tested on macOS (Apple Silicon); OCR uses Apple Vision and is macOS-only.
+- Checks catch structural errors far more reliably than a wrong analysis method; review key results yourself.

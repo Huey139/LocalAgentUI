@@ -283,7 +283,7 @@ def start_install(names: list[str], *, requested_by: str = "owner") -> dict[str,
 
 
 # Deliverable file types that need a library python_run does not have by default.
-DELIVERABLE_LIBRARIES = {".pdf": "reportlab", ".docx": "python-docx", ".png": "matplotlib", ".jpg": "matplotlib",
+DELIVERABLE_LIBRARIES = {".pdf": "reportlab", ".docx": "python-docx", ".pptx": "python-pptx", ".png": "matplotlib", ".jpg": "matplotlib",
                          ".jpeg": "matplotlib", ".svg": "matplotlib"}
 
 

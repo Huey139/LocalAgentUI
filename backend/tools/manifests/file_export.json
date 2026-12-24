@@ -1,0 +1,20 @@
+{
+  "id": "file_export",
+  "order": 25,
+  "name": {
+    "zh": "文件导出",
+    "en": "File export"
+  },
+  "description": {
+    "zh": "把内容保存成常见格式的文件：Word、PDF、Excel、CSV、PowerPoint、Markdown、HTML、纯文本。生成后会重新打开检查。聊天里的文件带下载按钮；项目任务里写到项目的 artifacts 目录。",
+    "en": "Save content as a file in a common format: Word, PDF, Excel, CSV, PowerPoint, Markdown, HTML or plain text. Each file is opened again to check it. In a Chat the file gets a Download button; in a Project Task it goes to the Project's artifacts directory."
+  },
+  "functions": [
+    "export_file"
+  ],
+  "permissions": [
+    "export_file"
+  ],
+  "can_disable": false,
+  "risk": "workspace_write"
+}

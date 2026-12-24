@@ -238,10 +238,19 @@ def pick(zh: str, en: str, text_hint: str | None = None) -> str:
 def output_language_layer(text_hint: str | None = None) -> str:
     """The prompt layer that sets the language of everything a model writes for the user."""
     name = LANGUAGES["zh-CN" if is_zh(text_hint) else "en"]["prompt_name"]
+    # V2.22.9.2: "all text meant for the user" also covered files made from the user's material, so English
+    # OCR text came back as a Chinese Word document nobody asked to translate. Source content now keeps its
+    # language; translating is a step the user asks for, done when the output is produced.
     return (
         "# Output Language\n"
-        f"Write all text meant for the user in {name}: replies and questions, project and task names, "
-        "task descriptions, completion criteria, summaries, and QA findings. "
-        "Do not translate: file names, paths, code, commands, identifiers, tool names, JSON keys, "
+        f"Write your own words for the user in {name}: replies and questions, explanations and summaries, headings "
+        "and labels, project and task names, task descriptions, completion criteria and QA findings. "
+        f"Do not mix languages in your own words: apart from proper nouns, product and model names, Agent and tool "
+        f"names, code and the content quoted below, every sentence, heading and label you write is in {name}. "
+        "Content taken from a source keeps the language it is written in: attached files, recognised text (OCR), "
+        "documents, tables, web pages and data. Show and quote it as it is, and write files made from it "
+        "(documents, sheets, slides) in that language, headings and labels included. Translate source content "
+        "only when the user asks for a translation or names the language of the output. "
+        "Never translate: file names, paths, code, commands, identifiers, tool names, JSON keys, "
         "error messages you quote, data values, or requirement text quoted from the user."
     )

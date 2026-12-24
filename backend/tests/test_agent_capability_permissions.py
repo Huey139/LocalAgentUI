@@ -19,9 +19,11 @@ class CapabilityPermissionResolutionTests(unittest.TestCase):
             ["database_modification", "workspace_file_management"],
             ["external_lookup"],
         )
-        self.assertEqual(set(result["inherited_tools"]), {"sqlite_modify", "workspace_modify"})
+        # V2.22.9.0 / V2.22.10.0: file management also grants export_file and the ZIP tools.
+        granted = {"sqlite_modify", "workspace_modify", "export_file", "archive_create", "archive_extract"}
+        self.assertEqual(set(result["inherited_tools"]), granted)
         self.assertEqual(set(result["direct_tools"]), {"external_lookup"})
-        self.assertEqual(set(result["effective_tools"]), {"sqlite_modify", "workspace_modify", "external_lookup"})
+        self.assertEqual(set(result["effective_tools"]), granted | {"external_lookup"})
 
     def test_explicit_deny_overrides_capability_and_direct_grant(self):
         result = resolve_agent_tool_permissions(
@@ -31,7 +33,8 @@ class CapabilityPermissionResolutionTests(unittest.TestCase):
         self.assertIn("sqlite_modify", result["denied_tools"])
 
     def test_unavailable_legacy_capability_grants_no_tools(self):
-        result = resolve_agent_tool_permissions(["ocr", "old free text label"], [], [])
+        # V2.22.12.0: image_processing is implemented now; an unknown id stands in for a retired capability.
+        result = resolve_agent_tool_permissions(["retired_capability_x", "old free text label"], [], [])
         self.assertEqual(result["effective_tools"], [])
 
     def test_agent_registry_persists_capabilities_direct_and_denied_tools(self):

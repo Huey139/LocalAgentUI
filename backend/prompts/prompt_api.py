@@ -53,8 +53,9 @@ def _context_budget() -> dict[str, int]:
     the whole num_ctx, part of which is reserved for the model's answer.
     """
     try:
-        from ..main import _get_model_runtime_config
-        config = _get_model_runtime_config(os.getenv("OLLAMA_MODEL", "qwen3.5:4b"))
+        from ..main import _get_model_runtime_config, _main_agent_config
+        # V2.22.12.1: the Main Agent's model, as on the chat page (it was a fixed qwen3.5:4b).
+        config = _get_model_runtime_config(_main_agent_config()["model"])
         num_ctx = int(config.get("num_ctx") or 0)
         budget = int(config.get("application_budget_tokens") or 0) or max(0, num_ctx - int(config.get("output_reserve_tokens") or 0))
         return {"num_ctx": num_ctx, "input_budget": min(budget, num_ctx) if num_ctx else budget}

@@ -46,7 +46,8 @@ class ChatAttachmentUploadTests(unittest.TestCase):
         self.assertEqual(getattr(context.exception, "status_code", None), 404)
 
     def test_non_text_attachment_is_saved_but_not_added_to_text_context(self):
-        upload = StarletteUploadFile(filename="report.xlsx", file=io.BytesIO(b"not-a-real-xlsx"))
+        # V2.22.10.0: Word/Excel/PowerPoint/ZIP are read now; a type with no reader is still only stored.
+        upload = StarletteUploadFile(filename="installer.dmg", file=io.BytesIO(b"binary"))
         result = asyncio.run(main.upload_chat_attachment("chat-1", upload))
         self.assertFalse(result["context_eligible"])
         self.assertTrue((main.WORKSPACE / result["path"]).is_file())

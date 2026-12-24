@@ -34,7 +34,7 @@ from pathlib import Path
 from typing import Any
 
 SPEC_KEYS = ("goal", "inputs", "method", "pinned_choices", "outputs", "out_of_scope", "checks", "review_points", "reproducibility", "effort",
-             "acceptance", "planning_notes", "acceptance_checks")
+             "acceptance", "planning_notes", "acceptance_checks", "acceptance_source")
 REPRODUCIBILITY = ("exact", "tolerance", "stochastic")
 EFFORT = ("small", "medium", "large")
 
@@ -159,6 +159,9 @@ def normalize_spec(raw: Any) -> dict[str, Any]:
                                   if isinstance(item, dict)) if check]
     if agreed:
         spec["acceptance_checks"] = [{key: value for key, value in check.items() if key != "derived"} for check in agreed][:12]
+    # V2.22.8.0: who wrote the acceptance criteria: the system before the work, or the Specialist.
+    if spec.get("acceptance") and str(data.get("acceptance_source") or "") in {"system", "specialist"}:
+        spec["acceptance_source"] = str(data["acceptance_source"])
     reproducibility = str(data.get("reproducibility") or "").strip().lower()
     if reproducibility in REPRODUCIBILITY:
         spec["reproducibility"] = reproducibility

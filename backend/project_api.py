@@ -382,7 +382,8 @@ def list_projects(status: str | None = None):
         if status and status not in PROJECT_STATUSES:
             raise HTTPException(400, "无效的项目状态")
         sql = f"""SELECT p.*,
-            (SELECT COUNT(*) FROM sys_tasks t WHERE t.project_id=p.id) AS task_count,
+            (SELECT COUNT(*) FROM sys_tasks t WHERE t.project_id=p.id AND t.status!='cancelled') AS task_count,
+            (SELECT COUNT(*) FROM sys_tasks t WHERE t.project_id=p.id AND t.status='cancelled') AS cancelled_task_count,
             (SELECT COUNT(*) FROM sys_tasks t WHERE t.project_id=p.id AND t.status='completed') AS completed_task_count,
             (SELECT COUNT(*) FROM sys_chats c WHERE c.project_id=p.id) AS chat_count,
             (SELECT COUNT(*) FROM (SELECT tm.agent_id FROM sys_team_members tm JOIN sys_teams team ON team.id=tm.team_id WHERE team.project_id=p.id AND tm.status='active' UNION SELECT x.agent_id FROM sys_task_assignments x JOIN sys_tasks t ON t.id=x.task_id WHERE t.project_id=p.id AND x.assignment_type='primary' AND x.unassigned_at IS NULL)) AS team_count,
@@ -663,11 +664,14 @@ def get_project(project_id: str):
     with connect() as conn:
         row = conn.execute("SELECT * FROM sys_projects WHERE id=?", (project_id,)).fetchone()
         if not row: raise HTTPException(404, "项目不存在")
-        task_count = conn.execute("SELECT COUNT(*) FROM sys_tasks WHERE project_id=?", (project_id,)).fetchone()[0]
+        # Cancelled Tasks (superseded by a replan, or rejected) are not part of the
+        # work still to deliver, so they are left out of the total and the progress.
+        task_count = conn.execute("SELECT COUNT(*) FROM sys_tasks WHERE project_id=? AND status!='cancelled'", (project_id,)).fetchone()[0]
+        cancelled_count = conn.execute("SELECT COUNT(*) FROM sys_tasks WHERE project_id=? AND status='cancelled'", (project_id,)).fetchone()[0]
         completed_count = conn.execute("SELECT COUNT(*) FROM sys_tasks WHERE project_id=? AND status='completed'", (project_id,)).fetchone()[0]
         lifecycle = conn.execute("SELECT lifecycle_status FROM sys_project_lifecycle WHERE project_id=?", (project_id,)).fetchone()
     result = dict(row)
-    result.update({"task_count": task_count, "completed_task_count": completed_count, "task_progress": round(completed_count / task_count * 100, 1) if task_count else 0, "lifecycle_status": lifecycle["lifecycle_status"] if lifecycle else None})
+    result.update({"task_count": task_count, "cancelled_task_count": cancelled_count, "completed_task_count": completed_count, "task_progress": round(completed_count / task_count * 100, 1) if task_count else 0, "lifecycle_status": lifecycle["lifecycle_status"] if lifecycle else None})
     return result
 
 @router.get("/projects/{project_id}/baseline")
@@ -745,7 +749,8 @@ def get_project_overview(project_id: str):
 
     project = dict(project_row)
     task_counts = {str(row["status"]): int(row["count"]) for row in task_rows}
-    total_tasks = sum(task_counts.values())
+    cancelled_tasks = task_counts.get("cancelled", 0)
+    total_tasks = sum(task_counts.values()) - cancelled_tasks
     completed_tasks = task_counts.get("completed", 0)
     events = []
     for row in event_rows:
@@ -771,11 +776,12 @@ def get_project_overview(project_id: str):
         "project": {
             **project,
             "task_count": total_tasks,
+            "cancelled_task_count": cancelled_tasks,
             "completed_task_count": completed_tasks,
             "task_progress": round(completed_tasks / total_tasks * 100, 1) if total_tasks else 0,
         },
         "lifecycle": dict(lifecycle_row) if lifecycle_row else None,
-        "tasks": {"total": total_tasks, "by_status": task_counts},
+        "tasks": {"total": total_tasks, "cancelled": cancelled_tasks, "by_status": task_counts},
         "team": {**(dict(team_row) if team_row else {}),
                  "assigned_specialist_count": int(specialist_row["count"] or 0) if specialist_row else 0},
         "conversations": {"chat_count": int(chat_row["chat_count"] or 0), "message_count": int(chat_row["message_count"] or 0)},
@@ -1533,7 +1539,8 @@ def analyze_task_plan(project_id: str):
         "dependency_count": len(dependencies),
         "topological_order": order if not cyclic else [],
         "has_dependency_cycle": cyclic,
-        "unassigned_task_ids": [row["id"] for row in tasks if row["id"] not in assigned_task_ids],
+        # A cancelled Task keeps no assignment; it is not "unassigned" work.
+        "unassigned_task_ids": [row["id"] for row in tasks if row["id"] not in assigned_task_ids and row["status"] != "cancelled"],
         "resource_analysis_ready": bool(tasks) and not cyclic,
         "tasks": [{"task_id": row["id"], "name": row["name"], "parent_task_id": row["parent_task_id"], "priority": row["priority"], "estimated_duration_minutes": row["estimated_duration_minutes"], "required_capabilities": json.loads(row.get("required_capabilities_json") or "[]"), "required_tools": json.loads(row.get("required_tools_json") or "[]")} for row in tasks],
         "dependencies": dependencies,
@@ -1656,7 +1663,21 @@ def get_project_team(project_id: str):
               AND t.status NOT IN ('cancelled')
             GROUP BY a.id,a.name,a.role,a.status ORDER BY a.name
         """, (project_id,)).fetchall()
+        # One row per assigned Task, in plan order, so the Team page can list the
+        # names one per line instead of one joined string.
+        task_rows = conn.execute("""
+            SELECT x.agent_id,t.id,t.name,t.status
+            FROM sys_task_assignments x JOIN sys_tasks t ON t.id=x.task_id
+            WHERE t.project_id=? AND x.assignment_type='primary' AND x.unassigned_at IS NULL
+              AND t.status NOT IN ('cancelled')
+            ORDER BY t.created_at,t.rowid
+        """, (project_id,)).fetchall()
         db_status = {str(row["role"]): str(row["status"]) for row in conn.execute("SELECT role,status FROM sys_agents")}
+    tasks_by_agent: dict[str, list[dict]] = {}
+    for row in task_rows:
+        bucket = tasks_by_agent.setdefault(str(row["agent_id"]), [])
+        if all(item["id"] != row["id"] for item in bucket):
+            bucket.append({"id": row["id"], "name": row["name"], "status": row["status"]})
     # Available Specialists come from the actual runtime registry, not from task
     # assignment rows. This keeps the Project Team visible before the first task
     # assignment and makes capability/tool configuration inspectable.
@@ -1681,7 +1702,7 @@ def get_project_team(project_id: str):
         })
     return {"team": dict(team) if team else None, "members": [dict(row) for row in members],
             "available_specialists": available,
-            "assigned_specialists": [dict(row) for row in assigned]}
+            "assigned_specialists": [{**dict(row), "assigned_tasks": tasks_by_agent.get(str(row["agent_id"]), [])} for row in assigned]}
 
 
 @router.post("/projects/{project_id}/team/members", status_code=201)

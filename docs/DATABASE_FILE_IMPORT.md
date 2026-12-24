@@ -1,11 +1,11 @@
-# Database File Import (V2.7)
+# Importing files into the database
 
 ## Current flow
 
-1. Upload a file through the existing Files workspace UI/API (`POST /api/files/upload`).
+1. Put the file in the workspace (Workspace page, or `POST /api/files/upload`).
 2. The file is stored under the configured Agent workspace.
 3. Ask Main Agent to import the uploaded CSV/JSON file into the application database.
-4. Main Agent invokes `import_file_to_database`.
+4. The Main Agent (or a Specialist with the database-modify capability) calls `import_file_to_database`.
 5. The importer validates the workspace-relative path, reads the file, creates a dedicated `user_data_*` SQLite table, and records import metadata in `sys_data_imports`.
 
 ## Supported in this release
@@ -23,7 +23,7 @@
 - `append` and `replace` are restricted to tables registered in `sys_data_imports`.
 - `append` requires an exact matching column/type schema.
 - Imports execute transactionally; a failed import rolls back its table/data changes.
-- Project association is intentionally not implemented in this phase.
+- Imported tables are not linked to a project.
 
 ## Example request
 
@@ -31,4 +31,4 @@
 
 The resulting table is `user_data_monthly_sales`. The tool returns the imported row count, table name, and inferred column schema.
 
-Excel/XLSX parsing, preview/mapping UI, project linkage, and data versioning are deferred.
+Excel files are not imported directly: ask for the sheet to be saved as CSV first (the Excel and file-export tools can do this), then import the CSV. A preview and column-mapping step, project linkage and data versioning are not built.

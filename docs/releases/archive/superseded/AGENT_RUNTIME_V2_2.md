@@ -1,3 +1,5 @@
+> **Superseded.** This describes an earlier design and is kept for history. The current description is [AGENTS_AND_TOOLS.md](../../../architecture/AGENTS_AND_TOOLS.md).
+
 # Agent Runtime Architecture — V2.2
 
 ## Entity model

@@ -1,19 +1,33 @@
 {
   "id": "image",
   "order": 100,
-  "planned": true,
   "name": {
     "zh": "图片",
     "en": "Images"
   },
   "description": {
-    "zh": "查看、转换和压缩图片。计划中。",
-    "en": "Inspect, convert and compress images. Planned."
+    "zh": "查看图片文件的信息（格式、尺寸、大小、方向、拍摄信息），把图片转换成 PNG、JPEG、WebP、TIFF、BMP 或 GIF，缩小尺寸、压缩体积；能读取 iPhone 的 HEIC 照片。管的是图片文件本身：图片里的文字用 OCR，图片内容用看图描述。",
+    "en": "Inspect image files (format, size, orientation, camera details) and convert them to PNG, JPEG, WebP, TIFF, BMP or GIF, scale them down and compress them; iPhone HEIC photos can be read. This is about the file: text in an image is OCR, what it shows is image description."
   },
   "functions": [
     "image_inspect",
     "image_convert"
   ],
-  "permissions": [],
-  "risk": "workspace_write"
+  "permissions": [
+    "image_inspect",
+    "image_convert"
+  ],
+  "risk": "workspace_write",
+  "providers": [
+    {
+      "id": "pillow",
+      "name": {
+        "zh": "本机 Pillow",
+        "en": "Pillow on this computer"
+      },
+      "python_modules": [
+        "PIL"
+      ]
+    }
+  ]
 }

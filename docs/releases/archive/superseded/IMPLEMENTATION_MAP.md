@@ -1,3 +1,5 @@
+> **Superseded.** This describes an earlier design and is kept for history. The current description is [README.md](../../../architecture/README.md).
+
 # Architecture-to-Code Map
 
 This map links the documented design areas to the current source tree. It is an orientation aid, not a complete dependency graph.

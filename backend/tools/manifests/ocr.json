@@ -1,18 +1,34 @@
 {
   "id": "ocr",
   "order": 90,
-  "planned": true,
   "name": {
-    "zh": "OCR",
-    "en": "OCR"
+    "zh": "OCR 与看图",
+    "en": "OCR and images"
   },
   "description": {
-    "zh": "识别图片和扫描件里的文字。计划在下一阶段提供。",
-    "en": "Recognise text in images and scans. Planned for the next phase."
+    "zh": "识别图片和扫描版 PDF 里的文字（Apple Vision，本机运行），并让模型看图说出内容。只读。",
+    "en": "Recognise the text in images and scanned PDFs (Apple Vision, on this computer) and let the model say what an image shows. Read-only."
   },
   "functions": [
-    "ocr_extract_text"
+    "ocr_extract_text",
+    "image_describe"
   ],
-  "permissions": [],
-  "risk": "read_only"
+  "permissions": [
+    "ocr_extract_text",
+    "image_describe"
+  ],
+  "risk": "read_only",
+  "providers": [
+    {
+      "id": "apple_vision",
+      "name": {
+        "zh": "macOS 自带的 Apple Vision",
+        "en": "Apple Vision built into macOS"
+      },
+      "python_modules": [
+        "Vision",
+        "Quartz"
+      ]
+    }
+  ]
 }

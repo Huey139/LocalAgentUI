@@ -311,8 +311,8 @@ def planning_instruction(draft: dict[str, Any]) -> str:
     """
     files = ", ".join(draft.get("deliverables") or [])
     tail = f"交付文件：{files}。" if files else ""
-    language_note = (" Write task names and descriptions in English."
-                     if draft.get("lang") == "en" or project_text_language() == "en" else "")
+    name = project_text_language_name() or ("English" if draft.get("lang") == "en" else "")
+    language_note = f" Write task names and descriptions in {name}." if name else ""
     checklist = ""
     if draft.get("requirements"):
         checklist = (
@@ -675,17 +675,33 @@ DRAFTER_SYSTEM = (
 
 
 def project_text_language() -> str:
-    """Language of the project name, objective and checklist the drafter writes (V2.22.2.2).
-    English by default: Tasks, Specialists and QA all work in English. "user" keeps the
-    user's language. The card's labels still follow the display language."""
-    value = os.getenv("LOCAL_AGENT_PROJECT_TEXT_LANGUAGE", "en").strip().lower()
-    return "user" if value in {"user", "auto", "zh", "same"} else "en"
+    """Language of the project text the models write: name, objective, checklist, plan, Task names and briefs.
+
+    V2.22.11.0: follows Settings → Language by default ("display" → "zh" or "en"), so a Chinese interface no
+    longer shows Chinese notices around English Task names. LOCAL_AGENT_PROJECT_TEXT_LANGUAGE=en keeps
+    everything in English as before (V2.22.2.2); "user" keeps the user's own language."""
+    value = os.getenv("LOCAL_AGENT_PROJECT_TEXT_LANGUAGE", "display").strip().lower()
+    if value in {"user", "auto", "same"}:
+        return "user"
+    if value == "en":
+        return "en"
+    if value == "zh":
+        return "zh"
+    from ..core.language import is_zh
+    return "zh" if is_zh() else "en"
 
 
-ENGLISH_RULE = (
-    "\nLANGUAGE: write name, objective, requirements and reply in English, translating the user's words faithfully. "
-    "Keep file names, column names, category values (e.g. 社区, 堂食, 商场), numbers and units exactly as the user wrote them."
-)
+def project_text_language_name() -> str:
+    """The language name for prompts, or "" when the user's own language is kept."""
+    return {"en": "English", "zh": "Simplified Chinese"}.get(project_text_language(), "")
+
+
+def language_rule(name: str) -> str:
+    return (f"\nLANGUAGE: write name, objective, requirements and reply in {name}, translating the user's words faithfully. "
+            "Keep file names, column names, category values (e.g. 社区, 堂食, 商场), numbers and units exactly as the user wrote them.")
+
+
+ENGLISH_RULE = language_rule("English")
 
 
 _QUESTION_RE = re.compile(
@@ -721,9 +737,10 @@ def drafter_messages(text: str, previous: dict[str, Any] | None = None, history:
     if not allow_reply:
         parts.append("MODE: this message is a request, not a question. Return action=\"propose\" with the COMPLETE draft"
                      + (" revised as asked" if previous else "") + ". Do not describe what you will do; do it.")
-    system = DRAFTER_SYSTEM + (ENGLISH_RULE if project_text_language() == "en" else "")
-    if project_text_language() == "en":
-        system = system.replace("in the user's language", "in English")
+    name = project_text_language_name()
+    system = DRAFTER_SYSTEM + (language_rule(name) if name else "")
+    if name:
+        system = system.replace("in the user's language", f"in {name}")
     return [{"role": "system", "content": system}, {"role": "user", "content": "\n\n".join(parts)}]
 
 

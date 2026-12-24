@@ -99,7 +99,7 @@ def read_pdf_text(file_manager: Any, path: str, pages: Any = None) -> dict[str, 
                           f"这是 PDF 的全部文字，共 {page_count} 页、{shown} 个字符，没有截断。")
     if not any(page["text"] for page in result_pages):
         result["note"] = ("No text layer found: the pages may be images (scanned or charts only). "
-                          "Check the images count per page.")
+                          "Check the images count per page; ocr_extract_text recognises the text of scanned pages.")
     return result
 
 

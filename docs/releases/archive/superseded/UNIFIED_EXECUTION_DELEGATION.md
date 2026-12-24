@@ -1,3 +1,5 @@
+> **Superseded.** This describes an earlier design and is kept for history. The current description is [AGENTS_AND_TOOLS.md](../../../architecture/AGENTS_AND_TOOLS.md).
+
 # Unified Execution & Specialist Delegation (V2.7.4)
 
 ## Purpose

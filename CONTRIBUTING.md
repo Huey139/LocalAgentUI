@@ -18,8 +18,8 @@ Follow `docs/INSTALLATION.md`. Install backend requirements from `backend/requir
 From the repository root:
 
 ```bash
-python -m compileall -q backend
-python -m backend.smoke_test_database
+.venv/bin/python -m pytest -q backend/tests
+.venv/bin/python -m backend.smoke_test_database
 ```
 
 For the frontend:
@@ -30,7 +30,7 @@ npm ci
 npm run build
 ```
 
-Run relevant backend tests when the required test dependencies are installed. Include the exact commands and results in your pull request.
+The tests need the optional libraries in `requirements-analysis.txt`; without them the file-format tests fail. Include the exact commands and results in your pull request.
 
 ## Design expectations
 

@@ -4,7 +4,7 @@
 
 [中文说明](README_CN.md) · [Changelog](CHANGELOG.md) · [Documentation](docs/README.md)
 
-> **Status: experimental, under active development (version 2.22.7.2).** Developed and tested mainly on macOS (Apple Silicon, 8 GB) with small local models such as `qwen3.5:4b` and `qwen3:1.7b`. APIs and the database schema may change between releases.
+> **Status: experimental, under active development (version 2.22.12.1).** Developed and tested mainly on macOS (Apple Silicon, 8 GB) with small local models such as `qwen3.5:4b` and `qwen3:1.7b`. APIs and the database schema may change between releases.
 
 ![Project card with the requirement checklist](docs/images/chat.png)
 
@@ -43,13 +43,14 @@ When a project finishes, pauses or fails, a notice in the project chat lists the
 
 | Area | What you get |
 |---|---|
-| Chat | Categories (`Project`, `Chat` and your own), pinning, renaming, file attachments, formulas (KaTeX), context-budget view and compaction, reopens the last conversation |
+| Chat | Categories (`Project`, `Chat` and your own), pinning, renaming, formulas (KaTeX), a Context panel that shows what fills the context window, compaction, reopens the last conversation |
+| Files in and out | Attach files of any common type: Word, Excel, CSV, PDF (text, tables, scanned pages through OCR), PowerPoint, images, text and code, ZIP archives. They are read in full and shown in their own language. Ask for results in any format (Word, Excel, CSV, PDF, PowerPoint, Markdown, HTML, JSON, text) and each comes back with a Download button; several formats from one request come from the same content. Pack and unpack ZIP archives, download a whole project as one ZIP. Resize, crop, rotate, convert and combine images, and ask what an image shows |
 | Projects | Confirmation card with a requirement checklist and input-file check; Overview, Execution (plan, Task contracts, QA, runtime monitor, Stop/Continue), Team, Project Prompt and Knowledge tabs |
 | Agents | Main Agent plus built-in Specialists (Data Analyst, Developer, Excel Specialist, File Manager, Research Agent, SQL Agent) and a QA Agent. Each has its own model, capabilities and tools. You can add, edit, remove or restore agents, and different agents can run different models |
-| Tools | Built-in tool groups (file reading and writing, Excel, Python, database query and changes, web search, PDF reading), custom HTTPS API tools, keys stored outside the repository, Capability overview, and Python library management (approved list, one-click install, agent requests) |
+| Tools | Built-in tool groups (files, file export, archives, images, Excel, Python, database query and changes, web search, PDF reading, OCR), custom HTTPS API tools, keys stored outside the repository, Capability overview, and Python library management (approved list, one-click install, agent requests) |
 | Prompts | Every prompt layer above the project level in one page: edit, version history, restore defaults, and a check against the input budget. Also contains the Playbook and per-step model settings tabs |
-| Settings | Language (English by default, or Chinese), time zone and location, how QA disagreements are settled, model and context budgets, per-step thinking |
-| Workspace | Browse, upload and organise files in the local workspace |
+| Settings | Language (Chinese or English, or follow the system; pages, messages, scripts and the model's own words all follow it, proper nouns and source content stay as they are), time zone and location, how QA disagreements are settled, model and context budgets, per-step thinking |
+| Workspace | Browse, upload and organise files in the local workspace; project folders are shown by project name |
 | Governance | Tool permissions enforced by the backend, explicit execution authorisation, a confined `python_run`, Task contracts run by the system, persisted QA evidence, audit events |
 | Persistence | SQLite with versioned migrations: chats, summaries, projects, tasks, runs and artifacts stay on your machine |
 
@@ -60,9 +61,12 @@ When a project finishes, pauses or fails, a notice in the project chat lists the
 ## Known limitations
 
 - Checks catch structural errors (missing files, wrong columns, totals that do not add up) much more reliably than wrong analysis. A project can pass every check and still contain a wrong model or wrong numbers in a report. Review the key results yourself.
-- Numbers in written reports and charts are not yet checked against the data files. Only answers in the project chat are.
+- Numbers in written reports are checked against the project's data files, but a number that appears nowhere is only a warning for QA, not a failure. Charts are not checked.
+- Small models still fail Task attempts often (running out of tool rounds, malformed tool calls); a project usually needs one or more Continue execution presses. See [Troubleshooting](docs/TROUBLESHOOTING.md).
 - With a 4B model on an 8 GB Mac, a multi-step analysis project can take hours.
 - Only one Ollama server is supported; all agents use the same endpoint.
+- No scheduled tasks, notifications or mail yet; see the [Roadmap](ROADMAP.md).
+- The local API has no login; it is meant to be reached only from the same Mac.
 
 ## Requirements
 
@@ -123,7 +127,7 @@ Check the requirement checklist on the card and confirm. Execution runs in the b
 | `LOCAL_AGENT_PROJECT_TIME_BUDGET_SECONDS` | `10800` | Upper limit for one execution run before it pauses |
 | `SERPAPI_API_KEY` | — | Optional; overrides the SerpApi key set on the Tool page |
 
-Logging options are at the top of `START_LOCAL_AGENT.command`. See [Configuration](docs/CONFIGURATION.md) for all options and [Troubleshooting](docs/TROUBLESHOOTING.md) for common problems.
+Logging options are at the top of `START_LOCAL_AGENT.command`. See [Configuration](docs/CONFIGURATION.md) for all options (budgets, timeouts, language, sandbox) and [Troubleshooting](docs/TROUBLESHOOTING.md) for common problems.
 
 ## Architecture
 
@@ -135,9 +139,9 @@ backend/
   services/              Project start, input-file resolution, planner, Task specs, requirements, Playbooks, result answers
   orchestration/         Background execution worker, Task contracts and checks, QA dispatch and verification, notices
   agents/                Agent registry, Specialist runtime, progress and stuck detection
-  tools/                 File, Excel, Python sandbox, SQL, PDF, web search, API tools and their manifests
+  tools/                 File readers and exporters, ZIP, images, OCR, Excel, Python sandbox, SQL, web search, API tools, manifests
   prompts/               Layered prompts: system, roles, process guidance, reference cards
-  core/                  Ollama client, language layer, per-step generation settings, logging
+  core/                  Ollama client, language layer and message catalogue, per-step generation settings, logging
   db/                    Versioned SQLite migrations
   evals/                 Trajectory evaluations
   tests/                 pytest suite
@@ -145,7 +149,7 @@ docs/                    Installation, configuration, architecture, release note
 examples/                A sample Excel project with expected results
 ```
 
-More detail: [Architecture overview](docs/architecture/README.md) · [Prompt architecture](docs/architecture/PROMPT_ARCHITECTURE.md) · [Conversation memory](docs/CONVERSATION_MEMORY.md).
+More detail: [Architecture overview](docs/architecture/README.md) · [Project execution](docs/architecture/PROJECT_EXECUTION.md) · [Agents and tools](docs/architecture/AGENTS_AND_TOOLS.md) · [Prompt architecture](docs/architecture/PROMPT_ARCHITECTURE.md) · [Context and files](docs/architecture/CONTEXT_AND_FILES.md) · [Database](docs/architecture/DATABASE.md) · [Conversation memory](docs/CONVERSATION_MEMORY.md). The [Roadmap](ROADMAP.md) lists what comes next.
 
 ## Development
 

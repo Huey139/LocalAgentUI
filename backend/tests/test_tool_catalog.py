@@ -114,9 +114,12 @@ def test_scene_hints_route_weather_and_rates_but_not_ordinary_chat():
 
 
 def test_planned_groups_cannot_be_assigned():
-    # V2.20.0.0: PDF is implemented; OCR is still planned.
-    assert _capability("ocr")["status"] == "planned"
-    assert "ocr" not in get_assignable_capability_ids()
+    # V2.20.0.0: PDF is implemented. V2.22.8.0: OCR too (needs_setup where Apple Vision is missing).
+    # V2.22.12.0: image processing too (needs_setup without Pillow); no group is planned any more.
+    assert _capability("image_processing")["status"] in {"available", "needs_setup"}
+    assert "image_processing" in get_assignable_capability_ids()
+    assert not [item for item in catalog.manifests() if item.get("planned")]
+    assert _capability("ocr")["status"] in {"available", "needs_setup"} and "ocr" in get_assignable_capability_ids()
     assert _capability("pdf_processing")["status"] == "available" and "pdf_processing" in get_assignable_capability_ids()
 
 

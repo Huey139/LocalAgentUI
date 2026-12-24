@@ -1,3 +1,5 @@
+> **Superseded.** This describes an earlier design and is kept for history. The current description is [DATABASE.md](../../../architecture/DATABASE.md).
+
 # Database Schema — Current Version 4
 
 The application currently uses **Schema v4**. Schema version is independent of the application release version in `VERSION`. Applied migrations are immutable; schema changes must be introduced as a new migration.

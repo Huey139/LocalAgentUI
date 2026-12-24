@@ -144,3 +144,15 @@ def test_time_zone_follows_the_browser_can_be_set_and_reaches_the_main_agent():
     session = build_session_context(conversation_id="c1", model="m")
     prompt = assemble_runtime_prompt(agent_id="main_agent", session_context=session, current_instruction="x")
     assert "Location=Auckland, New Zealand" in prompt
+
+
+def test_source_content_keeps_its_language_and_is_translated_only_on_request_v22902():
+    """English OCR text came back as a Chinese Word document when only "转成word格式" was asked."""
+    from backend.core.language import output_language_layer
+    from backend.tools import file_export, ocr_tools
+    layer = output_language_layer()
+    assert "Write your own words for the user" in layer
+    assert "keeps the language it is written in" in layer and "recognised text (OCR)" in layer
+    assert "only when the user asks for a translation" in layer
+    assert "in the language of that source" in file_export.tool_description()
+    assert "keeps the recognised text's language" in ocr_tools.ATTACHMENT_NOTE

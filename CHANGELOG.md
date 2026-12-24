@@ -9,7 +9,114 @@ LocalAgentUI uses four-part versions `A.B.C.D`:
 The full, unmerged notes for every version up to 2.22.7.2 (including the test notes and the reasoning behind each fix) are kept in [docs/releases/archive/CHANGELOG_DETAILED_2.6-2.22.md](docs/releases/archive/CHANGELOG_DETAILED_2.6-2.22.md).
 
 
-## 2.22 — Task contracts and a step-by-step planner; project start that understands the request; progress-based time limits; input-file checks; answers grounded in project results; English by default
+## 2.22 — Task contracts and a step-by-step planner; project start that understands the request; progress-based time limits; input-file checks; answers grounded in project results; English by default; OCR and images; files in any common format, in and out; ZIP archives; one interface language; image files
+
+### 2.22.12 — Image files: inspect, convert, resize and compress (2.22.12.0 – 2.22.12.1)
+
+#### Why
+- The Images tool group had been "planned" since 2.20. Photos from a phone (HEIC, stored rotated), large screenshots for a report and charts of mixed formats could only be handled with `python_run`, which a Chat delegation does not have.
+
+#### Added
+- **`image_inspect(path)`** (`backend/tools/image_tools.py`): format, width and height, megapixels, file size, colour mode, transparency, frames, DPI, colour profile, whether a photo is stored rotated (EXIF orientation), and camera and date taken. Read-only; QA may use it.
+- **`image_convert(paths, format?, max_width?, max_height?, quality?, filename?)`**: one or up to 50 images to PNG, JPEG, WebP, TIFF, BMP or GIF. Images are scaled down to fit (never enlarged), photos are turned upright from their EXIF orientation first, transparency becomes white for JPEG/BMP, colour profiles are kept where the format carries them, JPEG/WebP quality defaults to 85. Without a format HEIC becomes JPEG and other images keep theirs. Every output is opened again before it is reported; results get Download buttons in a Chat and go to the artifacts directory in a Project Task.
+- HEIC/HEIF (iPhone photos) is read with `pillow-heif` when installed (now on the approved list, optional) and otherwise with macOS's own `sips`.
+- The Images group needs only Pillow (already installed with the analysis libraries). The Main Agent has the tools once a Chat has files; the Image processing Capability is granted once to Data Analyst, Excel Specialist, Research Agent and File Manager (removable on the Agents page). No tool group is "planned" any more.
+
+#### Follow-up patches
+- **2.22.12.1** — documentation rewritten for the current code before the GitHub release: new architecture documents in `docs/architecture/` (overview, project execution, Agents and tools, prompt architecture, context and files, database); Installation, Configuration (every environment variable), Troubleshooting, Agent configuration, the interface language standard, Roadmap, Security and both READMEs updated; earlier design documents moved to `docs/releases/archive/superseded/` with a note naming what replaced them. `requirements-analysis.txt` gains `python-pptx` (and lists `pillow-heif` as optional). The Prompts page measured prompts against a fixed `qwen3.5:4b` context window; it now uses the Main Agent's model, as the chat page does.
+
+### 2.22.11 — One language on every screen: interface, system messages and model output follow Settings → Language (2.22.11.0 – 2.22.11.4)
+
+#### Why
+- With Chinese selected, screens still mixed the two languages: about 600 interface labels were fixed English ("Generated files", "Loading conversation…", "PROJECT OBJECTIVE", the Execution and Agents pages); backend error messages (187 distinct ones) were English; the activity line under a reply read "执行记录File written: …"; raw values such as `not_started`, `high` or `validated` were shown as they are; failure reasons ("Specialist reached the configured 12-round tool-call limit…") appeared inside Chinese notices.
+- Project names, objectives, requirement checklists, the plan and Task briefs were always written in English (`LOCAL_AGENT_PROJECT_TEXT_LANGUAGE` defaulted to `en`), so Chinese notices wrapped English Task names.
+
+#### Changed
+- **Interface**: every label, button, placeholder, confirmation and error message of the Chat, Projects, Execution, Team, Project Prompt, Knowledge, Workspace, Agents, Tools, Prompts and Settings pages goes through `tx()`. Statuses, priorities and review states use `enumText()`, project status labels `statusText()` (`frontend/src/i18n.js`); built-in chat categories and Agent categories are translated for display only (stored values do not change, so filters and moves keep working). Proper nouns stay as they are: Local Agent, Main Agent, Specialist, QA Agent, Ollama, P2/P4/P5, tool and model names, environment variables.
+- **Backend messages**: a message catalogue (`backend/core/messages.py`) translates English messages at the boundary, as gettext does: every HTTP error the interface shows, the activity lines under a reply (with new lines for `read_document` and the ZIP tools), runtime failure reasons inside project notices and on the Execution page (sentence by sentence, so a known reason followed by other detail is still translated). Messages not in the catalogue are shown as written; values inside messages are kept.
+- Chat replies the backend writes itself (approval and team-planning results, search results, file-change summaries) follow the setting.
+- **Models**: the output-language rule now says not to mix languages: apart from proper nouns, product, model, Agent and tool names, code and quoted source content, every sentence, heading and label the model writes is in the interface language. Source content still keeps its own language (2.22.9.2).
+- **Project text** (name, objective, checklist, plan, Task names and briefs) follows Settings → Language. `LOCAL_AGENT_PROJECT_TEXT_LANGUAGE=en` keeps everything in English as before; `user` keeps the language the user writes in. In English the prompts are unchanged.
+
+#### Follow-up patches
+- **2.22.11.1** — a review of what 2.22.11.0 missed: the Workspace page's "Copied …" / "Deleted …" notices were English; a validation error (HTTP 422, whose detail is a list) showed as "[object Object]" (now "Invalid request: <fields>"); Agent cards without a description listed raw capability IDs such as `data_analysis` (now the capability names in the interface language); the start and stop scripts printed Chinese only (they now follow the same setting, through `scripts/ui_language.sh`). Checked and left as they are: all 187 backend error messages are in the catalogue; card buttons and execution notices already choose by language; Agent names (Data Analyst, Excel Specialist…) are kept as names
+- **2.22.11.2** — the Workspace page listed Project folders by their ids (`workspaces/0de94ba5-…`), which matched no Project anyone could recognise. The folders keep their names (execution, deliverable paths and history use them); `/api/files` now adds each Project's name, status and creation time, and the page shows "Project name · status · date" (with a short id when several Projects share a name, the full id in the tooltip), newest first. `chat_attachments`, `workspaces` and a Project's `artifacts` are shown as Chat attachments, Project files and Deliverables; a folder of no Project is marked "No project". Project folders and these system folders can no longer be renamed or deleted from the page, which would have cut a Project off from its files
+- **2.22.11.3** — the Context panel of many Project chats showed "—" for every layer. It showed only what the last model call had recorded, and every turn cleared that record first, so a chat whose recent turns were system notices or buttons (Continue execution, confirming a project, "Nothing can run yet") had no numbers although its Project prompt, history and summary have a real size. New `GET /api/chats/{id}/context-size` works out the context the next request would carry (the same prompt layers as an ordinary turn, the stored summary, no model call); both Context panels and the header badge use it when there is no record. The "Ollama local" label in the Project header, which said nothing useful, is removed
+- **2.22.11.4** — 2.22.11.3 did not work in the app: its endpoint used the path `/api/chats/{id}/context`, which the business-context API had already registered, so the panel received that API's answer and still showed "—". The endpoint is now `/api/chats/{id}/context-size`, and its tests go through HTTP routing instead of calling the function. A Project chat's snapshot includes the Project prompt (P4), checked with an active P4
+
+### 2.22.10 — Reading Word, Excel, PowerPoint and ZIP; ZIP archives in and out; long files read in parts (2.22.10.0)
+
+#### Why
+- Output was fixed in 2.22.9, input was not: an attached Word, Excel or PowerPoint file, or a ZIP, was stored and never read. Only plain text and images/PDFs (OCR) reached the model.
+- Long attachments were cut without a word: text at 12,000 characters, OCR text at 14,000, PDFs after 20 pages. The model answered from part of a file as if it were all of it.
+- The Archives tool group had been "planned" since 2.20, and a Project's many deliverables could only be downloaded one by one.
+
+#### Added
+- **Reader table** (`backend/tools/attachment_readers.py`), the input side of `export_file`: Word (headings, lists, tables in order), Excel (every sheet as a table, up to 5,000 rows each, with the rest named), PowerPoint (slide by slide, tables and notes), PDF and images (text layer or OCR), CSV/TSV, web pages, text and source files (UTF-8 or GBK). A new type is one more reader.
+- **One rule for long content**: all attached files share a budget (30,000 characters, 3,000–12,000 per file); each shows an overview line ("Excel workbook, 2 sheets: Sales (1,204 rows × 6 columns)…") and its beginning, says what is not shown, and how to read it.
+- **`read_document(path, part?, pages?)`** for every Agent: any of these types as text, in parts of about 8,000 characters (`next` names the following call); `pages` reads later PDF pages. The Main Agent has it once a Chat has files; Specialists always (QA included).
+- **ZIP archives** (`backend/tools/archive_tools.py`; the Archives group is no longer "planned" and cannot be disabled):
+  - an attached ZIP is unpacked automatically into the Chat's workspace (`chat-files/inputs/<name>-<hash>/`), listed, and the first readable files are previewed;
+  - `archive_extract(path)` unpacks a ZIP on request (Project Tasks: into `artifacts/extracted/`); archives inside stay packed until asked;
+  - `archive_create(filename, files?)` packs the named files or folders, or everything made so far in the Chat / Project Task, into a ZIP with a Download button (Project: in the artifacts directory); the ZIP is tested after writing and stores names as UTF-8;
+  - unpacking refuses paths that leave the folder (`../`, absolute, drive letters), skips links, password-protected entries, `__MACOSX`, `._*` and `.DS_Store`, stops zip bombs (2,000 files, 500 MB total, 200 MB per file, compression ratio 200, counted while writing), decodes names stored as GBK or UTF-8 without the flag, and keeps names that differ only in case apart.
+  - File management, Excel processing and Python execution include the ZIP tools; Archive management can still be assigned on its own; QA never gets them.
+- **Download all (ZIP)** for a Project: a button on the Project overview and in the completion message; `GET /api/v1/projects/{id}/artifacts.zip` packs the artifacts directory (hidden files and unpacked inputs left out).
+
+#### Changed
+- A Chat keeps one temporary workspace across turns (`chat-files/`: `outputs/` for files to download, `inputs/` for unpacked archives), so "zip everything you made" includes files of earlier turns. Files export_file wrote before stay where they are.
+- OCR text in a turn says when it was cut and when pages past the 20-page limit were not read, with the read_document call that reads them.
+- Agents see paths with an area prefix (`chat_attachments/…`, `chat-files/…`, `artifacts/…`) and nothing outside those areas can be named (`backend/tools/file_access.py`).
+
+### 2.22.9 — Files in any common format, from a Chat or a Project Task (2.22.9.0 – 2.22.9.2)
+
+#### Why
+- In the 2026-12-21 OCR test, "turn these three images into Excel" produced nothing in 20 minutes. The Main Agent had no Excel tool; the Excel Specialist it delegated to had no write tool either, because `excel_create_workbook` and `python_run` register only inside a Project. It ran 12 rounds, and the failure hint told it to "write one complete python_run script", a tool it did not have. The delegate tool had advertised `excel_create_workbook, python_run` for that Specialist.
+- 2.22.8.1 had added `export_document` for Word and Markdown only, offered only when a regex found words like "Word" or "导出" in the message. The next request for a PDF or a PowerPoint would have failed the same way. Adding one tool per format does not scale.
+
+#### Added
+- **`export_file`** (`backend/tools/file_export.py`), one tool for every common format: Word, PDF, Excel, CSV, PowerPoint, Markdown, HTML and plain text. The model gives the content in one of three shapes (document = Markdown, sheets = `[{name, headers, rows}]`, slides = `[{title, bullets, table?, notes?}]`) and names the format; a renderer table makes the file. Any shape goes to any format: a document's `| tables |` become Excel sheets, its headings become slides, sheets become tables in Word or PDF. A new format is one more renderer.
+- Every file is opened again before success is reported (Word paragraphs, PDF pages, Excel sheets and rows, CSV rows, slide count). Files are built in a staging folder and moved into place only after the check.
+- PDF uses ReportLab with the built-in STSong-Light font when the text has Chinese; tables get a header row and wrap. Excel gets a styled header, frozen first row, filters and column widths; numbers written as text ("1,299.50") become numbers while codes ("0021", "+64…", "7.5mil") stay text. CSV writes one file per sheet, UTF-8 with BOM so Excel shows Chinese.
+- **File export** tool group (cannot be disabled). File management, Excel processing and Python execution grant it; QA never gets it.
+- python-pptx is on the approved library list (Documents bundle). A format whose library is missing returns which package to install and which formats work now.
+
+#### Changed
+- The Main Agent has `export_file` on every Chat turn (it was offered only when a regex saw a document word). The model chooses the format; when the user names exactly one format, that one wins. The "make the file now, do not ask" nudge still uses the request's wording, but no longer decides whether the tool exists.
+- A Specialist delegated from a Chat gets `export_file` writing into the Chat's temporary workspace; in a Project Task it writes to the Project's artifacts directory. Files written by a delegated Specialist now get Download buttons in the reply, and the Main Agent is told which files it wrote.
+- The delegate tool lists the tools each Specialist really has in that scope (outside a Project: no `excel_create_workbook`, `excel_inspect_workbook` or `python_run`).
+- The hint after a Specialist runs out of rounds or gets stuck names only tools it has (`python_run`, else `export_file`, else none).
+- `export_document` is replaced by `export_file`; `document_export.py` keeps the Markdown-to-Word converter.
+
+#### Follow-up patches
+- **2.22.9.1** — "识别一下，然后转成PDF和excel" produced one .md file: a named format won only when the user named exactly one, so with two the model chose (md) and called once. Now every format the user names is made from the same content in that one call (the model may also pass several, "pdf,xlsx"); "不要 PDF" / "not pdf" does not count as asking; a format whose library is missing is skipped with what to install while the others are still made
+- **2.22.9.2** — "转成word格式" on English OCR text produced a Chinese Word document, and a later export of the same text was English: the output-language rule said "write all text meant for the user" in the interface language, which covered files made from the user's material too. Now only the model's own words follow the interface language; content taken from a source (attachments, OCR text, documents, tables, web pages, data) is shown, quoted and written to files in its own language, and translated only when the user asks for a translation or names the output language. The same rule is in the export_file description, the attachment note and the image-description prompt (text in an image is quoted as it is)
+
+### 2.22.8 — OCR, image description and translation; the system makes three checks itself; tests stay out of the real workspace (2.22.8.0 – 2.22.8.1)
+
+#### Why
+- Users attach screenshots, spec sheets and scans. The Chat refused them as "not supported as text context", and no Agent could read an image. The OCR tool group had been listed as "planned" since 2.20.
+- Three checks agreed in the 2026-12-21 handoff still depended on the model remembering them: in the last project only 2 of 6 Tasks called `propose_acceptance`; the coffee project 3 report showed monthly sales (¥5,846.67 for 2024-11) that match no data file (monthly_sales.csv has 2,701.07) and nobody noticed; final QA passed requirements with a one-line note.
+- Every test run left project folders in the real `~/AgentWorkspace/.agent_state/project_prompts` (1,199 by 2026-12-21) and could write to the real agent configuration.
+
+#### Added
+- **OCR tool group** (`backend/tools/ocr_tools.py`): Apple Vision, part of macOS, through `pyobjc-framework-Vision` (macOS only; elsewhere "Needs setup"). Two recognition passes are merged: English first (Latin text, digits and punctuation come out right) and Simplified Chinese, whose lines replace the English ones only where they contain Chinese. Boxes are grouped into rows in reading order; table columns far apart are joined with ` | ` ("Thickness | 7.5mil"). Scanned PDF pages are rendered with pypdfium2; pages with a text layer are read directly. At most 20 pages; images over 4000 px are scaled down. Results are cached by file content in `.agent_state/ocr/`. About 1 s per page.
+- Tools `ocr_extract_text(path, pages?)` and `image_describe(path, question?)`. The second sends the image to the Agent's own model (qwen3.5:4b supports images; about 50 s) and says the answer is the model's reading, not recognised text. Tables and translation use the existing tools (python_run, Excel, file writing).
+- **OCR Capability** can be assigned. Data Analyst, Excel Specialist, Research Agent and QA Agent get it by default; an existing installation gets it once on upgrade (`__granted_defaults__`), and removing it on the Agents page is kept.
+- **Chat attachments**: images and PDFs go into the turn as their recognised text (recognised when uploaded, so the first question is answered at once). With fewer than 30 characters of text the image is treated as a photo and the model describes it. The Main Agent replies with a summary of 3-5 sentences and offers a table, a translation or particular values. Numbers in that summary must appear in the recognised text (`answer_grounding`, one rewrite, then flagged).
+- `pdf_read_text` on a page with no text layer points to `ocr_extract_text`. pypdfium2 is on the approved Python library list.
+
+#### Changed — checks the system makes itself (`backend/orchestration/completion_checks.py`)
+- **Acceptance before the work**: a Task that starts with no acceptance criteria gets 2-5 drafted by the system in one call without tools, from the Task and the code-computed facts of its input files, validated like `propose_acceptance` (which can still replace them; `acceptance_source` says who wrote them). A failed or empty draft never blocks: the Specialist is asked to propose them as before.
+- **Report numbers checked against the data**: for each report deliverable (PDF, HTML, Markdown, Word), numbers that appear in no data file of the Project (CSV, Excel, JSON, text, plus the code-computed facts) are listed for QA as `report_numbers_not_in_data`; QA must account for each. A warning for now, per the design principle that new rules warn before they block.
+- **Final acceptance cites evidence**: in the final QA Task, every requirement passed must name `evidence_file` and `location`. A pass with none, or with a file that does not exist, is not accepted: the check runs again (the deliverable is not sent back for rework).
+
+#### Fixed
+- Tests and evals use a temporary workspace and database (`AGENT_WORKSPACE`, `LOCAL_AGENT_DB_PATH` set before any backend import); a full run leaves nothing in `~/AgentWorkspace` or `data/`. The folders earlier runs left behind are not deleted automatically.
+
+#### Follow-up patches
+- **2.22.8.1** — in Chat, "turn these images into Word" did nothing: a follow-up turn lost the attachments (they now stay for three turns, until others are attached), a delegated Specialist got neither the files nor their text (it now gets their content), the Main Agent said "assigned, will deliver later" after the Specialist had already given up (a finished delegation now says nothing is pending), and a Chat could not write a document at all (new Main Agent tool `export_document`: Markdown to .docx or .md, shown with a Download button; the format the user names wins)
+- **2.22.8.1** — cancelled Tasks counted in Overview progress and the Projects list, shown in Execution (now behind "Show N cancelled Tasks"), and listed on the Team page; Team's Assigned Tasks column showed task IDs (now names with status, one per line)
 
 ### 2.22.7 — English by default; answers about results say what was not computed; models must be judgeable (2.22.7.0 – 2.22.7.2)
 

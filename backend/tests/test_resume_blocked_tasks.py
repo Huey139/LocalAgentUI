@@ -117,4 +117,4 @@ def test_each_new_notice_retires_older_resume_buttons(env):  # noqa: F811
     assert _live_resume_buttons() == []
     # Folder buttons on the old notice stay.
     first = next(m for m in _chat_messages() if m["metadata"].get("notice_kind") == "blocked")
-    assert [a["type"] for a in first["metadata"]["ui_actions"]] == ["project.open_folder", "project.open_folder"]
+    assert [a["type"] for a in first["metadata"]["ui_actions"]] == ["project.open_folder", "project.download_zip", "project.open_folder"]
